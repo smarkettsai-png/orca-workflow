@@ -15,6 +15,7 @@ import {
   writeExclusiveFile,
   writeFileAtomic,
 } from './files.js';
+import { isPidAlive } from './write-lock.js';
 import { assertWorkflowId, isValidWorkflowId } from './workflow-id.js';
 
 export const STORE_SCHEMA_VERSION = 1;
@@ -26,6 +27,7 @@ const SOURCE_FILE = 'source.json';
 const EVENTS_FILE = 'events.jsonl';
 const SNAPSHOT_FILE = 'snapshot.json';
 const OWNER_FILE = 'owner.json';
+const OWNER_TAKEOVER_LOCK_FILE = 'owner.takeover.lock';
 const CONTROL_REQUESTS_FILE = 'control-requests.jsonl';
 const CONTROL_RECEIPTS_FILE = 'control-receipts.jsonl';
 const DELIVERY_RECEIPTS_FILE = 'delivery-receipts.jsonl';
@@ -249,6 +251,31 @@ export function createStore(root) {
     return { events: records, tailCorrupt };
   }
 
+  function quarantineEventsTail(id) {
+    const dir = requireWorkflowDir(id);
+    const filePath = path.join(dir, EVENTS_FILE);
+    const { records, tailCorrupt } = readJsonlObjects(filePath, EVENTS_FILE);
+    if (!tailCorrupt) {
+      return { quarantined: false, file: null, bytes: 0, validEvents: records.length };
+    }
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const lines = raw.split('\n');
+    const validLines = lines.slice(0, records.length);
+    const corruptTail = lines.slice(records.length).join('\n');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const quarantineName = `events.corrupt-${stamp}-${crypto.randomBytes(3).toString('hex')}.txt`;
+    const quarantinePath = path.join(dir, quarantineName);
+    writeFileAtomic(quarantinePath, corruptTail);
+    const cleaned = validLines.length > 0 ? `${validLines.join('\n')}\n` : '';
+    writeFileAtomic(filePath, cleaned);
+    return {
+      quarantined: true,
+      file: quarantinePath,
+      bytes: Buffer.byteLength(corruptTail, 'utf8'),
+      validEvents: records.length,
+    };
+  }
+
   function writeSnapshot(id, snapshot) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(snapshot)) {
@@ -463,11 +490,18 @@ export function createStore(root) {
         `${OWNER_FILE} for workflow "${id}" is missing valid owner/generation fields.`,
       );
     }
-    return {
+    const result = {
       owner: record.owner,
       generation: record.generation,
       acquiredAt: typeof record.acquiredAt === 'string' ? record.acquiredAt : '',
     };
+    if (typeof record.pid === 'number' && Number.isInteger(record.pid) && record.pid > 0) {
+      result.pid = record.pid;
+    }
+    if (typeof record.terminal === 'string' && record.terminal.length > 0) {
+      result.terminal = record.terminal;
+    }
+    return result;
   }
 
   function readOwnershipHolderOrNull(id) {
@@ -478,6 +512,21 @@ export function createStore(root) {
     }
   }
 
+  function buildOwnershipRecord(input, generation) {
+    const record = {
+      owner: input.owner,
+      generation,
+      acquiredAt: new Date().toISOString(),
+    };
+    if (typeof input.pid === 'number' && Number.isInteger(input.pid) && input.pid > 0) {
+      record.pid = input.pid;
+    }
+    if (typeof input.terminal === 'string' && input.terminal.length > 0) {
+      record.terminal = input.terminal;
+    }
+    return record;
+  }
+
   function acquireOwnership(id, input) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(input) || typeof input.owner !== 'string' || input.owner.trim().length === 0) {
@@ -485,11 +534,7 @@ export function createStore(root) {
     }
 
     const generation = crypto.randomUUID();
-    const record = {
-      owner: input.owner,
-      generation,
-      acquiredAt: new Date().toISOString(),
-    };
+    const record = buildOwnershipRecord(input, generation);
     const ownerPath = path.join(dir, OWNER_FILE);
 
     try {
@@ -517,6 +562,80 @@ export function createStore(root) {
     }
 
     return { owner: input.owner, generation };
+  }
+
+  function takeoverOwnership(id, input) {
+    const dir = requireWorkflowDir(id);
+    if (!isPlainObject(input) || typeof input.owner !== 'string' || input.owner.trim().length === 0) {
+      throw createStoreError('INVALID_ARGUMENT', 'takeoverOwnership requires a non-empty owner string.');
+    }
+    const lockPath = path.join(dir, OWNER_TAKEOVER_LOCK_FILE);
+    let lockFd;
+    try {
+      lockFd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
+      fs.closeSync(lockFd);
+      lockFd = undefined;
+    } catch (error) {
+      if (lockFd !== undefined) {
+        try {
+          fs.closeSync(lockFd);
+        } catch {
+          lockFd = undefined;
+        }
+      }
+      if (error?.code === 'EEXIST') {
+        let stale = false;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (typeof parsed?.pid === 'number' && !isPidAlive(parsed.pid)) {
+            stale = true;
+          }
+        } catch {
+          stale = false;
+        }
+        if (stale) {
+          fs.unlinkSync(lockPath);
+          return takeoverOwnership(id, input);
+        }
+        throw createStoreError(
+          'OWNERSHIP_HELD',
+          `Concurrent ownership takeover in progress for workflow "${id}".`,
+          { details: { workflowId: id } },
+        );
+      }
+      throw error;
+    }
+
+    try {
+      const current = readOwnership(id);
+      const expected = input.expectedGeneration;
+      if (current === null) {
+        if (expected !== null && expected !== undefined) {
+          throw createStoreError(
+            'OWNERSHIP_MISMATCH',
+            `Ownership for workflow "${id}" is not held.`,
+            { details: { workflowId: id } },
+          );
+        }
+      } else if (expected === undefined || expected === null || current.generation !== expected) {
+        throw createStoreError(
+          'OWNERSHIP_HELD',
+          `Ownership for workflow "${id}" is already held by "${current.owner}".`,
+          { details: { workflowId: id, owner: current.owner } },
+        );
+      }
+      const generation = crypto.randomUUID();
+      const record = buildOwnershipRecord(input, generation);
+      writeFileAtomic(path.join(dir, OWNER_FILE), serializeJson(record, 'ownership'));
+      return { owner: input.owner, generation };
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        undefined;
+      }
+    }
   }
 
   function releaseOwnership(id, token) {
@@ -564,11 +683,13 @@ export function createStore(root) {
   }
 
   return {
+    root: storeRoot,
     initWorkflow,
     readPlan,
     readSource,
     appendEvent,
     readEvents,
+    quarantineEventsTail,
     writeSnapshot,
     readSnapshot,
     writeResult,
@@ -582,6 +703,7 @@ export function createStore(root) {
     appendDeliveryReceipt,
     readDeliveryReceipts,
     acquireOwnership,
+    takeoverOwnership,
     releaseOwnership,
     readOwnership,
   };

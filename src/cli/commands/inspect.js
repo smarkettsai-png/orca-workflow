@@ -1,5 +1,12 @@
 import { describeStep, submitControl } from '../../control/index.js';
 import {
+  deriveWindowState,
+  isBorrowedOrUnownedWorker,
+  isStepSettledForWindow,
+} from '../../coordinator/window.js';
+import { createOrcaClient } from '../../orca/client.js';
+import { resolveOrcaArgv } from '../../orca/command.js';
+import {
   checkExistingWorkflow,
   failInvalidArgument,
   failWithError,
@@ -25,6 +32,9 @@ const KNOWN_INSPECT_FLAGS = new Set([
   '--reject',
   '--reply',
   '--attempt',
+  '--message-id',
+  '--keep-open',
+  '--release',
 ]);
 
 function requireTextFlagValue(args, index, flag) {
@@ -42,6 +52,7 @@ function parseInspectArgs(args) {
   let action = null;
   let params = {};
   let attempt = null;
+  let messageId = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -65,9 +76,18 @@ function parseInspectArgs(args) {
       i = valueRes.nextIndex;
       continue;
     }
+    if (arg === '--message-id') {
+      const valueRes = requireTextFlagValue(args, i, '--message-id');
+      if (valueRes.error) {
+        return { error: valueRes.error };
+      }
+      messageId = valueRes.value;
+      i = valueRes.nextIndex;
+      continue;
+    }
     if (arg === '--accept') {
       if (action !== null) {
-        return { error: 'Flags --accept, --reject and --reply are mutually exclusive.' };
+        return { error: 'Flags --accept, --reject, --reply, --keep-open and --release are mutually exclusive.' };
       }
       action = 'accept';
       params = {};
@@ -75,7 +95,7 @@ function parseInspectArgs(args) {
     }
     if (arg === '--reject') {
       if (action !== null) {
-        return { error: 'Flags --accept, --reject and --reply are mutually exclusive.' };
+        return { error: 'Flags --accept, --reject, --reply, --keep-open and --release are mutually exclusive.' };
       }
       const valueRes = requireTextFlagValue(args, i, '--reject');
       if (valueRes.error) {
@@ -88,7 +108,7 @@ function parseInspectArgs(args) {
     }
     if (arg === '--reply') {
       if (action !== null) {
-        return { error: 'Flags --accept, --reject and --reply are mutually exclusive.' };
+        return { error: 'Flags --accept, --reject, --reply, --keep-open and --release are mutually exclusive.' };
       }
       const valueRes = requireTextFlagValue(args, i, '--reply');
       if (valueRes.error) {
@@ -97,6 +117,22 @@ function parseInspectArgs(args) {
       action = 'reply';
       params = { text: valueRes.value };
       i = valueRes.nextIndex;
+      continue;
+    }
+    if (arg === '--keep-open') {
+      if (action !== null) {
+        return { error: 'Flags --accept, --reject, --reply, --keep-open and --release are mutually exclusive.' };
+      }
+      action = 'keep-open';
+      params = {};
+      continue;
+    }
+    if (arg === '--release') {
+      if (action !== null) {
+        return { error: 'Flags --accept, --reject, --reply, --keep-open and --release are mutually exclusive.' };
+      }
+      action = 'release';
+      params = {};
       continue;
     }
     if (arg.startsWith('-')) {
@@ -120,10 +156,16 @@ function parseInspectArgs(args) {
     return { error: 'Command inspect requires a <stepId> argument.' };
   }
   if (yes && action === null) {
-    return { error: 'Flag --yes requires one of --accept, --reject or --reply.' };
+    return { error: 'Flag --yes requires one of --accept, --reject, --reply, --keep-open or --release.' };
   }
-  if (attempt !== null && action === null) {
+  if (attempt !== null && (action === null || action === 'keep-open' || action === 'release')) {
     return { error: 'Flag --attempt requires one of --accept, --reject or --reply.' };
+  }
+  if (messageId !== null) {
+    if (action !== 'reply') {
+      return { error: 'Flag --message-id requires --reply.' };
+    }
+    params.messageId = messageId;
   }
 
   return { workflowId, stepId, yes, action, params, attempt };
@@ -139,8 +181,15 @@ function formatInspectConfirmCommand(workflowId, stepId, action, params, attempt
       `inspect ${workflowId} ${stepId} --reject ${quoteCliArg(params.reason)}${attemptFlag} --yes --json`,
     );
   }
+  if (action === 'keep-open') {
+    return formatCliCommand(`inspect ${workflowId} ${stepId} --keep-open --yes --json`);
+  }
+  if (action === 'release') {
+    return formatCliCommand(`inspect ${workflowId} ${stepId} --release --yes --json`);
+  }
+  const msgFlag = params.messageId ? ` --message-id ${quoteCliArg(params.messageId)}` : '';
   return formatCliCommand(
-    `inspect ${workflowId} ${stepId} --reply ${quoteCliArg(params.text)}${attemptFlag} --yes --json`,
+    `inspect ${workflowId} ${stepId} --reply ${quoteCliArg(params.text)}${msgFlag}${attemptFlag} --yes --json`,
   );
 }
 
@@ -162,9 +211,121 @@ function buildFollowUpCommands(workflowId, stepId, actions, attempt) {
       );
     } else if (action === 'skip') {
       commands.skip = formatCliCommand(`skip ${workflowId} ${stepId}${attemptFlag} --yes --json`);
+    } else if (action === 'retry') {
+      commands.retry = formatCliCommand(`retry ${workflowId} ${stepId}${attemptFlag} --yes --json`);
     }
   }
   return commands;
+}
+
+async function handleKeepOpen({ workflowId, stepId, snapshot, env }) {
+  const stepSnap = snapshot?.steps?.[stepId] ?? null;
+  const dispatchId = stepSnap?.dispatchId ?? null;
+  if (!dispatchId) {
+    return failWithError(
+      'IDENTITY_UNPROVEN',
+      `Step "${stepId}" in workflow "${workflowId}" has no dispatchId to keep open.`,
+      EXIT_STATE_CONFLICT,
+      { workflowId, stepId },
+    );
+  }
+  try {
+    const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
+    await orca.workerKeepOpen({ dispatchId });
+    return writeJson(
+      okResponse({
+        workflowId,
+        stepId,
+        dispatchId,
+        window: 'retained',
+        nextAction: formatStatusCommand(workflowId),
+      }),
+      EXIT_OK,
+    );
+  } catch (error) {
+    return failControlError(error, { workflowId, stepId, dispatchId });
+  }
+}
+
+async function handleRelease({ workflowId, stepId, snapshot, env }) {
+  const stepSnap = snapshot?.steps?.[stepId] ?? null;
+  const stepStatus = stepSnap?.status ?? 'pending';
+  const dispatchId = stepSnap?.dispatchId ?? null;
+  const taskId = stepSnap?.taskId ?? null;
+  const runId = snapshot?.runId ?? null;
+
+  if (!isStepSettledForWindow(stepStatus)) {
+    return failWithError(
+      'STEP_NOT_SETTLED',
+      `Refusing to release unsettled step "${stepId}" in status "${stepStatus}".`,
+      EXIT_STATE_CONFLICT,
+      { workflowId, stepId, stepStatus },
+    );
+  }
+
+  if (!dispatchId) {
+    return failWithError(
+      'IDENTITY_UNPROVEN',
+      `Refusing to release step "${stepId}" without a dispatchId.`,
+      EXIT_STATE_CONFLICT,
+      { workflowId, stepId, stepStatus },
+    );
+  }
+
+  if (stepSnap?.window === 'retained') {
+    return failWithError(
+      'WINDOW_PROTECTED',
+      `Refusing to release retained terminal for step "${stepId}".`,
+      EXIT_STATE_CONFLICT,
+      { workflowId, stepId, dispatchId, window: 'retained' },
+    );
+  }
+
+  try {
+    const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
+    const show = await orca.workerShow({ dispatch: dispatchId });
+    if (
+      show.dispatchId !== dispatchId ||
+      (taskId !== null && show.taskId !== taskId) ||
+      (runId !== null && show.runId !== runId)
+    ) {
+      return failWithError(
+        'IDENTITY_UNPROVEN',
+        `Dispatch identity mismatch for step "${stepId}".`,
+        EXIT_STATE_CONFLICT,
+        { workflowId, stepId, dispatchId },
+      );
+    }
+    const currentWindow = deriveWindowState(show);
+    if (currentWindow === 'retained' || currentWindow === 'unknown' || isBorrowedOrUnownedWorker(show)) {
+      return failWithError(
+        'WINDOW_PROTECTED',
+        `Refusing to release protected or unknown terminal (${currentWindow}) for step "${stepId}".`,
+        EXIT_STATE_CONFLICT,
+        { workflowId, stepId, dispatchId, window: currentWindow },
+      );
+    }
+    const released = await orca.workerRelease({ dispatch: dispatchId });
+    const nextWindow =
+      released.state === 'retained'
+        ? 'retained'
+        : released.state === 'released'
+          ? 'released'
+          : currentWindow;
+    return writeJson(
+      okResponse({
+        workflowId,
+        stepId,
+        dispatchId,
+        state: released.state,
+        window: nextWindow,
+        nextAction: formatStatusCommand(workflowId),
+      }),
+      EXIT_OK,
+    );
+  } catch (error) {
+    return failControlError(error, { workflowId, stepId, dispatchId });
+  }
 }
 
 export async function inspectCommand(args, env = process.env) {
@@ -234,14 +395,24 @@ export async function inspectCommand(args, env = process.env) {
     );
   }
 
+  if (parsed.action === 'keep-open') {
+    return handleKeepOpen({ workflowId, stepId, snapshot: snapRes.snapshot, env });
+  }
+
+  if (parsed.action === 'release') {
+    return handleRelease({ workflowId, stepId, snapshot: snapRes.snapshot, env });
+  }
+
   try {
-    const submitted = submitControl({
+    const submitted = await submitControl({
       store,
       workflowId,
       action: parsed.action,
       stepId,
       params: parsed.params,
       expectedAttempt: parsed.attempt ?? undefined,
+      env,
+      home: store.root,
     });
     return writeJson(
       okResponse({

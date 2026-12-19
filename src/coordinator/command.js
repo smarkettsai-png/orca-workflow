@@ -22,14 +22,32 @@ export function buildCoordinatorCommand({
   workflowId,
   home,
   platform = process.platform,
+  takeover = false,
+  generation = null,
+  awaitControl = false,
 } = {}) {
   const safeId = assertWorkflowId(workflowId);
   assertSafePath(nodePath, 'nodePath', platform);
   assertSafePath(scriptPath, 'scriptPath', platform);
   assertSafePath(home, 'home', platform);
 
-  if (platform === 'win32') {
-    return `"${nodePath}" "${scriptPath}" ${safeId} --home "${home}" & exit`;
+  const extra = [];
+  if (takeover) {
+    extra.push('--takeover');
   }
-  return `'${nodePath}' '${scriptPath}' ${safeId} --home '${home}'; exit`;
+  if (generation !== null && generation !== undefined) {
+    if (typeof generation !== 'string' || !/^[A-Za-z0-9-]+$/.test(generation)) {
+      throw new Error('generation must match /^[A-Za-z0-9-]+$/.');
+    }
+    extra.push('--generation', generation);
+  }
+  if (awaitControl) {
+    extra.push('--await-control');
+  }
+  const extraText = extra.length > 0 ? ` ${extra.join(' ')}` : '';
+
+  if (platform === 'win32') {
+    return `"${nodePath}" "${scriptPath}" ${safeId} --home "${home}"${extraText} & exit`;
+  }
+  return `'${nodePath}' '${scriptPath}' ${safeId} --home '${home}'${extraText}; exit`;
 }

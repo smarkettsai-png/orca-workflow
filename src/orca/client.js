@@ -1,3 +1,7 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { resolveOrcaArgv, runOrca } from './command.js';
 
 export const ORCA_ERROR_CODES = Object.freeze({
@@ -433,6 +437,101 @@ function parseWorkerRelease(result, runResult) {
   return { ...result };
 }
 
+function validateOptionalPositiveInt(value, fieldName) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw invalidArg(`${fieldName} must be a positive safe integer.`);
+  }
+  return value;
+}
+
+function truncateUtf8(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) {
+    return text;
+  }
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function parseWorkerRead(result, runResult, maxBytes) {
+  let text = null;
+  if (typeof result.text === 'string') {
+    text = result.text;
+  } else if (typeof result.output === 'string') {
+    text = result.output;
+  } else if (Array.isArray(result.lines)) {
+    text = result.lines.map((line) => (typeof line === 'string' ? line : JSON.stringify(line))).join('\n');
+  } else if (Array.isArray(result.rows)) {
+    text = result.rows
+      .map((row) => (typeof row === 'string' ? row : typeof row?.text === 'string' ? row.text : JSON.stringify(row)))
+      .join('\n');
+  }
+  if (text === null) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for worker-read: missing text field.',
+      runResult,
+      result,
+    );
+  }
+  if (maxBytes !== undefined) {
+    text = truncateUtf8(text, maxBytes);
+  }
+  return { text };
+}
+
+function parseRunUse(result, runResult) {
+  if (!isNonEmptyString(result.runId)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for run-use: missing string field "runId".',
+      runResult,
+      result,
+    );
+  }
+  return { ...result, runId: result.runId };
+}
+
+function parseInbox(result, runResult) {
+  if (!Array.isArray(result.messages)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for inbox: result.messages must be an array.',
+      runResult,
+      result,
+    );
+  }
+  return result.messages.map((message) => (isPlainObject(message) ? { ...message } : { malformed: true, raw: message }));
+}
+
+function parseWorkerList(result, runResult) {
+  if (!Array.isArray(result.workers)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for worker-list: result.workers must be an array.',
+      runResult,
+      result,
+    );
+  }
+  return result.workers.map((entry) => (isPlainObject(entry) ? { ...entry } : entry));
+}
+
+function writeTempBodyFile(text) {
+  const filePath = path.join(os.tmpdir(), `orca-wf-reply-${process.pid}-${crypto.randomBytes(6).toString('hex')}.txt`);
+  fs.writeFileSync(filePath, text, { encoding: 'utf8', mode: 0o600 });
+  return filePath;
+}
+
+function removeTempBodyFileQuietly(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch {
+    return;
+  }
+}
+
 export function createOrcaClient(options = {}) {
   if (!isPlainObject(options)) {
     throw invalidArg('options must be an object.');
@@ -502,6 +601,8 @@ export function createOrcaClient(options = {}) {
         throw invalidArg('name applies only when worktree is "new-child".');
       }
       const run = validateOptionalIdentifier(params.run, 'run');
+      const retryOf = validateOptionalIdentifier(params.retryOf, 'retryOf');
+      const task = validateOptionalIdentifier(params.task, 'task');
       if (params.keepOpen !== undefined && typeof params.keepOpen !== 'boolean') {
         throw invalidArg('keepOpen must be a boolean.');
       }
@@ -523,6 +624,12 @@ export function createOrcaClient(options = {}) {
       }
       if (run !== null) {
         args.push('--run', run);
+      }
+      if (retryOf !== null) {
+        args.push('--retry-of', retryOf);
+      }
+      if (task !== null) {
+        args.push('--task', task);
       }
       if (params.keepOpen === true) {
         args.push('--keep-open');
@@ -740,6 +847,193 @@ export function createOrcaClient(options = {}) {
         '--json',
       ]);
       parseJsonResult(res, 'terminal close');
+    },
+
+    async terminalSwitch(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('terminalSwitch params must be an object.');
+      }
+      const terminal = requireIdentifier(params.terminal, 'terminal');
+
+      const res = await exec([
+        'terminal',
+        'switch',
+        '--environment',
+        'local',
+        '--terminal',
+        terminal,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'terminal switch');
+      return { ...result };
+    },
+
+    async terminalShow(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('terminalShow params must be an object.');
+      }
+      const terminal = requireIdentifier(params.terminal, 'terminal');
+
+      const res = await exec([
+        'terminal',
+        'show',
+        '--environment',
+        'local',
+        '--terminal',
+        terminal,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'terminal show');
+      return { ...result };
+    },
+
+    async workerRead(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('workerRead params must be an object.');
+      }
+      const dispatchId = requireIdentifier(params.dispatchId, 'dispatchId');
+      const maxBytes = validateOptionalPositiveInt(params.maxBytes, 'maxBytes');
+
+      const res = await exec([
+        'orchestration',
+        'worker-read',
+        '--environment',
+        'local',
+        '--dispatch',
+        dispatchId,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'worker-read');
+      return parseWorkerRead(result, res, maxBytes);
+    },
+
+    async workerKeepOpen(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('workerKeepOpen params must be an object.');
+      }
+      const dispatchId = requireIdentifier(params.dispatchId, 'dispatchId');
+
+      const res = await exec([
+        'orchestration',
+        'worker-keep-open',
+        '--environment',
+        'local',
+        '--dispatch',
+        dispatchId,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'worker-keep-open');
+      return { ...result };
+    },
+
+    async runUse(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('runUse params must be an object.');
+      }
+      const runId = requireIdentifier(params.runId, 'runId');
+
+      const res = await exec([
+        'orchestration',
+        'run-use',
+        '--environment',
+        'local',
+        '--id',
+        runId,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'run-use');
+      return parseRunUse(result, res);
+    },
+
+    async reply(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('reply params must be an object.');
+      }
+      const messageId = requireIdentifier(params.messageId, 'messageId');
+      const text = requireNonEmptyString(params.text, 'text');
+      const run = validateOptionalIdentifier(params.run, 'run');
+
+      const bodyFile = writeTempBodyFile(text);
+      try {
+        const args = [
+          'orchestration',
+          'reply',
+          '--environment',
+          'local',
+          '--id',
+          messageId,
+          '--body-file',
+          bodyFile,
+        ];
+        if (run !== null) {
+          args.push('--run', run);
+        }
+        args.push('--json');
+        const res = await exec(args);
+        const result = parseJsonResult(res, 'reply');
+        return { ...result };
+      } finally {
+        removeTempBodyFileQuietly(bodyFile);
+      }
+    },
+
+    async inbox(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('inbox params must be an object.');
+      }
+      const run = validateOptionalIdentifier(params.run, 'run');
+      const terminal = validateOptionalIdentifier(params.terminal, 'terminal');
+      const limit = validateOptionalPositiveInt(params.limit, 'limit');
+
+      const args = ['orchestration', 'inbox', '--environment', 'local'];
+      if (run !== null) {
+        args.push('--run', run);
+      }
+      if (terminal !== null) {
+        args.push('--terminal', terminal);
+      }
+      if (limit !== undefined) {
+        args.push('--limit', String(limit));
+      }
+      args.push('--full', '--json');
+      const res = await exec(args);
+      const result = parseJsonResult(res, 'inbox');
+      return parseInbox(result, res);
+    },
+
+    async dispatchShow(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('dispatchShow params must be an object.');
+      }
+      const taskId = requireIdentifier(params.taskId, 'taskId');
+
+      const res = await exec([
+        'orchestration',
+        'dispatch-show',
+        '--environment',
+        'local',
+        '--task',
+        taskId,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'dispatch-show');
+      return { ...result };
+    },
+
+    async workerList(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('workerList params must be an object.');
+      }
+      const run = validateOptionalIdentifier(params.run, 'run');
+
+      const args = ['orchestration', 'worker-list', '--environment', 'local'];
+      if (run !== null) {
+        args.push('--run', run);
+      }
+      args.push('--json');
+      const res = await exec(args);
+      const result = parseJsonResult(res, 'worker-list');
+      return parseWorkerList(result, res);
     },
   };
 }

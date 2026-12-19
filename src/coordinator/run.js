@@ -5,11 +5,13 @@ import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, findWriteConflicts } from '../plan/index.js';
 import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
-import { createStore } from '../store/index.js';
+import { createStore, createWriteLockManager } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
+import { deriveWindowState, isWorkerProvenEnded } from './window.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
 const CONTROL_POLL_INTERVAL_MS = 50;
+const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 const CLOSED_TERMINAL_ACTION = 'closed_agent_terminal';
 const ACTIVE_STEP_STATUSES = new Set(['dispatching', 'running', 'waiting_human']);
@@ -20,7 +22,17 @@ const WRITE_HOLDING_STATUSES = new Set([
   'awaiting_acceptance',
 ]);
 const SKIP_DIRECT_STATUSES = new Set(['pending', 'awaiting_acceptance', 'failed']);
-const UNSUPPORTED_YET_ACTIONS = new Set(['retry', 'reply']);
+const SCHEDULER_VALID_STATUSES = new Set([
+  'pending',
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+  'accepted',
+  'failed',
+  'skipped',
+  'cancelled',
+]);
 
 function normalizeHandle(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
@@ -81,17 +93,105 @@ function buildConflictMap(plan) {
   return map;
 }
 
+function createEmptyStepState() {
+  return {
+    status: 'pending',
+    attempt: 0,
+    dispatchId: null,
+    taskId: null,
+    reason: null,
+    reasons: [],
+    verdict: null,
+    summary: null,
+    evidence: [],
+    specFile: null,
+    attachments: undefined,
+    startedAt: null,
+    endedAt: null,
+    lastActivityAt: null,
+    stalled: false,
+    question: null,
+    window: 'unknown',
+    attempts: [],
+    retryOfDispatchId: null,
+    retryOfTaskId: null,
+  };
+}
+
+function cloneQuestion(question) {
+  if (!question || typeof question !== 'object') {
+    return null;
+  }
+  if (typeof question.messageId !== 'string' || question.messageId.length === 0) {
+    return null;
+  }
+  return {
+    messageId: question.messageId,
+    text: typeof question.text === 'string' ? question.text : '',
+  };
+}
+
+function cloneAttempts(attempts) {
+  if (!Array.isArray(attempts)) {
+    return [];
+  }
+  return attempts
+    .filter((entry) => entry && typeof entry === 'object')
+    .map((entry) => ({
+      attempt: entry.attempt ?? 0,
+      dispatchId: entry.dispatchId ?? null,
+      status: entry.status ?? 'failed',
+      reason: entry.reason ?? null,
+    }));
+}
+
+function messageQuestionText(message) {
+  if (typeof message.body === 'string' && message.body.length > 0) {
+    return message.body;
+  }
+  if (typeof message.subject === 'string' && message.subject.length > 0) {
+    return message.subject;
+  }
+  return '';
+}
+
+function extractShowActivityToken(showInfo) {
+  if (!showInfo || typeof showInfo !== 'object') {
+    return null;
+  }
+  const value = showInfo.lastActivityAt ?? showInfo.updatedAt ?? showInfo.activityAt ?? null;
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
 export async function runCoordinator({
   workflowId,
   home,
   env = process.env,
   checkTimeoutMs = 5000,
+  stallAfterMs = DEFAULT_STALL_AFTER_MS,
+  takeover = false,
+  takeoverGeneration = null,
+  awaitControl = false,
+  awaitControlTimeoutMs = 30000,
 } = {}) {
   const resolvedHome = path.resolve(home ?? resolveHome(env));
   const store = createStore(resolvedHome);
+  const writeLocks = createWriteLockManager(resolvedHome);
   const handle = normalizeHandle(env?.ORCA_TERMINAL_HANDLE);
   const owner = `coordinator:${process.pid}@${handle ?? 'missing'}`;
-  const token = store.acquireOwnership(workflowId, { owner });
+  const token =
+    takeover && typeof takeoverGeneration === 'string' && takeoverGeneration.length > 0
+      ? store.takeoverOwnership(workflowId, {
+          owner,
+          pid: process.pid,
+          terminal: handle,
+          expectedGeneration: takeoverGeneration,
+        })
+      : store.acquireOwnership(workflowId, {
+          owner,
+          pid: process.pid,
+          terminal: handle,
+        });
 
   try {
     const plan = store.readPlan(workflowId);
@@ -104,27 +204,23 @@ export async function runCoordinator({
     const conflictMap = buildConflictMap(plan);
     const accepted = {};
     const dispatchToStepId = new Map();
+    const oldDispatchIds = new Set();
+    const lockBlockedSteps = new Map();
+    const lastShowActivity = new Map();
+    const lastReadText = new Map();
+    const lastProbeAt = new Map();
 
     for (const step of plan.steps) {
       stepById.set(step.id, step);
-      stepStates.set(step.id, {
-        status: 'pending',
-        attempt: 0,
-        dispatchId: null,
-        taskId: null,
-        reason: null,
-        reasons: [],
-        verdict: null,
-        summary: null,
-        evidence: [],
-        specFile: null,
-        attachments: undefined,
-      });
+      stepStates.set(step.id, createEmptyStepState());
     }
 
     let runId = null;
     let workflowStatus = 'starting';
+    let workflowStartedAt = new Date().toISOString();
     let paused = false;
+    let awaitControlActive = Boolean(awaitControl);
+    const awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
     let orca = null;
     const seenMessageIds = new Set();
     const handledRequestIds = new Set();
@@ -157,11 +253,30 @@ export async function runCoordinator({
       });
     }
 
+    function releaseStepWriteLock(stepId) {
+      const step = stepById.get(stepId);
+      if (!step || step.access !== 'write' || !source?.workspaceRoot) {
+        return;
+      }
+      lockBlockedSteps.delete(stepId);
+      try {
+        writeLocks.release({
+          workflowId,
+          stepId,
+          workspaceRoot: source.workspaceRoot,
+        });
+      } catch (error) {
+        process.stderr.write(
+          `Failed to release write lock for "${workflowId}/${stepId}": ${error.message}\n`,
+        );
+      }
+    }
+
     function schedulerState() {
       const steps = {};
       for (const [id, st] of stepStates) {
         steps[id] = {
-          status: st.status,
+          status: SCHEDULER_VALID_STATUSES.has(st.status) ? st.status : 'failed',
           attempt: st.attempt,
         };
       }
@@ -172,6 +287,11 @@ export async function runCoordinator({
       const map = new Map();
       for (const entry of schedule.blocked) {
         map.set(entry.stepId, entry.reason);
+      }
+      for (const [stepId, reason] of lockBlockedSteps) {
+        if (stepStates.get(stepId)?.status === 'pending' && !map.has(stepId)) {
+          map.set(stepId, reason);
+        }
       }
       return map;
     }
@@ -189,10 +309,18 @@ export async function runCoordinator({
           summary: st.summary,
           evidence: [...st.evidence],
           specFile: st.specFile,
+          startedAt: st.startedAt,
+          endedAt: st.endedAt,
+          lastActivityAt: st.lastActivityAt,
+          stalled: Boolean(st.stalled),
+          question: cloneQuestion(st.question),
+          window: st.window ?? 'unknown',
+          attempts: cloneAttempts(st.attempts),
         };
       }
       return {
         status,
+        startedAt: workflowStartedAt,
         runId,
         coordinatorTerminal: handle,
         paused,
@@ -210,13 +338,13 @@ export async function runCoordinator({
     function buildFailureReasons(blockedMap) {
       const reasons = [];
       for (const [id, st] of stepStates) {
-        if (st.status === 'failed') {
+        if (st.status === 'failed' || st.status === 'unknown') {
           if (st.reasons.length > 0) {
-            reasons.push(`Step "${id}" failed: ${st.reasons.join('; ')}`);
+            reasons.push(`Step "${id}" ${st.status}: ${st.reasons.join('; ')}`);
           } else if (st.reason) {
-            reasons.push(`Step "${id}" failed: ${st.reason}`);
+            reasons.push(`Step "${id}" ${st.status}: ${st.reason}`);
           } else {
-            reasons.push(`Step "${id}" failed.`);
+            reasons.push(`Step "${id}" ${st.status}.`);
           }
         } else if (st.status === 'skipped') {
           reasons.push(st.reason ? `Step "${id}" skipped: ${st.reason}` : `Step "${id}" skipped.`);
@@ -255,6 +383,10 @@ export async function runCoordinator({
           reasons: stepReasons,
           summary: st.summary,
           evidence: [...st.evidence],
+          startedAt: st.startedAt,
+          endedAt: st.endedAt,
+          window: st.window ?? 'unknown',
+          attempts: cloneAttempts(st.attempts),
         };
       }
 
@@ -304,10 +436,12 @@ export async function runCoordinator({
     }
 
     function failAllAndSettle(reason) {
+      const nowIso = new Date().toISOString();
       for (const st of stepStates.values()) {
         st.status = 'failed';
         st.reason = reason;
         st.reasons = [reason];
+        st.endedAt = nowIso;
       }
       return settle({ status: 'failed', reasons: [reason] });
     }
@@ -325,14 +459,21 @@ export async function runCoordinator({
       return false;
     }
 
-    function dispatchableSchedulerState() {
+    function dispatchableSchedulerState({ ignoreLockBlocked = false } = {}) {
       const steps = {};
       for (const [id, st] of stepStates) {
         const step = stepById.get(id);
-        const masked =
+        const maskedConflict =
           st.status === 'pending' && step.access === 'write' && hasActiveWriteConflict(id);
+        const maskedLock =
+          ignoreLockBlocked && st.status === 'pending' && lockBlockedSteps.has(id);
         steps[id] = {
-          status: masked ? 'awaiting_acceptance' : st.status,
+          status:
+            maskedConflict || maskedLock
+              ? 'awaiting_acceptance'
+              : SCHEDULER_VALID_STATUSES.has(st.status)
+                ? st.status
+                : 'failed',
           attempt: st.attempt,
         };
       }
@@ -347,6 +488,15 @@ export async function runCoordinator({
         }
       }
       return result;
+    }
+
+    function hasLockWaitingSteps() {
+      for (const [stepId] of lockBlockedSteps) {
+        if (stepStates.get(stepId)?.status === 'pending') {
+          return true;
+        }
+      }
+      return false;
     }
 
     function collectActivePendingCleanup(excludeStepId = null) {
@@ -368,22 +518,36 @@ export async function runCoordinator({
       let hasRunningOrDispatching = false;
       let hasHumanWait = false;
       let hasUnblockedPending = false;
+      let hasUnknownStep = false;
 
       for (const [id, st] of stepStates) {
         if (st.status !== 'accepted') {
           allAccepted = false;
         }
-        if (st.status === 'dispatching' || st.status === 'running') {
+        if (st.status === 'unknown') {
+          hasUnknownStep = true;
+        } else if (st.status === 'dispatching' || st.status === 'running') {
           hasRunningOrDispatching = true;
         } else if (st.status === 'waiting_human' || st.status === 'awaiting_acceptance') {
           hasHumanWait = true;
-        } else if (st.status === 'pending' && !blockedMap.has(id)) {
+        } else if (st.status === 'pending' && !schedule.blocked.some((b) => b.stepId === id)) {
           hasUnblockedPending = true;
         }
       }
 
+      if (hasUnknownStep) {
+        return { settleStatus: 'unknown', status: 'unknown', schedule, blockedMap };
+      }
+
       if (allAccepted) {
         return { settleStatus: 'succeeded', status: 'succeeded', schedule, blockedMap };
+      }
+
+      if (awaitControlActive && !hasRunningOrDispatching && !hasHumanWait && !hasUnblockedPending) {
+        if (Date.now() < awaitControlDeadline) {
+          return { settleStatus: null, status: 'waiting', schedule, blockedMap };
+        }
+        awaitControlActive = false;
       }
 
       if (!hasRunningOrDispatching && !hasHumanWait && !hasUnblockedPending) {
@@ -394,13 +558,14 @@ export async function runCoordinator({
         return { settleStatus: null, status: 'paused', schedule, blockedMap };
       }
 
+      const hasLockWaiting = hasLockWaitingSteps();
       const hasDispatchableNow =
         nextDispatchable(plan, dispatchableSchedulerState(), plan.maxParallel).ready.length > 0;
       if (!hasRunningOrDispatching && !hasDispatchableNow && hasHumanWait) {
         return { settleStatus: null, status: 'waiting', schedule, blockedMap };
       }
 
-      if (!hasRunningOrDispatching && !hasHumanWait && !hasDispatchableNow) {
+      if (!hasRunningOrDispatching && !hasHumanWait && !hasDispatchableNow && !hasLockWaiting) {
         return { settleStatus: 'failed', status: 'failed', schedule, blockedMap };
       }
 
@@ -433,11 +598,16 @@ export async function runCoordinator({
     }
 
     function cancelUnfinishedSteps(stopReason) {
-      for (const st of stepStates.values()) {
+      const nowIso = new Date().toISOString();
+      for (const [stepId, st] of stepStates) {
         if (st.status === 'pending' || st.status === 'awaiting_acceptance') {
           st.status = 'cancelled';
           st.reason = stopReason;
           st.reasons = [stopReason];
+          st.endedAt = nowIso;
+          st.question = null;
+          st.stalled = false;
+          releaseStepWriteLock(stepId);
         }
       }
     }
@@ -458,8 +628,9 @@ export async function runCoordinator({
 
       const pendingCleanup = [];
       const stopErrors = [];
+      const nowIso = new Date().toISOString();
 
-      for (const [, st] of active) {
+      for (const [stepId, st] of active) {
         if (!st.dispatchId || orca === null) {
           st.reason = 'stop not proven';
           st.reasons = ['stop not proven'];
@@ -472,6 +643,11 @@ export async function runCoordinator({
             st.status = 'cancelled';
             st.reason = stopReason;
             st.reasons = [stopReason];
+            st.endedAt = nowIso;
+            st.window = 'released';
+            st.question = null;
+            st.stalled = false;
+            releaseStepWriteLock(stepId);
           } else {
             st.reason = 'stop not proven';
             st.reasons = ['stop not proven'];
@@ -502,6 +678,150 @@ export async function runCoordinator({
       });
     }
 
+    async function handleRetry(req) {
+      const st = validateStepAction(req);
+      if (!st) {
+        return false;
+      }
+      if (st.status !== 'failed') {
+        writeReceipt(
+          req,
+          'rejected',
+          `Cannot retry step "${req.stepId}" in status "${st.status}".`,
+        );
+        return false;
+      }
+      if (st.dispatchId !== null) {
+        if (orca === null) {
+          writeReceipt(req, 'rejected', 'previous attempt is not proven ended');
+          return false;
+        }
+        let showInfo;
+        try {
+          showInfo = await orca.workerShow({ dispatch: st.dispatchId });
+        } catch {
+          writeReceipt(req, 'rejected', 'previous attempt is not proven ended');
+          return false;
+        }
+        if (!isWorkerProvenEnded(showInfo)) {
+          writeReceipt(req, 'rejected', 'previous attempt is not proven ended');
+          return false;
+        }
+      }
+
+      const previousAttempt = st.attempt;
+      const previousDispatchId = st.dispatchId;
+      const previousTaskId = st.taskId;
+      const previousReason = st.reason ?? (st.reasons.length > 0 ? st.reasons.join('; ') : null);
+
+      st.attempts.push({
+        attempt: previousAttempt,
+        dispatchId: previousDispatchId,
+        status: st.status,
+        reason: previousReason,
+      });
+
+      if (previousDispatchId !== null) {
+        oldDispatchIds.add(previousDispatchId);
+        dispatchToStepId.set(previousDispatchId, req.stepId);
+      }
+      st.retryOfDispatchId = previousDispatchId;
+      st.retryOfTaskId = previousTaskId;
+      st.status = 'pending';
+      st.dispatchId = null;
+      st.taskId = null;
+      st.reason = null;
+      st.reasons = [];
+      st.verdict = null;
+      st.summary = null;
+      st.evidence = [];
+      st.attachments = undefined;
+      st.startedAt = null;
+      st.endedAt = null;
+      st.lastActivityAt = null;
+      st.stalled = false;
+      st.question = null;
+      st.window = 'unknown';
+      delete accepted[req.stepId];
+      awaitControlActive = false;
+
+      store.appendEvent(workflowId, {
+        type: 'step_retried',
+        ...(runId !== null ? { runId } : {}),
+        stepId: req.stepId,
+        attempt: previousAttempt,
+        requestId: req.requestId,
+        ...(previousTaskId !== null ? { taskId: previousTaskId } : {}),
+        ...(previousDispatchId !== null ? { dispatchId: previousDispatchId } : {}),
+        payload: {
+          previousAttempt,
+          previousDispatchId,
+          previousReason,
+        },
+      });
+      writeReceipt(req, 'applied', null);
+      return true;
+    }
+
+    async function handleReply(req) {
+      const st = validateStepAction(req);
+      if (!st) {
+        return false;
+      }
+      if (st.status !== 'waiting_human' || st.question === null) {
+        writeReceipt(
+          req,
+          'rejected',
+          st.status === 'waiting_human' ? 'stale question' : `Cannot reply to step "${req.stepId}" in status "${st.status}".`,
+        );
+        return false;
+      }
+      const requestedMessageId = req.params?.messageId;
+      if (
+        requestedMessageId !== undefined &&
+        requestedMessageId !== null &&
+        requestedMessageId !== st.question.messageId
+      ) {
+        writeReceipt(req, 'rejected', 'stale question');
+        return false;
+      }
+      const text = typeof req.params?.text === 'string' ? req.params.text : '';
+      if (text.trim().length === 0) {
+        writeReceipt(req, 'rejected', 'reply requires params.text');
+        return false;
+      }
+      if (orca === null) {
+        writeReceipt(req, 'rejected', 'Orca client is unavailable');
+        return false;
+      }
+      const repliedMessageId = st.question.messageId;
+      try {
+        await orca.reply({ messageId: repliedMessageId, text, run: runId });
+      } catch (error) {
+        writeReceipt(req, 'rejected', error.message);
+        return false;
+      }
+
+      const nowIso = new Date().toISOString();
+      st.question = null;
+      st.status = 'running';
+      st.lastActivityAt = nowIso;
+      st.stalled = false;
+      store.appendEvent(workflowId, {
+        type: 'question_replied',
+        ...(runId !== null ? { runId } : {}),
+        stepId: req.stepId,
+        attempt: st.attempt,
+        requestId: req.requestId,
+        messageId: repliedMessageId,
+        ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+        ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+        payload: { messageId: repliedMessageId },
+      });
+      writeReceipt(req, 'applied', null);
+      return true;
+    }
+
     async function handleControlRequests(stopReason = 'Stopped by user request.') {
       const pendingRequests = readUnhandledRequests();
       let changed = false;
@@ -514,14 +834,29 @@ export async function runCoordinator({
           return { settled, changed: true };
         }
 
-        if (UNSUPPORTED_YET_ACTIONS.has(req.action)) {
-          writeReceipt(req, 'rejected', 'not supported yet');
+        if (req.action === 'retry') {
+          if (await handleRetry(req)) {
+            changed = true;
+          }
+          continue;
+        }
+
+        if (req.action === 'reply') {
+          if (await handleReply(req)) {
+            changed = true;
+          }
           continue;
         }
 
         if (req.action === 'pause') {
           paused = true;
           changed = true;
+          store.appendEvent(workflowId, {
+            type: 'paused',
+            ...(runId !== null ? { runId } : {}),
+            requestId: req.requestId,
+            payload: {},
+          });
           writeReceipt(req, 'applied', null);
           if (workflowStatus !== 'starting') {
             writeNonTerminalSnapshot('paused');
@@ -562,6 +897,8 @@ export async function runCoordinator({
           st.status = 'accepted';
           st.reason = null;
           st.reasons = [];
+          st.endedAt = st.endedAt ?? new Date().toISOString();
+          st.stalled = false;
           const acceptedEntry = {
             summary: st.summary,
             evidence: [...st.evidence],
@@ -570,6 +907,7 @@ export async function runCoordinator({
             acceptedEntry.attachments = st.attachments;
           }
           accepted[req.stepId] = acceptedEntry;
+          releaseStepWriteLock(req.stepId);
           store.appendEvent(workflowId, {
             type: 'step_accepted',
             ...(runId !== null ? { runId } : {}),
@@ -606,6 +944,9 @@ export async function runCoordinator({
           st.status = 'failed';
           st.reason = reason;
           st.reasons = [reason];
+          st.endedAt = st.endedAt ?? new Date().toISOString();
+          st.stalled = false;
+          releaseStepWriteLock(req.stepId);
           store.appendEvent(workflowId, {
             type: 'step_rejected',
             ...(runId !== null ? { runId } : {}),
@@ -631,6 +972,10 @@ export async function runCoordinator({
             st.status = 'skipped';
             st.reason = skipReason;
             st.reasons = [skipReason];
+            st.endedAt = new Date().toISOString();
+            st.question = null;
+            st.stalled = false;
+            releaseStepWriteLock(req.stepId);
             store.appendEvent(workflowId, {
               type: 'step_skipped',
               ...(runId !== null ? { runId } : {}),
@@ -678,6 +1023,11 @@ export async function runCoordinator({
               st.status = 'skipped';
               st.reason = skipReason;
               st.reasons = [skipReason];
+              st.endedAt = new Date().toISOString();
+              st.window = 'released';
+              st.question = null;
+              st.stalled = false;
+              releaseStepWriteLock(req.stepId);
               store.appendEvent(workflowId, {
                 type: 'step_skipped',
                 ...(runId !== null ? { runId } : {}),
@@ -721,9 +1071,16 @@ export async function runCoordinator({
 
     async function dispatchReadySteps() {
       let changed = false;
+      const deferredLockSteps = new Set();
 
       while (true) {
-        const schedule = nextDispatchable(plan, dispatchableSchedulerState(), plan.maxParallel);
+        const state = dispatchableSchedulerState();
+        for (const id of deferredLockSteps) {
+          if (state.steps[id]?.status === 'pending') {
+            state.steps[id].status = 'awaiting_acceptance';
+          }
+        }
+        const schedule = nextDispatchable(plan, state, plan.maxParallel);
         if (schedule.ready.length === 0) {
           break;
         }
@@ -738,6 +1095,7 @@ export async function runCoordinator({
             st.status = 'failed';
             st.reasons = reasons;
             st.reason = reasons.join('; ');
+            st.endedAt = new Date().toISOString();
             store.appendEvent(workflowId, {
               type: 'write_path_check_failed',
               runId,
@@ -756,6 +1114,7 @@ export async function runCoordinator({
           st.status = 'failed';
           st.reasons = reasons;
           st.reason = reasons.join('; ');
+          st.endedAt = new Date().toISOString();
           store.appendEvent(workflowId, {
             type: 'step_blocked',
             runId,
@@ -767,6 +1126,30 @@ export async function runCoordinator({
           continue;
         }
 
+        if (step.access === 'write' && source?.workspaceRoot) {
+          const lockRes = writeLocks.acquire({
+            workflowId,
+            stepId,
+            attempt: st.attempt + 1,
+            workspaceRoot: source.workspaceRoot,
+            paths: step.paths,
+            owner,
+          });
+          if (!lockRes.ok) {
+            const lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+            if (lockBlockedSteps.get(stepId) !== lockReason) {
+              lockBlockedSteps.set(stepId, lockReason);
+              changed = true;
+            }
+            deferredLockSteps.add(stepId);
+            continue;
+          }
+          if (lockBlockedSteps.has(stepId)) {
+            lockBlockedSteps.delete(stepId);
+            changed = true;
+          }
+        }
+
         st.attempt += 1;
         const specPath = path.join(resolvedHome, 'specs', workflowId, `${step.id}-${st.attempt}.md`);
         ensureDir(path.dirname(specPath));
@@ -774,6 +1157,8 @@ export async function runCoordinator({
         writeFileAtomic(specPath, specContent);
         st.specFile = specPath;
 
+        const nowIso = new Date().toISOString();
+        const retryOf = st.retryOfDispatchId;
         st.status = 'dispatching';
         st.dispatchId = null;
         st.taskId = null;
@@ -783,6 +1168,12 @@ export async function runCoordinator({
         st.summary = null;
         st.evidence = [];
         st.attachments = undefined;
+        st.startedAt = nowIso;
+        st.endedAt = null;
+        st.lastActivityAt = nowIso;
+        st.stalled = false;
+        st.question = null;
+        st.window = 'open';
 
         store.appendEvent(workflowId, {
           type: 'dispatch_intent',
@@ -790,20 +1181,28 @@ export async function runCoordinator({
           stepId: step.id,
           attempt: st.attempt,
           agent: step.agent,
-          payload: { specFile: specPath },
+          payload: {
+            specFile: specPath,
+            ...(retryOf ? { retryOf } : {}),
+          },
         });
 
         let started;
         try {
-          started = await orca.workerStart({
+          const startParams = {
             worktree: 'current',
             agent: step.agent,
             specFile: specPath,
             run: runId,
-          });
+          };
+          if (retryOf) {
+            startParams.retryOf = retryOf;
+          }
+          started = await orca.workerStart(startParams);
         } catch (error) {
           st.reason = error.message;
           st.reasons = [error.message];
+          st.window = 'unknown';
           store.appendEvent(workflowId, {
             type: 'dispatch_failed',
             runId,
@@ -831,7 +1230,20 @@ export async function runCoordinator({
         st.status = 'running';
         st.reason = null;
         st.reasons = [];
+        st.retryOfDispatchId = null;
+        st.retryOfTaskId = null;
+        st.window = started.keptOpen === true ? 'retained' : 'open';
+        st.lastActivityAt = new Date().toISOString();
         dispatchToStepId.set(started.dispatchId, step.id);
+
+        if (step.access === 'write' && source?.workspaceRoot) {
+          writeLocks.updateDispatch({
+            workflowId,
+            stepId: step.id,
+            workspaceRoot: source.workspaceRoot,
+            dispatchId: started.dispatchId,
+          });
+        }
 
         store.appendEvent(workflowId, {
           type: 'dispatched',
@@ -847,6 +1259,8 @@ export async function runCoordinator({
             terminal: started.terminal ?? null,
             workspace: started.workspace ?? null,
             agent: started.agent ?? step.agent,
+            keptOpen: started.keptOpen === true,
+            ...(retryOf ? { retryOf } : {}),
           },
         });
         writeNonTerminalSnapshot(paused ? 'paused' : 'running');
@@ -858,6 +1272,7 @@ export async function runCoordinator({
 
     function handleMessages(messages) {
       let changed = false;
+      const nowIso = new Date().toISOString();
 
       for (const message of messages) {
         if (message?.malformed === true) {
@@ -892,6 +1307,25 @@ export async function runCoordinator({
 
         const routedStepId =
           typeof msgDispatchId === 'string' ? dispatchToStepId.get(msgDispatchId) : undefined;
+
+        if (typeof msgDispatchId === 'string' && oldDispatchIds.has(msgDispatchId)) {
+          store.appendEvent(workflowId, {
+            type: 'message_ignored',
+            runId,
+            messageId: message.id,
+            dispatchId: msgDispatchId,
+            ...(routedStepId ? { stepId: routedStepId } : {}),
+            payload: {
+              reason: 'stale dispatch',
+              stale: true,
+              stepId: routedStepId ?? null,
+              actualDispatchId: msgDispatchId,
+              expectedDispatchId: routedStepId ? stepStates.get(routedStepId).dispatchId : null,
+            },
+          });
+          continue;
+        }
+
         if (!routedStepId) {
           const ignoredEvent = {
             type: 'message_ignored',
@@ -911,15 +1345,31 @@ export async function runCoordinator({
 
         const step = stepById.get(routedStepId);
         const st = stepStates.get(routedStepId);
-        if (
-          msgDispatchId !== st.dispatchId ||
-          (st.status !== 'running' && st.status !== 'waiting_human')
-        ) {
+        if (msgDispatchId !== st.dispatchId) {
           store.appendEvent(workflowId, {
             type: 'message_ignored',
             runId,
             messageId: message.id,
             dispatchId: msgDispatchId,
+            stepId: routedStepId,
+            payload: {
+              reason: 'stale dispatch',
+              stale: true,
+              stepId: routedStepId,
+              actualDispatchId: msgDispatchId,
+              expectedDispatchId: st.dispatchId,
+            },
+          });
+          continue;
+        }
+
+        if (st.status !== 'running' && st.status !== 'waiting_human') {
+          store.appendEvent(workflowId, {
+            type: 'message_ignored',
+            runId,
+            messageId: message.id,
+            dispatchId: msgDispatchId,
+            stepId: routedStepId,
             payload: {
               reason: 'step not active',
               stepId: routedStepId,
@@ -929,8 +1379,23 @@ export async function runCoordinator({
           continue;
         }
 
+        st.lastActivityAt = nowIso;
+        st.stalled = false;
+
         if (message.type === 'question' || message.type === 'escalation') {
+          const text = messageQuestionText(message);
           st.status = 'waiting_human';
+          st.question = { messageId: message.id, text };
+          store.appendEvent(workflowId, {
+            type: 'question_received',
+            runId,
+            stepId: step.id,
+            attempt: st.attempt,
+            taskId: st.taskId ?? undefined,
+            dispatchId: st.dispatchId,
+            messageId: message.id,
+            payload: { kind: message.type, messageId: message.id, text },
+          });
           changed = true;
           process.stdout.write(
             `Workflow ${workflowId} step ${step.id} is waiting (${message.type}). Open the worker tab for dispatch ${st.dispatchId}.\n`,
@@ -950,6 +1415,9 @@ export async function runCoordinator({
           st.evidence = evidence;
           st.reasons = validation.reasons;
           st.attachments = report?.attachments;
+          st.endedAt = nowIso;
+          st.question = null;
+          st.stalled = false;
 
           if (validation.verdict === 'passed') {
             st.status = 'accepted';
@@ -962,6 +1430,7 @@ export async function runCoordinator({
               acceptedEntry.attachments = report.attachments;
             }
             accepted[step.id] = acceptedEntry;
+            releaseStepWriteLock(step.id);
             store.appendEvent(workflowId, {
               type: 'step_accepted',
               runId,
@@ -988,6 +1457,7 @@ export async function runCoordinator({
           } else {
             st.status = 'failed';
             st.reason = validation.reasons.join('; ');
+            releaseStepWriteLock(step.id);
             store.appendEvent(workflowId, {
               type: 'step_failed',
               runId,
@@ -1006,17 +1476,460 @@ export async function runCoordinator({
       return changed;
     }
 
+    async function probeActiveSteps() {
+      if (orca === null) {
+        return false;
+      }
+      let changed = false;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+
+      for (const [stepId, st] of activeSteps()) {
+        if (!st.dispatchId) {
+          continue;
+        }
+        const lastActMs = Date.parse(st.lastActivityAt ?? st.startedAt ?? nowIso);
+        if (!Number.isFinite(lastActMs) || nowMs - lastActMs < stallAfterMs) {
+          continue;
+        }
+        const prevProbe = lastProbeAt.get(st.dispatchId) ?? 0;
+        if (nowMs - prevProbe < Math.max(50, Math.min(stallAfterMs, 1000))) {
+          continue;
+        }
+        lastProbeAt.set(st.dispatchId, nowMs);
+
+        let showInfo = null;
+        let sawActivity = false;
+        try {
+          showInfo = await orca.workerShow({ dispatch: st.dispatchId });
+          const nextWindow = deriveWindowState(showInfo);
+          if (nextWindow !== st.window) {
+            st.window = nextWindow;
+            changed = true;
+          }
+          const actToken = extractShowActivityToken(showInfo);
+          if (actToken !== null && lastShowActivity.get(st.dispatchId) !== actToken) {
+            if (lastShowActivity.has(st.dispatchId) || Date.parse(actToken) > lastActMs) {
+              sawActivity = true;
+            }
+            lastShowActivity.set(st.dispatchId, actToken);
+          }
+        } catch {
+          showInfo = null;
+        }
+
+        try {
+          const readInfo = await orca.workerRead({ dispatchId: st.dispatchId, maxBytes: 4096 });
+          const prevText = lastReadText.get(st.dispatchId);
+          if (prevText !== undefined && readInfo.text !== prevText) {
+            sawActivity = true;
+          }
+          lastReadText.set(st.dispatchId, readInfo.text);
+        } catch {
+          undefined;
+        }
+
+        if (sawActivity) {
+          st.lastActivityAt = nowIso;
+          if (st.stalled) {
+            st.stalled = false;
+          }
+          changed = true;
+          continue;
+        }
+
+        if (!st.stalled) {
+          st.stalled = true;
+          store.appendEvent(workflowId, {
+            type: 'stall_suspected',
+            ...(runId !== null ? { runId } : {}),
+            stepId,
+            attempt: st.attempt,
+            ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+            dispatchId: st.dispatchId,
+            payload: {
+              lastActivityAt: st.lastActivityAt,
+              workerStatus: showInfo?.state ?? st.status,
+              liveness: showInfo?.liveness ?? null,
+            },
+          });
+          changed = true;
+        }
+      }
+
+      return changed;
+    }
+
+    function applyEventToState(ev, pendingIntents) {
+      if (typeof ev.runId === 'string' && ev.runId.length > 0 && runId === null) {
+        runId = ev.runId;
+      }
+      if (ev.type === 'submitted' && typeof ev.time === 'string') {
+        workflowStartedAt = ev.time;
+      }
+      if (ev.type === 'run_bound' && typeof ev.payload?.runId === 'string') {
+        runId = ev.payload.runId;
+      }
+      if (ev.type === 'paused') {
+        paused = true;
+      }
+      if (ev.type === 'resumed') {
+        paused = false;
+      }
+      if (typeof ev.messageId === 'string' && ev.messageId.length > 0) {
+        seenMessageIds.add(ev.messageId);
+      }
+      if (ev.type === 'message' && typeof ev.payload?.id === 'string') {
+        seenMessageIds.add(ev.payload.id);
+      }
+
+      const stepId = typeof ev.stepId === 'string' ? ev.stepId : null;
+      if (!stepId || !stepStates.has(stepId)) {
+        return;
+      }
+      const st = stepStates.get(stepId);
+      const intentKey = `${stepId}:${ev.attempt ?? st.attempt}`;
+
+      if (ev.type === 'dispatch_intent') {
+        st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
+        st.status = 'dispatching';
+        st.specFile = ev.payload?.specFile ?? st.specFile;
+        st.startedAt = st.startedAt ?? ev.time ?? null;
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        pendingIntents.set(intentKey, {
+          seq: ev.seq,
+          stepId,
+          attempt: ev.attempt ?? st.attempt,
+          agent: ev.agent ?? stepById.get(stepId)?.agent ?? null,
+          specFile: ev.payload?.specFile ?? null,
+          time: ev.time ?? null,
+          taskId: ev.taskId ?? st.taskId ?? null,
+        });
+        return;
+      }
+
+      if (ev.type === 'dispatched') {
+        pendingIntents.delete(intentKey);
+        st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
+        st.dispatchId = ev.dispatchId ?? ev.payload?.dispatchId ?? st.dispatchId;
+        st.taskId = ev.taskId ?? ev.payload?.taskId ?? st.taskId;
+        st.status = 'running';
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        st.window = ev.payload?.keptOpen === true ? 'retained' : 'open';
+        if (st.dispatchId) {
+          dispatchToStepId.set(st.dispatchId, stepId);
+        }
+        return;
+      }
+
+      if (ev.type === 'dispatch_failed') {
+        pendingIntents.delete(intentKey);
+        st.reason = ev.payload?.message ?? st.reason;
+        st.reasons = ev.payload?.message ? [ev.payload.message] : st.reasons;
+        st.window = 'unknown';
+        return;
+      }
+
+      if (ev.type === 'intent_adopted') {
+        pendingIntents.delete(intentKey);
+        st.dispatchId = ev.dispatchId ?? ev.payload?.dispatchId ?? st.dispatchId;
+        st.taskId = ev.taskId ?? ev.payload?.taskId ?? st.taskId;
+        st.status = 'running';
+        st.window = 'open';
+        if (st.dispatchId) {
+          dispatchToStepId.set(st.dispatchId, stepId);
+        }
+        return;
+      }
+
+      if (ev.type === 'intent_unresolved') {
+        pendingIntents.delete(intentKey);
+        st.status = 'unknown';
+        st.reason = ev.payload?.reason ?? st.reason;
+        st.reasons = ev.payload?.reasons ?? (ev.payload?.reason ? [ev.payload.reason] : st.reasons);
+        return;
+      }
+
+      if (ev.type === 'question_received') {
+        st.status = 'waiting_human';
+        st.question = {
+          messageId: ev.messageId ?? ev.payload?.messageId ?? '',
+          text: ev.payload?.text ?? '',
+        };
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'question_replied') {
+        st.status = 'running';
+        st.question = null;
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'stall_suspected') {
+        st.stalled = true;
+        return;
+      }
+
+      if (ev.type === 'step_awaiting_acceptance') {
+        st.status = 'awaiting_acceptance';
+        st.verdict = ev.payload?.verdict ?? st.verdict;
+        st.endedAt = ev.time ?? st.endedAt;
+        st.question = null;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'step_accepted') {
+        st.status = 'accepted';
+        st.reason = null;
+        st.reasons = [];
+        st.verdict = ev.payload?.verdict ?? st.verdict;
+        st.endedAt = ev.time ?? st.endedAt;
+        st.question = null;
+        st.stalled = false;
+        if (st.summary !== null) {
+          accepted[stepId] = {
+            summary: st.summary,
+            evidence: [...st.evidence],
+            ...(st.attachments !== undefined ? { attachments: st.attachments } : {}),
+          };
+        }
+        return;
+      }
+
+      if (ev.type === 'step_rejected') {
+        st.status = 'failed';
+        st.reason = ev.payload?.reason ?? st.reason;
+        st.reasons = ev.payload?.reason ? [ev.payload.reason] : st.reasons;
+        st.endedAt = ev.time ?? st.endedAt;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'step_failed') {
+        st.status = 'failed';
+        st.verdict = ev.payload?.verdict ?? st.verdict;
+        st.reasons = Array.isArray(ev.payload?.reasons) ? [...ev.payload.reasons] : st.reasons;
+        st.reason = st.reasons.join('; ') || st.reason;
+        st.endedAt = ev.time ?? st.endedAt;
+        st.question = null;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'step_skipped') {
+        st.status = 'skipped';
+        st.reason = ev.payload?.reason ?? 'Skipped by user request.';
+        st.reasons = [st.reason];
+        st.endedAt = ev.time ?? st.endedAt;
+        st.question = null;
+        st.stalled = false;
+        return;
+      }
+
+      if (ev.type === 'step_retried') {
+        const prevDispatch = ev.payload?.previousDispatchId ?? ev.dispatchId ?? null;
+        st.attempts.push({
+          attempt: ev.payload?.previousAttempt ?? st.attempt,
+          dispatchId: prevDispatch,
+          status: 'failed',
+          reason: ev.payload?.previousReason ?? st.reason,
+        });
+        if (prevDispatch) {
+          oldDispatchIds.add(prevDispatch);
+          dispatchToStepId.set(prevDispatch, stepId);
+        }
+        st.retryOfDispatchId = prevDispatch;
+        st.status = 'pending';
+        st.dispatchId = null;
+        st.taskId = null;
+        st.reason = null;
+        st.reasons = [];
+        st.verdict = null;
+        st.summary = null;
+        st.evidence = [];
+        st.startedAt = null;
+        st.endedAt = null;
+        st.lastActivityAt = null;
+        st.stalled = false;
+        st.question = null;
+        st.window = 'unknown';
+        delete accepted[stepId];
+        return;
+      }
+
+      if (ev.type === 'message' && ev.payload?.type === 'worker_done') {
+        const report = parseReport(ev.payload.body);
+        if (report) {
+          if (typeof report.summary === 'string') {
+            st.summary = report.summary;
+          }
+          if (Array.isArray(report.evidence)) {
+            st.evidence = report.evidence;
+          }
+          if (report.attachments !== undefined) {
+            st.attachments = report.attachments;
+          }
+        }
+      }
+    }
+
+    async function reconcilePendingIntents(pendingIntents) {
+      if (pendingIntents.size === 0) {
+        return { settled: null, changed: false };
+      }
+      const claimedDispatches = new Set(oldDispatchIds);
+      for (const st of stepStates.values()) {
+        if (st.dispatchId) {
+          claimedDispatches.add(st.dispatchId);
+        }
+        for (const old of st.attempts) {
+          if (old.dispatchId) {
+            claimedDispatches.add(old.dispatchId);
+          }
+        }
+      }
+
+      let inboxMessages = [];
+      try {
+        inboxMessages = await orca.inbox({ run: runId });
+      } catch {
+        inboxMessages = [];
+      }
+
+      let changed = false;
+      const unresolvedReasons = [];
+      const unresolvedCleanup = [];
+
+      for (const intent of pendingIntents.values()) {
+        const st = stepStates.get(intent.stepId);
+        const candidates = new Map();
+
+        if (intent.taskId) {
+          try {
+            const shown = await orca.dispatchShow({ taskId: intent.taskId });
+            const dispId = shown?.dispatchId ?? shown?.dispatch?.dispatchId ?? null;
+            if (typeof dispId === 'string' && dispId.length > 0 && !claimedDispatches.has(dispId)) {
+              candidates.set(dispId, {
+                dispatchId: dispId,
+                taskId: shown?.taskId ?? intent.taskId,
+                window: deriveWindowState(shown),
+                message: null,
+              });
+            }
+          } catch {
+            undefined;
+          }
+        }
+
+        for (const msg of inboxMessages) {
+          const dispId = msg?.payload?.dispatchId;
+          if (typeof dispId !== 'string' || dispId.length === 0) {
+            continue;
+          }
+          if (claimedDispatches.has(dispId)) {
+            continue;
+          }
+          const taskId = typeof msg?.payload?.taskId === 'string' ? msg.payload.taskId : null;
+          if (!candidates.has(dispId)) {
+            candidates.set(dispId, {
+              dispatchId: dispId,
+              taskId,
+              window: 'open',
+              message: msg,
+            });
+          }
+        }
+
+        const intentId = `intent:${intent.seq}`;
+        const checkCommand = intent.taskId
+          ? `orca orchestration dispatch-show --task ${intent.taskId} --json; orca orchestration inbox --run ${runId} --full --json`
+          : `orca orchestration inbox --run ${runId} --full --json`;
+
+        if (candidates.size === 1) {
+          const [match] = candidates.values();
+          claimedDispatches.add(match.dispatchId);
+          st.dispatchId = match.dispatchId;
+          st.taskId = match.taskId ?? st.taskId;
+          st.status = 'running';
+          st.window = match.window;
+          st.reason = null;
+          st.reasons = [];
+          dispatchToStepId.set(match.dispatchId, intent.stepId);
+          store.appendEvent(workflowId, {
+            type: 'intent_adopted',
+            runId,
+            stepId: intent.stepId,
+            attempt: intent.attempt,
+            ...(st.taskId ? { taskId: st.taskId } : {}),
+            dispatchId: match.dispatchId,
+            payload: {
+              intentId,
+              intentSeq: intent.seq,
+              dispatchId: match.dispatchId,
+              taskId: st.taskId,
+            },
+          });
+          if (match.message && typeof match.message.id === 'string' && !seenMessageIds.has(match.message.id)) {
+            handleMessages([match.message]);
+          }
+          changed = true;
+          continue;
+        }
+
+        const missingDesc =
+          candidates.size === 0
+            ? 'missing worker-start receipt (0 matching Orca dispatches)'
+            : `missing worker-start receipt (${candidates.size} matching Orca dispatches)`;
+        const detail = `${intentId}: ${missingDesc}. Check with: ${checkCommand}`;
+        st.status = 'unknown';
+        st.reason = detail;
+        st.reasons = [detail];
+        st.window = 'unknown';
+        unresolvedReasons.push(detail);
+        unresolvedCleanup.push(buildCleanupEntry(null));
+        store.appendEvent(workflowId, {
+          type: 'intent_unresolved',
+          runId,
+          stepId: intent.stepId,
+          attempt: intent.attempt,
+          payload: {
+            intentId,
+            intentSeq: intent.seq,
+            matchCount: candidates.size,
+            missing: missingDesc,
+            checkCommand,
+            reason: detail,
+            reasons: [detail],
+          },
+        });
+        changed = true;
+      }
+
+      if (unresolvedReasons.length > 0) {
+        return {
+          settled: settle({
+            status: 'unknown',
+            reasons: unresolvedReasons,
+            pendingCleanup: unresolvedCleanup,
+          }),
+          changed: true,
+        };
+      }
+
+      return { settled: null, changed };
+    }
+
     if (!handle) {
       return failAllAndSettle('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
     }
 
     if (source?.submitterTerminal && handle === source.submitterTerminal) {
       return failAllAndSettle('Coordinator terminal handle matches submitter terminal handle.');
-    }
-
-    const preBindControl = await handleControlRequests('Stopped before run binding.');
-    if (preBindControl.settled !== null) {
-      return preBindControl.settled;
     }
 
     try {
@@ -1026,30 +1939,242 @@ export async function runCoordinator({
       return failAllAndSettle(error.message);
     }
 
-    let createdRun;
-    try {
-      createdRun = await orca.runCreate({ objective: `orca-workflow ${workflowId}` });
-    } catch (error) {
-      return failAllAndSettle(error.message);
-    }
-    runId = createdRun.runId;
+    if (takeover) {
+      const quarantine = store.quarantineEventsTail(workflowId);
+      if (quarantine.quarantined) {
+        store.appendEvent(workflowId, {
+          type: 'tail_quarantined',
+          payload: {
+            file: quarantine.file,
+            bytes: quarantine.bytes,
+            validEvents: quarantine.validEvents,
+          },
+        });
+      }
 
-    let currentRun;
-    try {
-      currentRun = await orca.runCurrent();
-    } catch (error) {
-      return failAllAndSettle(error.message);
+      const snapshot = store.readSnapshot(workflowId);
+      const { events } = store.readEvents(workflowId);
+      const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
+
+      for (let i = 0; i < events.length; i += 1) {
+        if (events[i].seq !== i + 1) {
+          const gapReason = `Unexplained event sequence gap: expected seq ${i + 1}, got ${events[i].seq}.`;
+          store.appendEvent(workflowId, {
+            type: 'replay_gap',
+            ...(snapshot?.runId ? { runId: snapshot.runId } : {}),
+            payload: { expectedSeq: i + 1, actualSeq: events[i].seq, reason: gapReason },
+          });
+          return settle({ status: 'unknown', reasons: [gapReason], pendingCleanup: [buildCleanupEntry(null)] });
+        }
+      }
+
+      if (snapshotSeq > events.length) {
+        const gapReason = `Unexplained event sequence gap: snapshot lastSeq ${snapshotSeq} exceeds journal length ${events.length}.`;
+        store.appendEvent(workflowId, {
+          type: 'replay_gap',
+          ...(snapshot?.runId ? { runId: snapshot.runId } : {}),
+          payload: { expectedSeq: snapshotSeq, actualSeq: events.length, reason: gapReason },
+        });
+        return settle({ status: 'unknown', reasons: [gapReason], pendingCleanup: [buildCleanupEntry(null)] });
+      }
+
+      runId = snapshot?.runId ?? null;
+      workflowStartedAt = snapshot?.startedAt ?? workflowStartedAt;
+      paused = snapshot?.paused === true;
+
+      if (snapshot?.steps && typeof snapshot.steps === 'object') {
+        for (const [id, raw] of Object.entries(snapshot.steps)) {
+          if (!stepStates.has(id) || !raw || typeof raw !== 'object') {
+            continue;
+          }
+          const st = stepStates.get(id);
+          st.status = typeof raw.status === 'string' ? raw.status : 'pending';
+          st.attempt = typeof raw.attempt === 'number' ? raw.attempt : 0;
+          st.dispatchId = raw.dispatchId ?? null;
+          st.taskId = raw.taskId ?? null;
+          st.reason = raw.reason ?? null;
+          st.reasons = raw.reason ? [raw.reason] : [];
+          st.verdict = raw.verdict ?? null;
+          st.summary = raw.summary ?? null;
+          st.evidence = Array.isArray(raw.evidence) ? [...raw.evidence] : [];
+          st.specFile = raw.specFile ?? null;
+          st.startedAt = raw.startedAt ?? null;
+          st.endedAt = raw.endedAt ?? null;
+          st.lastActivityAt = raw.lastActivityAt ?? null;
+          st.stalled = raw.stalled === true;
+          st.question = cloneQuestion(raw.question);
+          st.window = typeof raw.window === 'string' ? raw.window : 'unknown';
+          st.attempts = cloneAttempts(raw.attempts);
+          if (st.dispatchId) {
+            dispatchToStepId.set(st.dispatchId, id);
+          }
+          for (const old of st.attempts) {
+            if (old.dispatchId) {
+              oldDispatchIds.add(old.dispatchId);
+              dispatchToStepId.set(old.dispatchId, id);
+            }
+          }
+          if (st.status === 'accepted' && st.summary !== null) {
+            accepted[id] = {
+              summary: st.summary,
+              evidence: [...st.evidence],
+            };
+          }
+        }
+      }
+
+      const pendingIntents = new Map();
+      for (const ev of events) {
+        if (typeof ev.runId === 'string' && ev.runId.length > 0 && runId === null) {
+          runId = ev.runId;
+        }
+        if (ev.type === 'run_bound' && typeof ev.payload?.runId === 'string') {
+          runId = ev.payload.runId;
+        }
+        if (ev.type === 'submitted' && typeof ev.time === 'string') {
+          workflowStartedAt = ev.time;
+        }
+        if (typeof ev.messageId === 'string' && ev.messageId.length > 0) {
+          seenMessageIds.add(ev.messageId);
+        }
+        if (ev.type === 'message' && typeof ev.payload?.id === 'string') {
+          seenMessageIds.add(ev.payload.id);
+        }
+        if (ev.type === 'step_retried' && ev.payload?.previousDispatchId) {
+          oldDispatchIds.add(ev.payload.previousDispatchId);
+          if (typeof ev.stepId === 'string') {
+            dispatchToStepId.set(ev.payload.previousDispatchId, ev.stepId);
+          }
+        }
+        const stepId = typeof ev.stepId === 'string' ? ev.stepId : null;
+        if (stepId && stepStates.has(stepId)) {
+          const intentKey = `${stepId}:${ev.attempt ?? 0}`;
+          if (ev.type === 'dispatch_intent') {
+            pendingIntents.set(intentKey, {
+              seq: ev.seq,
+              stepId,
+              attempt: ev.attempt ?? 0,
+              agent: ev.agent ?? stepById.get(stepId)?.agent ?? null,
+              specFile: ev.payload?.specFile ?? null,
+              time: ev.time ?? null,
+              taskId: ev.taskId ?? stepStates.get(stepId).taskId ?? null,
+            });
+          } else if (
+            ev.type === 'dispatched' ||
+            ev.type === 'dispatch_failed' ||
+            ev.type === 'intent_adopted' ||
+            ev.type === 'intent_unresolved'
+          ) {
+            pendingIntents.delete(intentKey);
+          }
+        }
+        if (ev.seq > snapshotSeq) {
+          applyEventToState(ev, pendingIntents);
+        }
+      }
+
+      if (!runId) {
+        const reason = 'Cannot take over workflow without a bound runId.';
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: [buildCleanupEntry(null)] });
+      }
+
+      let useResult;
+      try {
+        useResult = await orca.runUse({ runId });
+      } catch (error) {
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          runId,
+          payload: { reason: error.message },
+        });
+        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      const boundHandle = useResult.coordinatorHandle ?? useResult.coordinator_handle ?? null;
+      if (boundHandle !== null && boundHandle !== handle) {
+        const reason = `binding mismatch: expected coordinator_handle ${handle}, got ${boundHandle}`;
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          runId,
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      let currentRun;
+      try {
+        currentRun = await orca.runCurrent();
+      } catch (error) {
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          runId,
+          payload: { reason: error.message },
+        });
+        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      if (currentRun.runId !== runId) {
+        const reason = `binding mismatch: expected ${runId}, got ${currentRun.runId}`;
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          runId,
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      store.appendEvent(workflowId, {
+        type: 'run_taken_over',
+        runId,
+        payload: {
+          runId,
+          coordinatorTerminal: handle,
+          previousTerminal: snapshot?.coordinatorTerminal ?? null,
+          generation: token.generation,
+        },
+      });
+
+      const reconciled = await reconcilePendingIntents(pendingIntents);
+      if (reconciled.settled !== null) {
+        return reconciled.settled;
+      }
+    } else {
+      const preBindControl = await handleControlRequests('Stopped before run binding.');
+      if (preBindControl.settled !== null) {
+        return preBindControl.settled;
+      }
+
+      let createdRun;
+      try {
+        createdRun = await orca.runCreate({ objective: `orca-workflow ${workflowId}` });
+      } catch (error) {
+        return failAllAndSettle(error.message);
+      }
+      runId = createdRun.runId;
+
+      let currentRun;
+      try {
+        currentRun = await orca.runCurrent();
+      } catch (error) {
+        return failAllAndSettle(error.message);
+      }
+
+      if (currentRun.runId !== runId) {
+        return failAllAndSettle(`binding mismatch: expected ${runId}, got ${currentRun.runId}`);
+      }
+
+      workflowStartedAt = new Date().toISOString();
+      store.appendEvent(workflowId, {
+        type: 'run_bound',
+        runId,
+        payload: { runId, coordinatorTerminal: handle },
+      });
     }
 
-    if (currentRun.runId !== runId) {
-      return failAllAndSettle(`binding mismatch: expected ${runId}, got ${currentRun.runId}`);
-    }
-
-    store.appendEvent(workflowId, {
-      type: 'run_bound',
-      runId,
-      payload: { runId, coordinatorTerminal: handle },
-    });
     const initialEval = evaluateWorkflow();
     writeNonTerminalSnapshot(initialEval.status, initialEval.blockedMap);
 
@@ -1091,13 +2216,18 @@ export async function runCoordinator({
         continue;
       }
 
+      const effectiveCheckTimeout = Math.max(
+        50,
+        Math.min(checkTimeoutMs, stallAfterMs),
+      );
+
       let messages;
       try {
         messages = await orca.check({
           run: runId,
           terminal: handle,
           wait: true,
-          timeoutMs: checkTimeoutMs,
+          timeoutMs: effectiveCheckTimeout,
         });
         consecutiveCheckErrors = 0;
       } catch (error) {
@@ -1144,7 +2274,8 @@ export async function runCoordinator({
       }
 
       const msgChanged = handleMessages(messages);
-      if (msgChanged) {
+      const probeChanged = await probeActiveSteps();
+      if (msgChanged || probeChanged) {
         const postMsgEval = evaluateWorkflow();
         if (postMsgEval.settleStatus !== null) {
           return settle({ status: postMsgEval.settleStatus });

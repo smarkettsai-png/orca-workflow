@@ -18,7 +18,7 @@ function stripTrailingSeparators(value, sep) {
   return result;
 }
 
-function normalizeRelativePosix(rawPath) {
+export function normalizeRelativePosix(rawPath) {
   const slashed = rawPath.replace(/\\/g, '/');
   let normalized = path.posix.normalize(slashed);
   while (normalized.length > 1 && normalized.endsWith('/')) {
@@ -222,7 +222,7 @@ function collectTransitiveAncestors(steps) {
   return memo;
 }
 
-function pathsOverlap(pathA, pathB, caseInsensitive) {
+export function pathsOverlap(pathA, pathB, caseInsensitive) {
   const rawNormA = normalizeRelativePosix(pathA);
   const rawNormB = normalizeRelativePosix(pathB);
   const normA = caseInsensitive ? rawNormA.toLowerCase() : rawNormA;

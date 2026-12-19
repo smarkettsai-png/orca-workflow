@@ -50,10 +50,10 @@ const EXPECTED_ACTIVE_STEP_ACTIONS = {
   pending: ['skip'],
   dispatching: ['skip'],
   running: ['skip'],
-  waiting_human: ['reply', 'skip'],
+  waiting_human: ['skip'],
   awaiting_acceptance: ['accept', 'reject', 'skip'],
   accepted: [],
-  failed: ['skip'],
+  failed: ['retry', 'skip'],
   skipped: [],
   cancelled: [],
 };
@@ -133,7 +133,7 @@ test('availableActions covers every workflow status and step status', () => {
         },
       };
       const expected = SETTLED_STATUSES.has(wfStatus)
-        ? []
+        ? (wfStatus !== 'unknown' && stepStatus === 'failed' ? ['retry'] : [])
         : EXPECTED_ACTIVE_STEP_ACTIONS[stepStatus];
       assert.deepEqual(
         availableActions(snapshot, 's1'),
@@ -154,6 +154,51 @@ test('availableActions covers every workflow status and step status', () => {
   assert.deepEqual(availableActions({ status: 'waiting', paused: true }, null), ['resume', 'stop']);
   assert.deepEqual(availableActions({ status: 'stopping', paused: true }, null), ['stop']);
   assert.deepEqual(availableActions({ status: 'succeeded', paused: true }, null), []);
+  assert.deepEqual(
+    availableActions({
+      status: 'waiting',
+      steps: {
+        q: { status: 'waiting_human', attempt: 1, question: { messageId: 'msg_1', text: 'Need input?' } },
+      },
+    }, 'q'),
+    ['reply', 'skip'],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'running',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', endedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    }, 'f'),
+    ['retry', 'skip'],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'failed',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'released' },
+      },
+    }, 'f'),
+    ['retry'],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'failed',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'open' },
+      },
+    }, 'f'),
+    [],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'unknown',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', endedAt: '2026-01-01T00:00:00.000Z' },
+      },
+    }, 'f'),
+    [],
+  );
 });
 
 test('affectedDownstream returns transitive dependents in plan order without self', () => {
@@ -189,7 +234,13 @@ test('submitControl validates inputs, writes requests with exact fields and para
       coordinatorTerminal: 'term-1',
       paused: false,
       steps: {
-        a: { status: 'waiting_human', attempt: 2, dispatchId: 'ctx-a', taskId: 'task-a' },
+        a: {
+          status: 'waiting_human',
+          attempt: 2,
+          dispatchId: 'ctx-a',
+          taskId: 'task-a',
+          question: { messageId: 'msg-q1', text: 'Continue?' },
+        },
         b: { status: 'awaiting_acceptance', attempt: 3, dispatchId: 'ctx-b', taskId: 'task-b' },
         c: { status: 'failed', attempt: 4, dispatchId: 'ctx-c', taskId: 'task-c' },
         d: { status: 'accepted', attempt: 1, dispatchId: 'ctx-d', taskId: 'task-d' },
@@ -321,7 +372,7 @@ test('submitControl validates inputs, writes requests with exact fields and para
     );
     assert.throws(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
-      (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
 
     store.writeSnapshot('wf-ctl', {

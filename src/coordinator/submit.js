@@ -203,6 +203,7 @@ export async function submitWorkflow({
     : null;
   const store = createStore(resolvedHome);
 
+  const submittedAt = new Date().toISOString();
   const initialSteps = {};
   for (const step of plan.steps) {
     initialSteps[step.id] = {
@@ -215,13 +216,20 @@ export async function submitWorkflow({
       summary: null,
       evidence: [],
       specFile: null,
+      startedAt: null,
+      endedAt: null,
+      lastActivityAt: null,
+      stalled: false,
+      question: null,
+      window: 'unknown',
+      attempts: [],
     };
   }
 
   store.initWorkflow(id, {
     plan,
     source: {
-      submittedAt: new Date().toISOString(),
+      submittedAt,
       workspaceRoot: realWorkspaceRoot,
       submitterTerminal,
       host,
@@ -238,6 +246,7 @@ export async function submitWorkflow({
   });
   store.writeSnapshot(id, {
     status: 'starting',
+    startedAt: submittedAt,
     runId: null,
     coordinatorTerminal: null,
     paused: false,

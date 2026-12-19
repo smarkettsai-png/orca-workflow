@@ -1,4 +1,7 @@
 import { outcomeFromReceipt } from '../../control/index.js';
+import { refreshStepsWindows } from '../../coordinator/window.js';
+import { createOrcaClient } from '../../orca/client.js';
+import { resolveOrcaArgv } from '../../orca/command.js';
 import {
   checkExistingWorkflow,
   failInvalidArgument,
@@ -53,6 +56,22 @@ function buildControls(requests, receipts) {
   });
 }
 
+function hasConfiguredOrca(env) {
+  return Boolean(
+    (typeof env?.ORCA_WORKFLOW_ORCA_ARGV === 'string' && env.ORCA_WORKFLOW_ORCA_ARGV.trim().length > 0) ||
+      (typeof env?.ORCA_CLI_COMMAND === 'string' && env.ORCA_CLI_COMMAND.trim().length > 0),
+  );
+}
+
+function hasAnyDispatchId(steps) {
+  if (!steps || typeof steps !== 'object') {
+    return false;
+  }
+  return Object.values(steps).some(
+    (entry) => entry && typeof entry === 'object' && typeof entry.dispatchId === 'string' && entry.dispatchId.length > 0,
+  );
+}
+
 export async function statusCommand(args, env = process.env) {
   const parsed = parseStatusArgs(args);
   if (parsed.error) {
@@ -82,13 +101,24 @@ export async function statusCommand(args, env = process.env) {
     writeDiagnostic(`Control receipts journal for workflow "${workflowId}" has a corrupt trailing line.`);
   }
 
+  let steps = snapshot?.steps ?? {};
+  if (hasConfiguredOrca(env) && hasAnyDispatchId(steps)) {
+    try {
+      const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
+      steps = await refreshStepsWindows(steps, orca);
+    } catch {
+      steps = snapshot?.steps ?? {};
+    }
+  }
+
   return writeJson(
     okResponse({
       workflowId,
       status: statusFromSnapshot(snapshot),
+      startedAt: snapshot?.startedAt ?? null,
       runId: snapshot?.runId ?? null,
       coordinatorTerminal: snapshot?.coordinatorTerminal ?? null,
-      steps: snapshot?.steps ?? {},
+      steps,
       lastSeq: snapshot?.lastSeq ?? 0,
       updatedAt: snapshot?.updatedAt ?? null,
       controls: buildControls(requestsResult.requests, receiptsResult.receipts),

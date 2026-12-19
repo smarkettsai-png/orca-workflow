@@ -7,6 +7,7 @@ import {
   EXIT_INPUT_ERROR,
   EXIT_STATE_CONFLICT,
 } from '../cli/output.js';
+import { startTakeoverCoordinator } from '../coordinator/takeover.js';
 import { isValidWorkflowId } from '../store/index.js';
 
 export const WORKFLOW_ACTIONS = Object.freeze(['pause', 'resume', 'stop']);
@@ -60,10 +61,60 @@ function getStepStatus(snapshot, stepId) {
   return 'pending';
 }
 
+function isFailedAttemptProvenEnded(stepEntry) {
+  if (!stepEntry || stepEntry.status !== 'failed') {
+    return false;
+  }
+  if (stepEntry.ended === false) {
+    return false;
+  }
+  if (stepEntry.dispatchId === null || stepEntry.dispatchId === undefined) {
+    return true;
+  }
+  if (stepEntry.window === 'released' || stepEntry.window === 'recycled') {
+    return true;
+  }
+  if (typeof stepEntry.endedAt === 'string' && stepEntry.endedAt.trim().length > 0) {
+    return true;
+  }
+  if (stepEntry.ended === true) {
+    return true;
+  }
+  return false;
+}
+
+function hasPendingQuestion(stepEntry) {
+  return Boolean(
+    stepEntry &&
+      isPlainObject(stepEntry.question) &&
+      typeof stepEntry.question.messageId === 'string' &&
+      stepEntry.question.messageId.trim().length > 0,
+  );
+}
+
 function normalizeStepEntry(rawStep) {
   if (rawStep === null) {
     return null;
   }
+  const question =
+    isPlainObject(rawStep.question) &&
+    typeof rawStep.question.messageId === 'string' &&
+    rawStep.question.messageId.length > 0
+      ? {
+          messageId: rawStep.question.messageId,
+          text: typeof rawStep.question.text === 'string' ? rawStep.question.text : '',
+        }
+      : null;
+  const attempts = Array.isArray(rawStep.attempts)
+    ? rawStep.attempts
+        .filter((entry) => isPlainObject(entry))
+        .map((entry) => ({
+          attempt: entry.attempt ?? 0,
+          dispatchId: entry.dispatchId ?? null,
+          status: entry.status ?? 'failed',
+          reason: entry.reason ?? null,
+        }))
+    : [];
   return {
     ...rawStep,
     status: typeof rawStep.status === 'string' && rawStep.status.length > 0 ? rawStep.status : 'pending',
@@ -78,6 +129,13 @@ function normalizeStepEntry(rawStep) {
     summary: rawStep.summary ?? null,
     evidence: Array.isArray(rawStep.evidence) ? [...rawStep.evidence] : [],
     specFile: rawStep.specFile ?? null,
+    startedAt: rawStep.startedAt ?? null,
+    endedAt: rawStep.endedAt ?? null,
+    lastActivityAt: rawStep.lastActivityAt ?? null,
+    stalled: rawStep.stalled === true,
+    question,
+    window: typeof rawStep.window === 'string' && rawStep.window.length > 0 ? rawStep.window : 'unknown',
+    attempts,
   };
 }
 
@@ -139,8 +197,12 @@ export function availableActions(snapshot, stepId = null) {
     return ['stop'];
   }
 
+  const rawStep = getRawStepEntry(snapshot, stepId);
   const stepStatus = getStepStatus(snapshot, stepId);
   if (settled) {
+    if (workflowStatus !== 'unknown' && isFailedAttemptProvenEnded(rawStep)) {
+      return ['retry'];
+    }
     return [];
   }
 
@@ -148,8 +210,11 @@ export function availableActions(snapshot, stepId = null) {
   if (stepStatus === 'awaiting_acceptance') {
     actions.push('accept', 'reject');
   }
-  if (stepStatus === 'waiting_human') {
+  if (stepStatus === 'waiting_human' && hasPendingQuestion(rawStep)) {
     actions.push('reply');
+  }
+  if (isFailedAttemptProvenEnded(rawStep)) {
+    actions.push('retry');
   }
   if (SKIPPABLE_STEP_STATUSES.has(stepStatus)) {
     actions.push('skip');
@@ -256,7 +321,11 @@ function normalizeControlParams(action, params) {
         'Action "reply" requires a non-empty params.text string.',
       );
     }
-    return { text: params.text };
+    const result = { text: params.text };
+    if (typeof params.messageId === 'string' && params.messageId.trim().length > 0) {
+      result.messageId = params.messageId;
+    }
+    return result;
   }
 
   return {};
@@ -269,6 +338,8 @@ export function submitControl({
   stepId = null,
   params = {},
   expectedAttempt = undefined,
+  env = process.env,
+  home = undefined,
 }) {
   if (typeof action !== 'string' || !CONTROL_ACTION_SET.has(action)) {
     throw createControlError(
@@ -331,22 +402,6 @@ export function submitControl({
   const workflowStatus = statusFromSnapshot(snapshot);
   const allowed = availableActions(snapshot, normalizedStepId);
 
-  if (action === 'retry') {
-    throw createControlError(
-      'ACTION_NOT_AVAILABLE',
-      EXIT_STATE_CONFLICT,
-      'Action "retry" is not available in this wave.',
-      {
-        workflowId,
-        stepId: normalizedStepId,
-        status: workflowStatus,
-        stepStatus: getStepStatus(snapshot, normalizedStepId),
-        action,
-        availableActions: allowed,
-      },
-    );
-  }
-
   if (!allowed.includes(action)) {
     if (SETTLED_STATUSES.has(workflowStatus)) {
       const message =
@@ -389,6 +444,32 @@ export function submitControl({
         : (normalizeStepEntry(getRawStepEntry(snapshot, normalizedStepId))?.attempt ?? 0);
   const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
   const requestId = `req_${crypto.randomUUID()}`;
+
+  if (action === 'retry' && TERMINAL_STATUSES.has(workflowStatus)) {
+    const resolvedHome = home ?? store.root;
+    return (async () => {
+      const takeover = await startTakeoverCoordinator({
+        workflowId,
+        home: resolvedHome,
+        env,
+        awaitControl: true,
+      });
+      store.appendControlRequest(workflowId, {
+        requestId,
+        action,
+        stepId: normalizedStepId,
+        expectedAttempt: resolvedExpectedAttempt,
+        snapshotSeq,
+        params: normalizedParams,
+      });
+      return {
+        requestId,
+        snapshotSeq,
+        expectedAttempt: resolvedExpectedAttempt,
+        takeover,
+      };
+    })();
+  }
 
   store.appendControlRequest(workflowId, {
     requestId,

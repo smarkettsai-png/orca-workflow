@@ -1,3 +1,6 @@
+import { refreshStepsWindows } from '../../coordinator/window.js';
+import { createOrcaClient } from '../../orca/client.js';
+import { resolveOrcaArgv } from '../../orca/command.js';
 import {
   checkExistingWorkflow,
   failInvalidArgument,
@@ -49,6 +52,35 @@ function parseResultArgs(args) {
   return { workflowId, version };
 }
 
+function hasConfiguredOrca(env) {
+  return Boolean(
+    (typeof env?.ORCA_WORKFLOW_ORCA_ARGV === 'string' && env.ORCA_WORKFLOW_ORCA_ARGV.trim().length > 0) ||
+      (typeof env?.ORCA_CLI_COMMAND === 'string' && env.ORCA_CLI_COMMAND.trim().length > 0),
+  );
+}
+
+function hasAnyDispatchId(steps) {
+  if (!steps || typeof steps !== 'object') {
+    return false;
+  }
+  return Object.values(steps).some(
+    (entry) => entry && typeof entry === 'object' && typeof entry.dispatchId === 'string' && entry.dispatchId.length > 0,
+  );
+}
+
+async function withRefreshedWindows(result, env) {
+  if (!result || typeof result !== 'object' || !hasConfiguredOrca(env) || !hasAnyDispatchId(result.steps)) {
+    return result;
+  }
+  try {
+    const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
+    const steps = await refreshStepsWindows(result.steps, orca);
+    return { ...result, steps };
+  } catch {
+    return result;
+  }
+}
+
 export async function resultCommand(args, env = process.env) {
   const parsed = parseResultArgs(args);
   if (parsed.error) {
@@ -72,11 +104,12 @@ export async function resultCommand(args, env = process.env) {
         { workflowId, version: parsed.version },
       );
     }
+    const refreshed = await withRefreshedWindows(versioned, env);
     return writeJson(
       okResponse({
         workflowId,
         settled: true,
-        result: versioned,
+        result: refreshed,
       }),
       EXIT_OK,
     );
@@ -84,11 +117,12 @@ export async function resultCommand(args, env = process.env) {
 
   const latest = store.readLatestResult(workflowId);
   if (latest !== null) {
+    const refreshed = await withRefreshedWindows(latest, env);
     return writeJson(
       okResponse({
         workflowId,
         settled: true,
-        result: latest,
+        result: refreshed,
       }),
       EXIT_OK,
     );

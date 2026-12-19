@@ -249,7 +249,8 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
     }
     const calls = fake.readCalls();
     const callNames = calls.map((call) => call.argv.slice(0, 2).join(' '));
-    assert.deepEqual(callNames, [
+    const coreNames = callNames.filter((name) => name !== 'orchestration worker-show');
+    assert.deepEqual(coreNames, [
       'agent installed',
       'terminal create',
       'orchestration run-create',
@@ -259,7 +260,9 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
       'orchestration check',
       'terminal close',
     ]);
-    assert.deepEqual(calls.at(-1).argv, [
+    assert.ok(callNames.includes('orchestration worker-show'));
+    const closeCall = calls.find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'close');
+    assert.deepEqual(closeCall.argv, [
       'terminal',
       'close',
       '--environment',

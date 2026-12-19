@@ -202,6 +202,7 @@ test('status returns snapshot and controls with and without receipts', async () 
       data: {
         workflowId: 'wf-status',
         status: 'running',
+        startedAt: null,
         runId: 'run-123',
         coordinatorTerminal: 'term-abc',
         steps: {
@@ -248,6 +249,7 @@ test('status returns snapshot and controls with and without receipts', async () 
       data: {
         workflowId: 'wf-starting',
         status: 'starting',
+        startedAt: null,
         runId: null,
         coordinatorTerminal: null,
         steps: {},

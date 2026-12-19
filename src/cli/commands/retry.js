@@ -1,4 +1,4 @@
-import { submitControl } from '../../control/index.js';
+import { affectedDownstream, submitControl } from '../../control/index.js';
 import {
   checkExistingWorkflow,
   failInvalidArgument,
@@ -8,7 +8,13 @@ import {
   readSnapshotSafe,
   statusFromSnapshot,
 } from '../args.js';
-import { EXIT_OK, EXIT_STATE_CONFLICT, okResponse, writeJson } from '../output.js';
+import {
+  EXIT_OK,
+  EXIT_STATE_CONFLICT,
+  okResponse,
+  writeDiagnostic,
+  writeJson,
+} from '../output.js';
 import {
   checkExistingStep,
   failControlError,
@@ -17,7 +23,7 @@ import {
 } from './control-helpers.js';
 
 export async function retryCommand(args, env = process.env) {
-  const parsed = parseStepControlArgs('retry', args);
+  const parsed = parseStepControlArgs('retry', args, { allowAttempt: true });
   if (parsed.error) {
     return failInvalidArgument(parsed.error);
   }
@@ -41,32 +47,57 @@ export async function retryCommand(args, env = process.env) {
   }
 
   const status = statusFromSnapshot(snapRes.snapshot);
+  const affected = affectedDownstream(stepCheck.plan, stepId);
+  const stepDef = stepCheck.plan.steps.find((entry) => entry.id === stepId);
+  const writePaths =
+    stepDef?.access === 'write' && Array.isArray(stepDef.paths) ? [...stepDef.paths] : [];
+  const stepSnapshot = snapRes.snapshot?.steps?.[stepId] ?? null;
+  const failure = stepSnapshot?.reason ?? null;
+
+  const downstreamText = affected.length > 0 ? affected.join(', ') : 'none';
+  const pathsText = writePaths.length > 0 ? writePaths.join(', ') : 'none';
+  const failureText = failure ?? 'none recorded';
+
   if (!parsed.yes) {
+    const message = `Retrying step "${stepId}" in workflow "${workflowId}" requires explicit confirmation with --yes. Previous failure: ${failureText}. Affected downstream: ${downstreamText}. Write paths: ${pathsText}.`;
     return failWithError(
       'CONFIRMATION_REQUIRED',
-      `Retrying step "${stepId}" in workflow "${workflowId}" requires explicit confirmation with --yes.`,
+      message,
       EXIT_STATE_CONFLICT,
       {
         workflowId,
         stepId,
         status,
-        nextAction: formatStepConfirmCommand('retry', workflowId, stepId),
+        failure,
+        affected,
+        paths: writePaths,
+        nextAction: formatStepConfirmCommand('retry', workflowId, stepId, parsed.attempt),
       },
     );
   }
 
+  writeDiagnostic(
+    `Retrying step "${stepId}" (previous failure: ${failureText}; downstream: ${downstreamText}; write paths: ${pathsText}).`,
+  );
+
   try {
-    const submitted = submitControl({
+    const submitted = await submitControl({
       store,
       workflowId,
       action: 'retry',
       stepId,
+      expectedAttempt: parsed.attempt ?? undefined,
+      env,
+      home: store.root,
     });
     return writeJson(
       okResponse({
         workflowId,
         requestId: submitted.requestId,
         status: 'pending',
+        affected,
+        paths: writePaths,
+        failure,
         nextAction: formatStatusCommand(workflowId),
       }),
       EXIT_OK,
@@ -76,6 +107,8 @@ export async function retryCommand(args, env = process.env) {
       workflowId,
       stepId,
       status,
+      affected,
+      paths: writePaths,
       nextAction: formatStatusCommand(workflowId),
     });
   }

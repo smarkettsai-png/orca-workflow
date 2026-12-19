@@ -265,8 +265,12 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
       env: temp.env,
     });
     assert.equal(retryNoYes.exitCode, 4);
-    assert.equal(parseEnvelope(retryNoYes).error.code, 'CONFIRMATION_REQUIRED');
-    assert.equal(parseEnvelope(retryNoYes).data.nextAction, CLI + ' retry wf-dag scan --yes --json');
+    const retryNoYesEnv = parseEnvelope(retryNoYes);
+    assert.equal(retryNoYesEnv.error.code, 'CONFIRMATION_REQUIRED');
+    assert.deepEqual(retryNoYesEnv.data.affected, ['review-step', 'build']);
+    assert.deepEqual(retryNoYesEnv.data.paths, []);
+    assert.equal(retryNoYesEnv.data.failure, 'failed check');
+    assert.equal(retryNoYesEnv.data.nextAction, CLI + ' retry wf-dag scan --yes --json');
 
     const retryRunning = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
       cwd: temp.home,
@@ -328,7 +332,7 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
       env: temp.env,
     });
     assert.equal(retrySettled.exitCode, 4);
-    assert.equal(parseEnvelope(retrySettled).error.code, 'ACTION_NOT_AVAILABLE');
+    assert.equal(parseEnvelope(retrySettled).error.code, 'ALREADY_SETTLED');
     assert.deepEqual(store.readControlRequests('wf-dag-failed').requests, []);
 
     assert.deepEqual(snapshotRepo(), before);
@@ -359,6 +363,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
           summary: null,
           evidence: [],
           specFile: 'C:/tmp/scan.md',
+          question: { messageId: 'msg_q1', text: 'Need clarification' },
         },
         'review-step': {
           status: 'awaiting_acceptance',

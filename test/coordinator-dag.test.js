@@ -912,9 +912,9 @@ test('stale expectedAttempt, retry, reply, and resume when not paused each get e
     assert.equal(byId.get('req_stale').outcome, 'rejected');
     assert.equal(byId.get('req_stale').reason, 'stale attempt');
     assert.equal(byId.get('req_retry').outcome, 'rejected');
-    assert.equal(byId.get('req_retry').reason, 'not supported yet');
+    assert.match(byId.get('req_retry').reason, /Cannot retry step "rev"/);
     assert.equal(byId.get('req_reply').outcome, 'rejected');
-    assert.equal(byId.get('req_reply').reason, 'not supported yet');
+    assert.match(byId.get('req_reply').reason, /Cannot reply to step "rev"/);
     assert.equal(byId.get('req_resume_bad').outcome, 'rejected');
     assert.equal(byId.get('req_accept_ok').outcome, 'applied');
   } finally {

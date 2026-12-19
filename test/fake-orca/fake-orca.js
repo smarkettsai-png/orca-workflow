@@ -53,6 +53,20 @@ function matchesPrefix(match, argv) {
   return match.every((expected, index) => argv[index] === expected);
 }
 
+function matchesRule(rule, argv) {
+  if (!matchesPrefix(rule?.match, argv)) {
+    return false;
+  }
+  if (Array.isArray(rule?.matchContains)) {
+    for (const token of rule.matchContains) {
+      if (!argv.includes(token)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function sleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -98,7 +112,7 @@ async function main() {
   const consumed = readConsumedIndices(statePath);
 
   const matchedIndex = rules.findIndex(
-    (rule, index) => !consumed.has(index) && matchesPrefix(rule?.match, argv),
+    (rule, index) => !consumed.has(index) && matchesRule(rule, argv),
   );
 
   if (matchedIndex === -1) {
