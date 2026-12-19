@@ -1,29 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeRelativePosix, pathsOverlap } from '../plan/paths.js';
+import {
+  absolutePathsOverlap,
+  resolveCanonicalWorkspaceRoot,
+  resolveCanonicalWritePath,
+} from '../plan/paths.js';
 import { resolveHome } from '../state/home.js';
+import { createStoreError } from './errors.js';
 import { ensureDir, readJsonObjectOrNull, writeFileAtomic } from './files.js';
+import { withFileMutex } from './mutex.js';
+
+export { isPidAlive } from './mutex.js';
 
 const LOCKS_DIR = 'write-locks';
 const MUTEX_FILE = 'mutex.lock';
-const MUTEX_RETRY_MS = 10;
 const MUTEX_TIMEOUT_MS = 5000;
-
-export function isPidAlive(pid) {
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error && error.code === 'EPERM') {
-      return true;
-    }
-    return false;
-  }
-}
 
 export function normalizeWorkspaceKey(workspaceRoot, platform = process.platform) {
   const resolved = path.resolve(workspaceRoot);
@@ -42,189 +34,147 @@ function sha256(value) {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-function sleepSync(ms) {
-  const buffer = new SharedArrayBuffer(4);
-  const view = new Int32Array(buffer);
-  Atomics.wait(view, 0, 0, ms);
+function validId(value) {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
 }
 
-function unlinkIgnoreNotFound(filePath) {
-  try {
-    fs.unlinkSync(filePath);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') {
-      throw error;
-    }
+function resolveScope(workspaceRoot, paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return null;
   }
+  const root = resolveCanonicalWorkspaceRoot(workspaceRoot);
+  if (!root.ok) {
+    return null;
+  }
+  const { realWorkspaceRoot } = root;
+  const names = new Set();
+  const targets = new Set();
+  for (const raw of paths) {
+    const target = resolveCanonicalWritePath(workspaceRoot, raw, { realWorkspaceRoot });
+    if (!target.ok) {
+      return null;
+    }
+    names.add(raw.split(/[\\/]/).includes('..') ? raw : target.normalized);
+    targets.add(target.resolvedPath);
+  }
+  return { realWorkspaceRoot, paths: [...names].sort(), absolutePaths: [...targets].sort() };
 }
 
-function isLockContentStale(raw) {
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return true;
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return true;
-  }
-  if (!parsed || typeof parsed !== 'object' || typeof parsed.pid !== 'number') {
-    return true;
-  }
-  return !isPidAlive(parsed.pid);
+function holderName({ workflowId, stepId, normalizedWorkspace }, legacy) {
+  const id = `${workflowId}\0${stepId}`;
+  return `${sha256(legacy ? id : `${normalizedWorkspace}\0${id}`)}.json`;
 }
 
-function tryBreakStaleMutex(mutexPath) {
-  let raw;
-  try {
-    raw = fs.readFileSync(mutexPath, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return;
-    }
-    throw error;
-  }
-  if (!isLockContentStale(raw)) {
-    return;
-  }
-  const stalePath = `${mutexPath}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.renameSync(mutexPath, stalePath);
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return;
-    }
-    return;
-  }
-  let renamedRaw = '';
-  try {
-    renamedRaw = fs.readFileSync(stalePath, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return;
-    }
-    unlinkIgnoreNotFound(stalePath);
-    return;
-  }
-  if (isLockContentStale(renamedRaw)) {
-    unlinkIgnoreNotFound(stalePath);
-    return;
-  }
-  try {
-    fs.linkSync(stalePath, mutexPath);
-  } catch (error) {
-    if (error?.code !== 'EEXIST') {
-      unlinkIgnoreNotFound(stalePath);
-      throw error;
-    }
-  }
-  unlinkIgnoreNotFound(stalePath);
+function scopeKey({ realWorkspaceRoot, paths, absolutePaths }) {
+  return sha256(JSON.stringify([realWorkspaceRoot, paths, absolutePaths]));
 }
 
-function withDirMutex(dirPath, fn, onTimeout, timeoutMs = MUTEX_TIMEOUT_MS) {
-  ensureDir(dirPath);
-  const mutexPath = path.join(dirPath, MUTEX_FILE);
-  const deadline = Date.now() + Math.max(0, timeoutMs);
-  let fd;
-
-  while (true) {
-    try {
-      fd = fs.openSync(mutexPath, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
-      fs.closeSync(fd);
-      fd = undefined;
-      break;
-    } catch (error) {
-      if (fd !== undefined) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          fd = undefined;
-        }
-        fd = undefined;
-      }
-      if (error?.code !== 'EEXIST') {
-        throw error;
-      }
-      tryBreakStaleMutex(mutexPath);
-      if (Date.now() >= deadline) {
-        return onTimeout();
-      }
-      sleepSync(MUTEX_RETRY_MS);
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    unlinkIgnoreNotFound(mutexPath);
-  }
+function corrupt(name) {
+  throw createStoreError('CORRUPT_LOCK', `Unsafe write lock record "${name}".`);
 }
 
-function normalizePathList(paths) {
-  const seen = new Set();
-  const list = [];
-  for (const raw of paths ?? []) {
-    if (typeof raw !== 'string' || raw.trim().length === 0) {
-      continue;
-    }
-    const normalized = normalizeRelativePosix(raw);
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      list.push(normalized);
-    }
-  }
-  list.sort();
-  return list;
+function validSnapshot(data) {
+  return validId(data.realWorkspaceRoot) && path.isAbsolute(data.realWorkspaceRoot) &&
+    Array.isArray(data.absolutePaths) && data.absolutePaths.length > 0 &&
+    data.absolutePaths.every((target) => validId(target) && path.isAbsolute(target)) &&
+    data.key === scopeKey(data);
 }
 
-function readLocksInDir(dirPath) {
-  let entries;
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return [];
-    }
-    throw error;
+function readLock(dir, entry, platform, legacy) {
+  const filePath = path.join(dir, entry.name);
+  if (!entry.isFile()) {
+    corrupt(filePath);
   }
-  const locks = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) {
-      continue;
-    }
-    const filePath = path.join(dirPath, entry.name);
-    let data;
-    try {
-      data = readJsonObjectOrNull(filePath, 'CORRUPT_LOCK', entry.name);
-    } catch {
-      continue;
-    }
-    if (data && typeof data.workflowId === 'string' && typeof data.stepId === 'string') {
-      locks.push({ filePath, data });
-    }
+  const data = readJsonObjectOrNull(filePath, 'CORRUPT_LOCK', entry.name);
+  if (!validId(data?.workflowId) || !validId(data.stepId) || !validId(data.workspaceRoot) ||
+      !path.isAbsolute(data.workspaceRoot) || !validId(data.normalizedWorkspace) ||
+      entry.name !== holderName(data, legacy)) {
+    corrupt(filePath);
   }
-  return locks;
+  if (legacy) {
+    if (path.basename(dir) !== sha256(data.normalizedWorkspace) ||
+        !['win32', 'linux'].some((p) => normalizeWorkspaceKey(data.workspaceRoot, p) === data.normalizedWorkspace)) {
+      corrupt(filePath);
+    }
+  } else if (normalizeWorkspaceKey(data.workspaceRoot, platform) !== data.normalizedWorkspace) {
+    corrupt(filePath);
+  }
+  const hasSnapshot = !legacy || 'absolutePaths' in data || 'realWorkspaceRoot' in data;
+  if (hasSnapshot && !validSnapshot(data)) {
+    corrupt(filePath);
+  }
+  const scope = resolveScope(data.workspaceRoot, data.paths);
+  if (!scope) {
+    corrupt(filePath);
+  }
+  const targets = new Set([...scope.absolutePaths, ...(data.absolutePaths ?? [])]);
+  return { filePath, data, targets, realWorkspaceRoot: data.realWorkspaceRoot ?? scope.realWorkspaceRoot };
+}
+
+function sameWorkspace(lock, workspaceRoot, realWorkspaceRoot, platform) {
+  return lock.data.normalizedWorkspace === normalizeWorkspaceKey(workspaceRoot, platform) ||
+    normalizeWorkspaceKey(lock.realWorkspaceRoot, platform) === normalizeWorkspaceKey(realWorkspaceRoot, platform);
+}
+
+function busy() {
+  return { ok: false, busy: true, holder: null };
 }
 
 export function createWriteLockManager(root, options = {}) {
   const storeRoot = root === undefined ? resolveHome() : path.resolve(root);
   const locksRoot = path.join(storeRoot, LOCKS_DIR);
-  const mutexTimeoutMs =
-    typeof options?.mutexTimeoutMs === 'number' && options.mutexTimeoutMs >= 0
-      ? options.mutexTimeoutMs
-      : MUTEX_TIMEOUT_MS;
+  const mutexTimeoutMs = Number.isFinite(options?.mutexTimeoutMs) && options.mutexTimeoutMs >= 0
+    ? options.mutexTimeoutMs
+    : MUTEX_TIMEOUT_MS;
 
-  function workspaceLockDir(workspaceRoot, platform = process.platform) {
-    const wsKey = normalizeWorkspaceKey(workspaceRoot, platform);
-    return {
-      wsKey,
-      dirPath: path.join(locksRoot, sha256(wsKey)),
-    };
+  function readLocks(platform, claim) {
+    const entries = fs.readdirSync(locksRoot, { withFileTypes: true });
+    const locks = [];
+    for (const entry of entries) {
+      const legacy = /^[a-f0-9]{64}$/.test(entry.name);
+      if (!legacy && !['v2-win32', 'v2-linux'].includes(entry.name)) {
+        corrupt(entry.name);
+      }
+      if (!entry.isDirectory()) {
+        corrupt(entry.name);
+      }
+      const dir = path.join(locksRoot, entry.name);
+      const ownerPlatform = entry.name.slice(3);
+      if (!legacy && platform && platform !== ownerPlatform) {
+        continue;
+      }
+      if (legacy && claim && !claim(path.join(dir, MUTEX_FILE))) {
+        return null;
+      }
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (item.name.toLowerCase().endsWith('.json')) {
+          locks.push(readLock(dir, item, ownerPlatform, legacy));
+        }
+      }
+    }
+    return locks;
   }
 
-  function holderFilePath(dirPath, workflowId, stepId) {
-    return path.join(dirPath, `${sha256(`${workflowId}\0${stepId}`)}.json`);
+  function withLocks(platform, onBusy, fn) {
+    const group = platform === 'win32' ? 'win32' : 'linux';
+    const dir = path.join(locksRoot, `v2-${group}`);
+    ensureDir(locksRoot);
+    if (!fs.lstatSync(locksRoot).isDirectory()) {
+      return onBusy();
+    }
+    ensureDir(dir);
+    if (!fs.lstatSync(dir).isDirectory()) {
+      return onBusy();
+    }
+    return withFileMutex(path.join(dir, MUTEX_FILE), mutexTimeoutMs, (claim, stillHeld) => {
+      let locks;
+      try {
+        locks = readLocks(group, claim);
+      } catch {
+        return onBusy();
+      }
+      return locks && stillHeld() ? fn(locks, dir) : onBusy();
+    }, onBusy);
   }
 
   function acquire({
@@ -237,137 +187,90 @@ export function createWriteLockManager(root, options = {}) {
     platform = process.platform,
     owner = null,
   }) {
-    const { wsKey, dirPath } = workspaceLockDir(workspaceRoot, platform);
-    const caseInsensitive = platform === 'win32';
-    const normalizedPaths = normalizePathList(paths);
-    const lockKey = sha256(`${wsKey}\n${normalizedPaths.join('\n')}`);
-    const lockFile = holderFilePath(dirPath, workflowId, stepId);
-
-    return withDirMutex(
-      dirPath,
-      () => {
-        const existing = readLocksInDir(dirPath);
-        for (const { data } of existing) {
-          if (data.workflowId === workflowId && data.stepId === stepId) {
-            continue;
-          }
-          const otherPaths = Array.isArray(data.paths) ? data.paths : [];
-          for (const pathA of normalizedPaths) {
-            for (const pathB of otherPaths) {
-              if (pathsOverlap(pathA, pathB, caseInsensitive)) {
-                return {
-                  ok: false,
-                  holder: {
-                    workflowId: data.workflowId,
-                    stepId: data.stepId,
-                    attempt: data.attempt ?? 0,
-                    dispatchId: data.dispatchId ?? null,
-                    paths: [...otherPaths],
-                  },
-                };
-              }
-            }
+    return withLocks(platform, busy, (locks, dir) => {
+      const scope = resolveScope(workspaceRoot, paths);
+      if (!scope || !validId(workflowId) || !validId(stepId)) {
+        return busy();
+      }
+      const compare = { caseInsensitive: platform === 'win32' };
+      let ownLock;
+      for (const lock of locks) {
+        const { data, targets } = lock;
+        if (data.workflowId === workflowId && data.stepId === stepId &&
+            sameWorkspace(lock, workspaceRoot, scope.realWorkspaceRoot, platform)) {
+          ownLock = lock;
+          continue;
+        }
+        for (const target of targets) {
+          if (scope.absolutePaths.some((p) => absolutePathsOverlap(p, target, compare))) {
+            return {
+              ok: false,
+              holder: {
+                workflowId: data.workflowId,
+                stepId: data.stepId,
+                attempt: data.attempt ?? 0,
+                dispatchId: data.dispatchId ?? null,
+                paths: data.paths,
+              },
+            };
           }
         }
+      }
 
-        const record = {
-          key: lockKey,
-          workflowId,
-          stepId,
-          attempt,
-          dispatchId,
-          workspaceRoot: path.resolve(workspaceRoot),
-          normalizedWorkspace: wsKey,
-          paths: normalizedPaths,
-          owner,
-          acquiredAt: new Date().toISOString(),
-        };
-        writeFileAtomic(lockFile, JSON.stringify(record));
-        return { ok: true, key: lockKey, lockFile };
-      },
-      () => ({ ok: false, busy: true, holder: null }),
-      mutexTimeoutMs,
-    );
+      const record = {
+        key: scopeKey(scope),
+        workflowId,
+        stepId,
+        attempt,
+        dispatchId,
+        workspaceRoot: ownLock?.data.workspaceRoot ?? path.resolve(workspaceRoot),
+        normalizedWorkspace: ownLock?.data.normalizedWorkspace ?? normalizeWorkspaceKey(workspaceRoot, platform),
+        ...scope,
+        owner,
+        acquiredAt: new Date().toISOString(),
+      };
+      const lockFile = ownLock?.filePath ?? path.join(dir, holderName(record, false));
+      writeFileAtomic(lockFile, JSON.stringify(record));
+      return { ok: true, key: record.key, lockFile };
+    });
   }
 
-  function updateDispatch({ workflowId, stepId, workspaceRoot, dispatchId, platform = process.platform }) {
-    const { dirPath } = workspaceLockDir(workspaceRoot, platform);
-    if (!fs.existsSync(dirPath)) {
-      return { updated: false };
-    }
-    const lockFile = holderFilePath(dirPath, workflowId, stepId);
-    return withDirMutex(
-      dirPath,
-      () => {
-        const current = readJsonObjectOrNull(lockFile, 'CORRUPT_LOCK', path.basename(lockFile));
-        if (!current) {
-          return { updated: false };
-        }
-        current.dispatchId = dispatchId;
-        writeFileAtomic(lockFile, JSON.stringify(current));
-        return { updated: true };
-      },
-      () => ({ updated: false, busy: true }),
-      mutexTimeoutMs,
-    );
+  function modifyHolder({ workflowId, stepId, workspaceRoot, platform = process.platform }, field, fn) {
+    return withLocks(platform, () => ({ [field]: false, busy: true }), (locks) => {
+      const root = resolveCanonicalWorkspaceRoot(workspaceRoot);
+      const lock = root.ok && locks.find((entry) => entry.data.workflowId === workflowId &&
+        entry.data.stepId === stepId && sameWorkspace(entry, workspaceRoot, root.realWorkspaceRoot, platform));
+      if (!lock) {
+        return { [field]: false };
+      }
+      fn(lock);
+      return { [field]: true };
+    });
   }
 
-  function release({ workflowId, stepId, workspaceRoot, platform = process.platform }) {
-    const { dirPath } = workspaceLockDir(workspaceRoot, platform);
-    if (!fs.existsSync(dirPath)) {
-      return { released: false };
-    }
-    const lockFile = holderFilePath(dirPath, workflowId, stepId);
-    return withDirMutex(
-      dirPath,
-      () => {
-        try {
-          fs.unlinkSync(lockFile);
-          return { released: true };
-        } catch (error) {
-          if (error?.code === 'ENOENT') {
-            return { released: false };
-          }
-          throw error;
-        }
-      },
-      () => ({ released: false, busy: true }),
-      mutexTimeoutMs,
-    );
+  function updateDispatch(input) {
+    return modifyHolder(input, 'updated', ({ filePath, data }) => {
+      writeFileAtomic(filePath, JSON.stringify({ ...data, dispatchId: input.dispatchId }));
+    });
   }
 
-  function list({ workspaceRoot, platform = process.platform }) {
-    const { dirPath } = workspaceLockDir(workspaceRoot, platform);
-    return readLocksInDir(dirPath).map((entry) => entry.data);
+  function release(input) {
+    return modifyHolder(input, 'released', ({ filePath }) => fs.unlinkSync(filePath));
   }
 
   function listAll() {
-    let entries;
-    try {
-      entries = fs.readdirSync(locksRoot, { withFileTypes: true });
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        return [];
-      }
-      throw error;
-    }
-    const all = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      for (const lock of readLocksInDir(path.join(locksRoot, entry.name))) {
-        all.push(lock.data);
-      }
-    }
-    return all;
+    if (!fs.existsSync(locksRoot)) return [];
+    return readLocks().map((entry) => entry.data);
   }
 
-  return {
-    acquire,
-    updateDispatch,
-    release,
-    list,
-    listAll,
-  };
+  function list({ workspaceRoot, platform = process.platform }) {
+    if (!fs.existsSync(locksRoot)) return [];
+    const root = resolveCanonicalWorkspaceRoot(workspaceRoot);
+    if (!root.ok) corrupt(workspaceRoot);
+    return readLocks(platform === 'win32' ? 'win32' : 'linux')
+      .filter((lock) => sameWorkspace(lock, workspaceRoot, root.realWorkspaceRoot, platform))
+      .map((entry) => entry.data);
+  }
+
+  return { acquire, updateDispatch, release, list, listAll };
 }

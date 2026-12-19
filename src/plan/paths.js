@@ -6,6 +6,15 @@ const UNC_PATTERN = /^[\\/]{2}/;
 const DRIVE_PATTERN = /^[A-Za-z]:/;
 const MAX_SYMLINK_DEPTH = 40;
 
+function normalizeSeparators(value, sep) {
+  if (sep === '\\') {
+    const isUnc = value.startsWith('\\\\') || value.startsWith('//');
+    const collapsed = value.replace(/[\\/]+/g, '\\');
+    return isUnc ? `\\${collapsed}` : collapsed;
+  }
+  return value.replace(/\/+/g, '/');
+}
+
 function stripTrailingSeparators(value, sep) {
   let result = value;
   while (result.length > 1 && result.endsWith(sep)) {
@@ -16,6 +25,22 @@ function stripTrailingSeparators(value, sep) {
     result = result.slice(0, -1);
   }
   return result;
+}
+
+export function absolutePathsOverlap(pathA, pathB, options = {}) {
+  const caseInsensitive = Boolean(options?.caseInsensitive);
+  const sep = options?.sep ?? path.sep;
+  const cleanA = stripTrailingSeparators(normalizeSeparators(pathA, sep), sep);
+  const cleanB = stripTrailingSeparators(normalizeSeparators(pathB, sep), sep);
+  const normA = caseInsensitive ? cleanA.toLowerCase() : cleanA;
+  const normB = caseInsensitive ? cleanB.toLowerCase() : cleanB;
+
+  if (normA === normB) {
+    return true;
+  }
+  const aPrefix = normA.endsWith(sep) ? normA : normA + sep;
+  const bPrefix = normB.endsWith(sep) ? normB : normB + sep;
+  return normA.startsWith(bPrefix) || normB.startsWith(aPrefix);
 }
 
 export function normalizeRelativePosix(rawPath) {
@@ -114,34 +139,83 @@ function resolveNearestExistingRealPath(startPath, hostPath) {
   return { error: loopError };
 }
 
-function checkRealPathEscape(targetPath, realWorkspaceRoot, compareOpts, hostPath) {
+function resolveTargetCanonicalPath(targetPath, hostPath) {
   const nearest = resolveNearestExistingRealPath(targetPath, hostPath);
   if (nearest.error) {
     return {
+      ok: false,
       code: nearest.error.code === 'ELOOP' ? 'SYMLINK_LOOP' : 'PATH_RESOLUTION_FAILED',
       message: `Cannot resolve real path for "${targetPath}": ${nearest.error.message}`,
     };
   }
+  const resolvedPath =
+    nearest.tail.length > 0
+      ? hostPath.resolve(nearest.realPath, ...nearest.tail)
+      : nearest.realPath;
+  return {
+    ok: true,
+    nearestRealPath: nearest.realPath,
+    resolvedPath,
+  };
+}
 
-  if (!isPathWithin(nearest.realPath, realWorkspaceRoot, compareOpts)) {
+export function resolveCanonicalWorkspaceRoot(workspaceRoot, hostPath = path) {
+  if (typeof workspaceRoot !== 'string' || workspaceRoot.trim().length === 0) {
     return {
-      code: 'SYMLINK_ESCAPE',
-      message: `Resolved real path "${nearest.realPath}" escapes workspace root "${realWorkspaceRoot}".`,
+      ok: false,
+      code: 'INVALID_WORKSPACE_ROOT',
+      message: 'workspaceRoot must be a non-empty string.',
+    };
+  }
+  const target = hostPath.resolve(workspaceRoot);
+  const resolved = resolveTargetCanonicalPath(target, hostPath);
+  if (!resolved.ok) {
+    return resolved;
+  }
+  return {
+    ok: true,
+    realWorkspaceRoot: resolved.resolvedPath,
+  };
+}
+
+export function resolveCanonicalWritePath(workspaceRoot, rawPath, options = {}) {
+  const hostPath = options?.hostPath ?? path;
+  let realWorkspaceRoot = options?.realWorkspaceRoot;
+  if (typeof realWorkspaceRoot !== 'string' || realWorkspaceRoot.length === 0) {
+    const ws = resolveCanonicalWorkspaceRoot(workspaceRoot, hostPath);
+    if (!ws.ok) {
+      return ws;
+    }
+    realWorkspaceRoot = ws.realWorkspaceRoot;
+  }
+
+  const lexical = validateLexicalWritePath(rawPath);
+  if (lexical.code) {
+    return {
+      ok: false,
+      code: lexical.code,
+      message: lexical.message,
     };
   }
 
-  if (nearest.tail.length > 0) {
-    const finalPath = hostPath.resolve(nearest.realPath, ...nearest.tail);
-    if (!isPathWithin(finalPath, realWorkspaceRoot, compareOpts)) {
-      return {
-        code: 'SYMLINK_ESCAPE',
-        message: `Resolved path "${finalPath}" escapes workspace root "${realWorkspaceRoot}".`,
-      };
+  const segments = rawPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  const parts = segments.includes('..') ? segments : [lexical.normalized];
+  let resolved = { ok: true, nearestRealPath: realWorkspaceRoot, resolvedPath: realWorkspaceRoot };
+  for (const part of parts) {
+    if (part === '.') {
+      continue;
     }
-    return { resolvedPath: finalPath };
+    const candidate = hostPath.join(resolved.resolvedPath, part);
+    resolved = resolveTargetCanonicalPath(candidate, hostPath);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    const issue = options?.onStep?.(resolved.nearestRealPath, resolved.resolvedPath);
+    if (issue) {
+      return { ok: false, ...issue };
+    }
   }
-
-  return { resolvedPath: nearest.realPath };
+  return { ...resolved, realWorkspaceRoot, normalized: lexical.normalized };
 }
 
 function validateLexicalWritePath(rawPath) {
@@ -273,82 +347,29 @@ export function checkWritePaths(plan, workspaceRoot, options = {}) {
     }
 
     for (const rawPath of step.paths) {
-      const lexical = validateLexicalWritePath(rawPath);
-      if (lexical.code) {
-        diagnostics.push({
-          code: lexical.code,
-          stepId: step.id,
-          field: 'paths',
-          message: lexical.message,
-        });
-        continue;
-      }
-
-      const rawSegments = rawPath.replace(/\\/g, '/').split('/').filter(Boolean);
-      const mustResolveSymlinksBeforeDotDot = rawSegments.includes('..');
-
-      if (mustResolveSymlinksBeforeDotDot) {
-        let prefix = realWorkspaceRoot;
-        let escaped = false;
-        for (const segment of rawSegments) {
-          if (segment === '.') {
-            continue;
-          }
-          if (segment === '..') {
-            prefix = path.dirname(prefix);
-            if (!isPathWithin(prefix, realWorkspaceRoot, compareOpts)) {
-              diagnostics.push({
-                code: 'SYMLINK_ESCAPE',
-                stepId: step.id,
-                field: 'paths',
-                message: `Write path "${rawPath}": Resolved path "${prefix}" escapes workspace root "${realWorkspaceRoot}".`,
-              });
-              escaped = true;
-              break;
-            }
-            continue;
-          }
-          prefix = path.join(prefix, segment);
-          const intermediate = checkRealPathEscape(
-            prefix,
-            realWorkspaceRoot,
-            compareOpts,
-            path,
-          );
-          if (intermediate.code) {
-            diagnostics.push({
-              code: intermediate.code,
-              stepId: step.id,
-              field: 'paths',
-              message: `Write path "${rawPath}": ${intermediate.message}`,
-            });
-            escaped = true;
-            break;
-          }
-          prefix = intermediate.resolvedPath;
-        }
-        if (escaped) {
-          continue;
-        }
-      }
-
-      const candidatePath =
-        lexical.normalized === '.'
-          ? realWorkspaceRoot
-          : path.join(realWorkspaceRoot, ...lexical.normalized.split('/'));
-
-      const issue = checkRealPathEscape(
-        candidatePath,
+      const canonical = resolveCanonicalWritePath(workspaceRoot, rawPath, {
         realWorkspaceRoot,
-        compareOpts,
-        path,
-      );
-      if (issue.code) {
+        onStep(nearest, resolved) {
+          for (const candidate of [nearest, resolved]) {
+            if (!isPathWithin(candidate, realWorkspaceRoot, compareOpts)) {
+              return {
+                code: 'SYMLINK_ESCAPE',
+                message: `Write path "${rawPath}": Resolved path "${candidate}" escapes workspace root "${realWorkspaceRoot}".`,
+              };
+            }
+          }
+          return null;
+        },
+      });
+      if (!canonical.ok) {
         diagnostics.push({
-          code: issue.code,
+          code: canonical.code,
           stepId: step.id,
           field: 'paths',
-          message: `Write path "${rawPath}": ${issue.message}`,
+          message:
+            canonical.code === 'SYMLINK_LOOP' || canonical.code === 'PATH_RESOLUTION_FAILED'
+              ? `Write path "${rawPath}": ${canonical.message}`
+              : canonical.message,
         });
       }
     }
