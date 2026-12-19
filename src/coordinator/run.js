@@ -1536,6 +1536,12 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
+    function matchesMessageRun(message) {
+      const payload = message.payload;
+      return [message.runId, message.run_id, payload?.runId, payload?.run_id]
+        .every((value) => value === undefined || value === runId);
+    }
+
     function matchesMessage(message, st, origin = 'live', stepId = dispatchToStepId.get(st.dispatchId)) {
       const payload = message.payload;
       const from = message.from ?? message.from_handle;
@@ -1547,6 +1553,7 @@ export async function runCoordinator({
         (payload.taskId === st.taskId || (!strict && payload.taskId === undefined && message.type !== 'worker_done')) &&
         (payload.attempt === undefined || payload.attempt === st.attempt) &&
         (payload.stepId === undefined || payload.stepId === stepId) &&
+        matchesMessageRun(message) &&
         (messageRun === runId || (!strict && messageRun == null)) &&
         (to === 'run:' + runId || to === handle || former || (!strict && to == null)) &&
         (from === 'dispatch:' + st.dispatchId || from === st.dispatchId || (from && from === st.terminal) ||
@@ -1996,6 +2003,9 @@ export async function runCoordinator({
 
       if (['step_awaiting_acceptance', 'step_accepted', 'step_failed'].includes(ev.type) && ev.messageId) {
         const message = recordedMessages.get(ev.messageId);
+        if (message && !matchesMessageRun(message)) {
+          return;
+        }
         if (message && matchesMessage(message, st, 'journal')) {
           applyReport(st, parseReport(message.body));
         }
@@ -2466,18 +2476,19 @@ export async function runCoordinator({
       }
 
       for (const [id, st] of stepStates) {
-        if (st.status !== 'accepted' || st.attachments !== undefined || !st.dispatchId) {
+        if (!['accepted', 'awaiting_acceptance'].includes(st.status) || st.attachments !== undefined || !st.dispatchId) {
           continue;
         }
         const evidence = events.findLast((ev) => ev.runId === runId && ev.messageId && ev.stepId === id && ev.attempt === st.attempt &&
-          ev.dispatchId === st.dispatchId && ['step_awaiting_acceptance', 'step_accepted'].includes(ev.type));
+          ev.dispatchId === st.dispatchId && (ev.taskId === undefined || ev.taskId === st.taskId) &&
+          ['step_awaiting_acceptance', 'step_accepted'].includes(ev.type));
         const message = recordedMessages.get(evidence?.messageId);
-        const attachments = message?.type === 'worker_done' && message.payload?.taskId === st.taskId && matchesMessage(message, st, 'journal')
+        const attachments = message?.type === 'worker_done' && message.payload?.taskId === st.taskId && matchesMessage(message, st, 'journal', id)
           ? parseReport(message.body)?.attachments
           : undefined;
         if (attachments !== undefined) {
           st.attachments = attachments;
-          if (st.summary !== null) {
+          if (st.status === 'accepted' && st.summary !== null) {
             rememberAccepted(id, st);
           }
         }

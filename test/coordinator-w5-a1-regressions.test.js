@@ -371,12 +371,15 @@ test('#4 recovered retry intent requires the exact original Dispatch and Task', 
   }
 });
 
-test('#5 takeover recovers consumed message before log (window A) and logged message before judgement (window B) without duplicates', async () => {
+test('#5 takeover recovers valid former-recipient inbox messages but rejects conflicting Run identities', async () => {
   const tempA = makeTempHome();
   const wsA = fs.mkdtempSync(path.join(tempA.home, 'ws-'));
   const a = initWorkflow(tempA.home, wsA, {
     version: 1,
-    steps: [{ id: 's1', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' }],
+    steps: [
+      { id: 's1', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' },
+      { id: 's2', agent: 'antigravity', task: 'Consume.', access: 'read', accept: 'report', dependsOn: ['s1'] },
+    ],
   });
   a.store.appendEvent(a.workflowId, { type: 'run_bound', runId: 'run_w5a', payload: { runId: 'run_w5a', coordinatorTerminal: 'term_old' } });
   a.store.appendEvent(a.workflowId, { type: 'dispatch_intent', runId: 'run_w5a', stepId: 's1', attempt: 1, payload: { specFile: 's1.md' } });
@@ -402,15 +405,6 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
         ok: true,
         result: {
           messages: [
-            ...[
-              { from_handle: 'term_wrong' }, { to_handle: 'term_wrong' }, { run_id: 'run_wrong' },
-              { payload: { dispatchId: 'ctx_a', taskId: 'task_wrong' } },
-              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', stepId: 'wrong' } },
-              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', attempt: 2 } },
-            ].map((wrong, i) => ({
-              ...doneMessage({ id: `msg_wrong_${i}`, runId: 'run_w5a', dispatchId: 'ctx_a', taskId: 'task_a', toHandle: 'term_old', report: {} }),
-              ...wrong,
-            })),
             doneMessage({
               id: 'msg_win_a',
               runId: 'run_w5a',
@@ -418,8 +412,22 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
               dispatchId: 'ctx_a',
               taskId: 'task_a',
               rawPayload: true,
-              report: { summary: 'Recovered A', evidence: ['a:1'], checks: [], blockers: [] },
+              report: { summary: 'Recovered A', evidence: ['a:1'], checks: [], blockers: [], attachments: [{ name: 'proof', missing: true }] },
             }),
+            ...[
+              { from_handle: 'term_wrong' }, { to_handle: 'term_wrong' }, { run_id: 'run_wrong' },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_wrong' } },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', stepId: 'wrong' } },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', attempt: 2 } },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', runId: 'run_other' } },
+              { payload: JSON.stringify({ dispatchId: 'ctx_a', taskId: 'task_a', run_id: 'run_other' }) },
+            ].map((wrong, i) => ({
+              ...doneMessage({
+                id: `msg_wrong_${i}`, runId: 'run_w5a', dispatchId: 'ctx_a', taskId: 'task_a', toHandle: 'term_old',
+                report: { summary: 'Wrong completion', evidence: ['a:0'], checks: [], blockers: [] },
+              }),
+              ...wrong,
+            })),
           ],
         },
       },
@@ -429,8 +437,10 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
   ], { env: { ...tempA.env, ORCA_TERMINAL_HANDLE: 'term_ca' } });
   try {
     const out = await runCoordinator({ workflowId: a.workflowId, home: tempA.home, env: fakeA.env, takeover: true });
-    assert.equal(out.status, 'succeeded');
+    assert.equal(out.status, 'failed');
     assert.equal(out.result.steps.s1.summary, 'Recovered A');
+    assert.match(out.result.steps.s2.reasons[0], /Missing attachment/);
+    assert.equal(fakeA.readCalls().some((call) => call.argv[1] === 'worker-start'), false);
     const evs = a.store.readEvents(a.workflowId).events;
     assert.equal(evs.filter((e) => e.type === 'step_accepted').length, 1);
     assert.equal(evs.filter((e) => e.type === 'message').length, 1);
@@ -439,7 +449,9 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
     fakeA.cleanup();
     tempA.cleanup();
   }
+});
 
+async function verifyJournaledRunConflict(hasVerdict) {
   const tempB = makeTempHome();
   const wsB = fs.mkdtempSync(path.join(tempB.home, 'ws-'));
   const b = initWorkflow(tempB.home, wsB, {
@@ -458,6 +470,21 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
       s1: { status: 'running', attempt: 1, dispatchId: 'ctx_b', taskId: 'task_b', terminal: 'term_ctx_b', window: 'open', attempts: [] },
     },
   });
+  const conflicting = doneMessage({
+    id: 'msg_conflict_b', runId: 'run_w5b', dispatchId: 'ctx_b', taskId: 'task_b',
+    report: { summary: 'Wrong Run', evidence: ['b:0'], checks: [], blockers: [] },
+  });
+  conflicting.payload.run_id = 'run_other';
+  b.store.appendEvent(b.workflowId, {
+    type: 'message', runId: 'run_w5b', stepId: 's1', attempt: 1, taskId: 'task_b',
+    dispatchId: 'ctx_b', messageId: conflicting.id, payload: conflicting,
+  });
+  if (hasVerdict) {
+    b.store.appendEvent(b.workflowId, {
+      type: 'step_accepted', runId: 'run_w5b', stepId: 's1', attempt: 1, taskId: 'task_b',
+      dispatchId: 'ctx_b', messageId: conflicting.id, payload: { verdict: 'passed' },
+    });
+  }
   b.store.appendEvent(b.workflowId, {
     type: 'message',
     runId: 'run_w5b',
@@ -483,13 +510,48 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
   try {
     const out = await runCoordinator({ workflowId: b.workflowId, home: tempB.home, env: fakeB.env, takeover: true });
     assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.s1.summary, 'Recovered B');
     const evs = b.store.readEvents(b.workflowId).events;
-    assert.equal(evs.filter((e) => e.type === 'step_accepted').length, 1);
+    const accepted = evs.filter((e) => e.type === 'step_accepted').slice(hasVerdict ? 1 : 0);
+    assert.deepEqual(accepted.map((e) => e.messageId), ['msg_win_b']);
     assert.equal(evs.filter((e) => e.type === 'message' && e.messageId === 'msg_win_b').length, 1);
   } finally {
     fakeB.cleanup();
     tempB.cleanup();
   }
+}
+
+test('#5 takeover rejects conflicting Run identities in journaled completions', () => verifyJournaledRunConflict(false));
+test('#5 takeover rejects a journaled verdict linked to a conflicting Run identity', () => verifyJournaledRunConflict(true));
+
+test('live completions with conflicting payload Run identity cannot dispatch dependents', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+    version: 1,
+    steps: [
+      { id: 'a', agent: 'antigravity', task: 'Produce.', access: 'read', accept: 'report' },
+      { id: 'b', agent: 'antigravity', task: 'Consume.', access: 'read', accept: 'report', dependsOn: ['a'] },
+    ],
+  });
+  const runId = 'run_live_conflict';
+  const identity = { runId, dispatchId: 'ctx_live', taskId: 'task_live' };
+  const report = { summary: 'Produced', evidence: ['a:1'], checks: [], blockers: [] };
+  const conflict = doneMessage({ ...identity, id: 'msg_conflict', report });
+  conflict.payload.runId = 'run_other';
+  const valid = doneMessage({ ...identity, id: 'msg_valid', report: { ...report, attachments: [{ name: 'proof', missing: true }] } });
+  const fake = makeFakeOrca([
+    ...bindRules(runId),
+    workerStartRule(runId, identity.dispatchId, identity.taskId),
+    { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [conflict, valid] } } },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_live' } });
+  t.after(fake.cleanup);
+  const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+  const accepted = store.readEvents(workflowId).events.filter((event) => event.type === 'step_accepted');
+  assert.deepEqual(accepted.map((event) => event.messageId), [valid.id]);
+  assert.equal(out.status, 'failed');
+  assert.match(out.result.steps.b.reasons[0], /Missing attachment/);
+  assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-start').length, 1);
 });
 
 test('#9 takeover after cancelled result and settled event before final snapshot does not re-dispatch or bump result version', async () => {
@@ -605,7 +667,7 @@ test('#10 intent reconciliation rejects free-text specFile mention with wrong ta
   }
 });
 
-test('#11 attachments persist in snapshot across takeover and block downstream when missing', async () => {
+async function verifyLegacyReviewAttachments(reviewStatus) {
   const temp = makeTempHome();
   const ws = fs.mkdtempSync(path.join(temp.home, 'ws-'));
   const { store, workflowId } = initWorkflow(temp.home, ws, {
@@ -621,7 +683,7 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
   for (const binding of [identity, { ...identity, attempt: 0, dispatchId: 'ctx_older' }]) {
     const message = doneMessage({ ...binding, id: `done_${binding.dispatchId}`, report: { attachments: binding === identity ? attachments : [{ name: 'old.bin' }] } });
     store.appendEvent(workflowId, { type: 'message', ...binding, messageId: message.id, payload: message });
-    store.appendEvent(workflowId, { type: 'step_accepted', ...binding, messageId: message.id, payload: { verdict: 'passed' } });
+    store.appendEvent(workflowId, { type: 'step_' + reviewStatus, ...binding, messageId: message.id, payload: { verdict: 'needs_review' } });
   }
   store.writeSnapshot(workflowId, {
     status: 'running',
@@ -630,7 +692,7 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
     paused: false,
     steps: {
       s1: {
-        status: 'accepted',
+        status: reviewStatus,
         attempt: 1,
         dispatchId: 'ctx_11',
         taskId: 'task_11',
@@ -643,6 +705,12 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
       s2: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, window: 'unknown', attempts: [] },
     },
   });
+  if (reviewStatus === 'awaiting_acceptance') {
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_accept_legacy', action: 'accept', stepId: identity.stepId, expectedAttempt: identity.attempt,
+      snapshotSeq: store.readSnapshot(workflowId).lastSeq, params: {},
+    });
+  }
   const fake = makeFakeOrca([
     { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: 'run_11', coordinatorHandle: 'term_11' } }, exitCode: 0 },
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_11' } }, exitCode: 0 },
@@ -650,6 +718,9 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
   try {
     const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
     assert.equal(out.status, 'failed');
+    if (reviewStatus === 'awaiting_acceptance') {
+      assert.equal(store.readControlReceipts(workflowId).receipts[0]?.outcome, 'applied');
+    }
     assert.deepEqual(out.result.steps.s1.attachments, attachments);
     assert.match(out.result.steps.s2.reasons[0], /artifact\.bin/);
     assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 0);
@@ -657,7 +728,11 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
     fake.cleanup();
     temp.cleanup();
   }
-});
+}
+
+for (const reviewStatus of ['accepted', 'awaiting_acceptance']) {
+  test('#11 legacy review attachments block downstream from ' + reviewStatus, () => verifyLegacyReviewAttachments(reviewStatus));
+}
 
 test('#11 accepted report replay forwards complete attachments and applies the verdict once', async () => {
   const temp = makeTempHome();
