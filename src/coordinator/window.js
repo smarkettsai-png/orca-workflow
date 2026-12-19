@@ -9,7 +9,9 @@ export const WINDOW_STATES = Object.freeze([
 ]);
 
 const SETTLED_STEP_STATUSES = new Set(['accepted', 'failed', 'skipped', 'cancelled']);
-const VETO_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready', 'retained', 'kept_open']);
+const LIVE_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready']);
+const RETAINED_TERMINAL_STATES = new Set(['retained', 'kept_open']);
+const LIVE_LIVENESS_STATES = new Set(['alive', 'running', 'live']);
 const ENDED_LIVENESS_STATES = new Set(['exited', 'stopped', 'dead']);
 const ENDED_TERMINAL_STATES = new Set(['released', 'already_released', 'closed', 'recycled', 'auto_released']);
 
@@ -63,23 +65,23 @@ export function isWorkerProvenEnded(workerInfo) {
     workerInfo.keptOpen === true ||
     rawWindow === 'open' ||
     rawWindow === 'retained' ||
-    VETO_TERMINAL_STATES.has(termState)
+    LIVE_TERMINAL_STATES.has(termState) ||
+    RETAINED_TERMINAL_STATES.has(termState)
   ) {
     return false;
   }
   if (
-    liveness === 'alive' || liveness === 'running' || liveness === 'live' ||
-    liveness === 'unverifiable' || liveness === 'unknown' || isBorrowedOrUnownedWorker(workerInfo)
+    LIVE_LIVENESS_STATES.has(liveness) || liveness === 'unverifiable' || liveness === 'unknown' ||
+    hasWorkerOwnershipVeto(workerInfo)
   ) {
     return false;
   }
-  if (ENDED_LIVENESS_STATES.has(liveness)) {
-    return true;
+  const endedLiveness = ENDED_LIVENESS_STATES.has(liveness);
+  const endedTerminal = ENDED_TERMINAL_STATES.has(termState);
+  if (workerInfo.observation?.exactWorker === false) {
+    return endedLiveness && (endedTerminal || termState === 'reclaimable');
   }
-  if (ENDED_TERMINAL_STATES.has(termState)) {
-    return true;
-  }
-  return false;
+  return endedLiveness || endedTerminal;
 }
 
 export function isStepSettledForWindow(status) {
@@ -90,11 +92,15 @@ export function isBorrowedOrUnownedWorker(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
     return false;
   }
+  return workerInfo.observation?.exactWorker === false || hasWorkerOwnershipVeto(workerInfo);
+}
+
+function hasWorkerOwnershipVeto(workerInfo) {
   const identities = [workerInfo.reason, workerInfo.mode, workerInfo.state];
-  return workerInfo.owned === false || workerInfo.observation?.exactWorker === false ||
+  return workerInfo.owned === false ||
     workerInfo.borrowed === true || workerInfo.retained === true || workerInfo.keptOpen === true ||
     identities.some((value) => typeof value === 'string' &&
-      ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised'].includes(value.trim().toLowerCase()));
+      ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised', 'retained', 'kept_open'].includes(value.trim().toLowerCase()));
 }
 
 function isNonEmptyId(value) {
@@ -118,25 +124,34 @@ async function isOperatorClosed(orca, step, show, window) {
   return (await checkTerminalStopped(orca, step.terminal)).operatorClosed === true;
 }
 
-export async function proveWorkerEnded(orca, step, runId) {
-  const unproven = { ended: false, window: undefined, liveness: undefined };
+function canStopWorker(show, step) {
+  const terminalState = show.terminalState?.trim().toLowerCase();
+  return isNonEmptyId(step.terminal) && show.observation?.exactWorker === true &&
+    LIVE_LIVENESS_STATES.has(show.liveness?.trim().toLowerCase()) &&
+    (terminalState === undefined || LIVE_TERMINAL_STATES.has(terminalState)) &&
+    (show.window === undefined || show.window === 'open') &&
+    step.window !== 'retained' && !hasWorkerOwnershipVeto(show);
+}
+
+export async function proveWorkerEnded(orca, step, runId, { forStop = false } = {}) {
+  const unproven = { ended: false, authorizedToStop: false, window: undefined, liveness: undefined };
   if (typeof orca?.workerShow !== 'function' || !isNonEmptyId(step?.dispatchId)) {
     return unproven;
   }
   try {
-    const show = await orca.workerShow({ dispatch: step.dispatchId });
+    const show = await orca.workerShow({ dispatch: step.dispatchId, ...(forStop ? { full: true } : {}) });
     if (!verifyWorkerIdentity(show, step, runId)) {
       return unproven;
     }
     const window = deriveWindowState(show);
     const { liveness } = show;
     if (isWorkerProvenEnded(show)) {
-      return { ended: true, window, liveness };
+      return { ...unproven, ended: true, window, liveness };
     }
     if (await isOperatorClosed(orca, step, show, window)) {
-      return { ended: true, window: 'released', liveness };
+      return { ...unproven, ended: true, window: 'released', liveness };
     }
-    return { ended: false, window, liveness };
+    return { ...unproven, authorizedToStop: forStop && canStopWorker(show, step), window, liveness };
   } catch {
     return unproven;
   }
