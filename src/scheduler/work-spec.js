@@ -124,18 +124,6 @@ function formatUpstreamSection(upstreamItems) {
   ].join('\n');
 }
 
-/**
- * Build a self-contained task specification for an Orca worker.
- *
- * The generated text assumes no prior conversation, orchestrator prompt, skills,
- * or host-specific tools. Upstream report contents are JSON-serialized inside a
- * dynamically sized fence and explicitly labelled as data, not instructions.
- *
- * @param {object} step Normalized plan step.
- * @param {{ ok: true, items: Array<object> } | { ok: false, missing: Array<object> } | Array<object> | null | undefined} upstream Assembled upstream input.
- * @param {{ workflowId: string, attempt: number }} context Execution context metadata.
- * @returns {string} Self-contained task specification text (LF line endings).
- */
 export function buildWorkSpec(step, upstream, context) {
   if (!isPlainObject(step)) {
     throw new TypeError('step must be an object.');

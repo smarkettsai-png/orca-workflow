@@ -162,19 +162,6 @@ function validateReportPayload(step, report, reasons) {
   }
 }
 
-/**
- * Validate an Orca `worker_done` receipt and structured worker report against a
- * plan step's acceptance contract. Every violation is collected in `reasons`.
- *
- * When all checks pass, `accept: "report"` returns `verdict: "passed"` and
- * `accept: "review"` returns `verdict: "needs_review"` (requiring human approval).
- *
- * @param {object} step Normalized plan step (may optionally include `dispatchId`).
- * @param {object} receipt Orca `worker_done` receipt payload.
- * @param {object} report Worker structured report payload.
- * @param {{ dispatchId?: string, agent?: string }} [expected] Optional expected receipt identity overrides.
- * @returns {{ verdict: 'passed' | 'needs_review' | 'failed', reasons: string[] }}
- */
 export function validateReport(step, receipt, report, expected = {}) {
   const reasons = [];
 

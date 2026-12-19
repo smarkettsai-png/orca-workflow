@@ -92,19 +92,6 @@ function formatBlockedReason(blockers) {
   return `Blocked by dependencies: ${parts.join('; ')}.`;
 }
 
-/**
- * Determine which pending steps can be dispatched now and which are blocked by
- * failed, skipped, cancelled, or transitively blocked dependencies.
- *
- * Steps in `dispatching`, `running`, or live `waiting_human` (`live !== false`)
- * consume capacity; `awaiting_acceptance` does not. Ready steps preserve
- * `plan.order` and are capped to `min(capacity, plan.maxParallel) - used`.
- *
- * @param {object} plan Normalized workflow plan.
- * @param {{ steps?: Record<string, { status: string, attempt?: number, live?: boolean }> }} state Current workflow step states.
- * @param {number} capacity Available host/runtime concurrency limit.
- * @returns {{ ready: string[], blocked: Array<{ stepId: string, reason: string }> }}
- */
 export function nextDispatchable(plan, state, capacity) {
   const stepById = assertValidPlan(plan);
   if (typeof capacity !== 'number' || !Number.isFinite(capacity) || capacity < 0) {
@@ -199,18 +186,6 @@ function getAttachmentLabel(attachment, index) {
   return String(index);
 }
 
-/**
- * Assemble accepted upstream results in the exact order of `step.dependsOn`.
- * Missing or invalid required upstream data returns `{ ok: false, missing }`
- * instead of guessing or substituting defaults.
- *
- * Report contents are cloned and treated strictly as data, never instructions.
- *
- * @param {object} plan Normalized workflow plan.
- * @param {string} stepId Target step ID whose upstream inputs to assemble.
- * @param {Record<string, { summary?: string, evidence?: string[], attachments?: Array<string | object> }>} accepted Accepted step results keyed by step ID.
- * @returns {{ ok: true, items: Array<{ stepId: string, summary: string, evidence: string[], attachments: Array<string | object> }> } | { ok: false, missing: Array<{ stepId: string, field: string, reason: string }> }}
- */
 export function buildUpstreamInput(plan, stepId, accepted) {
   const stepById = assertValidPlan(plan);
   if (!stepById.has(stepId)) {

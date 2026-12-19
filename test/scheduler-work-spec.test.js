@@ -3,7 +3,7 @@ import test from 'node:test';
 import { buildWorkSpec } from '../src/scheduler/index.js';
 import { makeTempHome, snapshotRepo } from './helpers/index.js';
 
-test('buildWorkSpec includes every required section and exact JSON report contract without host assumptions', () => {
+test('buildWorkSpec includes every required section, exact JSON report contract, and dynamic fence longer than payload backticks without host assumptions', () => {
   const temp = makeTempHome();
   const before = snapshotRepo();
   try {
@@ -61,7 +61,6 @@ test('buildWorkSpec includes every required section and exact JSON report contra
     assert.match(spec, /worker_done/);
     assert.doesNotMatch(spec, /\bPi\b/);
 
-    // Verify dynamic fence is strictly longer than any backtick run inside the payload
     const fenceMatch = spec.match(/(`{4,})json\n([\s\S]*?)\n\1/);
     assert.ok(fenceMatch, 'Expected a fence of at least 4 backticks around payload containing ```');
     const parsedUpstream = JSON.parse(fenceMatch[2]);
