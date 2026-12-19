@@ -61,7 +61,7 @@ export function isWorkerProvenEnded(workerInfo) {
   ) {
     return false;
   }
-  if (liveness === 'alive' || liveness === 'running') {
+  if (liveness === 'alive' || liveness === 'running' || liveness === 'live') {
     return false;
   }
   if (ENDED_LIVENESS_STATES.has(liveness)) {

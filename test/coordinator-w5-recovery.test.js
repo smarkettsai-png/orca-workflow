@@ -203,7 +203,7 @@ test('retry of a failed step during live workflow runs new attempt with --retry-
       ...bindRules('run_retry_live'),
       workerStartRule('run_retry_live', 'ctx_flaky_1', 'task_flaky_1'),
       workerStartRule('run_retry_live', 'ctx_keeper_1', 'task_keeper_1'),
-      workerStartRule('run_retry_live', 'ctx_flaky_2', 'task_flaky_2'),
+      workerStartRule('run_retry_live', 'ctx_flaky_2', 'task_flaky_1'),
       workerStartRule('run_retry_live', 'ctx_after_1', 'task_after_1'),
       {
         match: ['orchestration', 'worker-show'],
@@ -255,7 +255,7 @@ test('retry of a failed step during live workflow runs new attempt with --retry-
               doneMessage({
                 id: 'msg_flaky_2',
                 dispatchId: 'ctx_flaky_2',
-                taskId: 'task_flaky_2',
+                taskId: 'task_flaky_1',
                 report: { summary: 'Retry passed', evidence: ['new.js:1'], checks: [], blockers: [] },
               }),
             ],
@@ -312,6 +312,7 @@ test('retry of a failed step during live workflow runs new attempt with --retry-
       workflowId,
       action: 'retry',
       stepId: 'flaky',
+      env: fake.env,
       expectedAttempt: 1,
     });
     fs.writeFileSync(retryQueuedFlag, 'go', 'utf8');
@@ -332,7 +333,8 @@ test('retry of a failed step during live workflow runs new attempt with --retry-
     const starts = fake.readCalls().filter((c) => c.argv[1] === 'worker-start').map((c) => c.argv);
     const retryStart = starts.find((argv) => getArgValue(argv, '--retry-of') === 'ctx_flaky_1');
     assert.ok(retryStart);
-    assert.notEqual(getArgValue(starts[0], '--spec-file'), getArgValue(retryStart, '--spec-file'));
+    assert.equal(getArgValue(retryStart, '--task'), 'task_flaky_1');
+    assert.equal(retryStart.includes('--spec-file'), false);
 
     const { events } = store.readEvents(workflowId);
     const staleEvent = events.find(
@@ -363,6 +365,12 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
   const fakeActiveOld = makeFakeOrca(
     [
       {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['ctx_r1'],
+        stdout: workerShowFixture('run_settled_retry', 'ctx_r1', 'task_r1', { state: 'failed' }),
+        exitCode: 0,
+      },
+      {
         match: ['terminal', 'show'],
         stdout: { ok: true, result: { terminal: { handle: 'term_coord_old', state: 'open' } } },
         exitCode: 0,
@@ -392,7 +400,7 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
         exitCode: 0,
       },
       workerStartRule('run_settled_retry', 'ctx_r1', 'task_r1'),
-      workerStartRule('run_settled_retry', 'ctx_r2', 'task_r2'),
+      workerStartRule('run_settled_retry', 'ctx_r2', 'task_r1'),
       workerStartRule('run_settled_retry', 'ctx_n1', 'task_n1'),
       {
         match: ['orchestration', 'worker-show'],
@@ -414,7 +422,7 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
                 id: 'msg_r1',
                 dispatchId: 'ctx_r1',
                 taskId: 'task_r1',
-                report: { summary: 'Attempt 1', evidence: ['src/app.js:1'], checks: [], blockers: [] },
+                report: { summary: 'Attempt 1', evidence: ['src/app.js:1'], checks: [], attachments: ['old.log'], blockers: [] },
               }),
             ],
           },
@@ -431,8 +439,8 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
               doneMessage({
                 id: 'msg_r2',
                 dispatchId: 'ctx_r2',
-                taskId: 'task_r2',
-                report: { summary: 'Attempt 2 ok', evidence: ['src/app.js:2'], checks: [], blockers: [] },
+                taskId: 'task_r1',
+                report: { summary: 'Attempt 2 ok', evidence: ['src/app.js:2'], checks: [{ name: 'unit', status: 'passed', evidence: 'v2' }], blockers: [] },
               }),
             ],
           },
@@ -528,6 +536,12 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
         ? snap
         : null;
     }, 'rev attempt 2 awaiting_acceptance');
+    const rev = store.readSnapshot(workflowId).steps.rev;
+    assert.equal(rev.attachments, undefined);
+    assert.deepEqual(rev.checks, [{ name: 'unit', status: 'passed', evidence: 'v2' }]);
+    const retry = fake.readCalls().find((call) => call.argv.includes('--retry-of')).argv;
+    assert.equal(getArgValue(retry, '--task'), 'task_r1');
+    assert.equal(retry.includes('--spec-file'), false);
 
     await submitControl({
       store,
@@ -548,6 +562,9 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
     assert.equal(v1.status, 'failed');
     assert.equal(v2.version, 2);
     assert.equal(v2.status, 'succeeded');
+    assert.equal(v2.steps.rev.attempt, 2);
+    assert.equal(v2.steps.rev.dispatchId, 'ctx_r2');
+    assert.deepEqual(v2.steps.rev.checks, rev.checks);
     assert.equal(v2.steps.next.status, 'accepted');
   } finally {
     fakeActiveOld.cleanup();
@@ -1046,7 +1063,17 @@ test('intent reconciliation adopts matching dispatch, leaves two candidates unkn
     agent: 'antigravity',
     payload: { specFile: 's2-1.md' },
   });
+  function history(runId, input) {
+    return { ...doneMessage(input), run_id: runId, from_handle: `term_${input.dispatchId}`, to_handle: `run:${runId}` };
+  }
+  function dispatchRule(runId, taskId, dispatchId) {
+    return {
+      match: ['orchestration', 'dispatch-show'], matchContains: [taskId],
+      stdout: { ok: true, result: { dispatch: { id: dispatchId, run_id: runId, task_id: taskId, assignee_handle: `term_${dispatchId}` } } },
+    };
+  }
   const fakeParMatch = makeFakeOrca([
+    dispatchRule('run_rec_par', 'task_s1_match', 'ctx_s1_match'),
     { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: 'run_rec_par', coordinatorHandle: 'term_c' } }, exitCode: 0 },
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rec_par' } }, exitCode: 0 },
     {
@@ -1062,7 +1089,7 @@ test('intent reconciliation adopts matching dispatch, leaves two candidates unkn
               report: { summary: 'Old', evidence: ['old:1'], checks: [], blockers: [] },
               extraPayload: { specFile: 's1-1.md' },
             }),
-            doneMessage({
+            history('run_rec_par', {
               id: 'msg_s1_match',
               dispatchId: 'ctx_s1_match',
               taskId: 'task_s1_match',
@@ -1120,6 +1147,8 @@ test('intent reconciliation adopts matching dispatch, leaves two candidates unkn
     payload: { specFile: 'dup.md' },
   });
   const fakeTwo = makeFakeOrca([
+    dispatchRule('run_rec_2', 't_a', 'ctx_a'),
+    dispatchRule('run_rec_2', 't_b', 'ctx_b'),
     { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: 'run_rec_2', coordinatorHandle: 'term_c2' } }, exitCode: 0 },
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rec_2' } }, exitCode: 0 },
     {
@@ -1128,8 +1157,8 @@ test('intent reconciliation adopts matching dispatch, leaves two candidates unkn
         ok: true,
         result: {
           messages: [
-            doneMessage({ id: 'm1', dispatchId: 'ctx_a', taskId: 't_a', report: { summary: 'A', evidence: ['a:1'], checks: [], blockers: [] }, extraPayload: { specFile: 'dup.md' } }),
-            doneMessage({ id: 'm2', dispatchId: 'ctx_b', taskId: 't_b', report: { summary: 'B', evidence: ['b:1'], checks: [], blockers: [] }, extraPayload: { specFile: 'dup.md' } }),
+            history('run_rec_2', { id: 'm1', dispatchId: 'ctx_a', taskId: 't_a', report: { summary: 'A', evidence: ['a:1'], checks: [], blockers: [] }, extraPayload: { specFile: 'dup.md' } }),
+            history('run_rec_2', { id: 'm2', dispatchId: 'ctx_b', taskId: 't_b', report: { summary: 'B', evidence: ['b:1'], checks: [], blockers: [] }, extraPayload: { specFile: 'dup.md' } }),
           ],
         },
       },
@@ -1194,7 +1223,7 @@ test('stall diagnostics stalls on unchanged worker-read, clears on new text, and
     },
     {
       match: ['orchestration', 'worker-read'],
-      stdout: { ok: true, result: { text: 'step 2 new output!' } },
+      stdout: { ok: true, result: { source: 'terminal', terminal: { tail: ['step 2 new output!'] } } },
       exitCode: 0,
     },
     {
@@ -1335,7 +1364,7 @@ test('inspect --keep-open checks identity and --release refuses failed step repo
   }
 });
 
-test('write lock releases on reject, skip, proven stop, and failed validation, and stays held on unproven stop', async () => {
+test('write lock releases on proven stop and stays held for unverifiable rejection, failed validation or unproven stop', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
   const locks = createWriteLockManager(temp.home);
@@ -1366,18 +1395,18 @@ test('write lock releases on reject, skip, proven stop, and failed validation, a
   try {
     await runSingleWriteScenario(
       'reject',
-      (r, d, t) => [{ match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_rej', dispatchId: d, taskId: t, report: { summary: 'done', evidence: ['a:1'], checks: [], blockers: [] } })] } }, exitCode: 0 }],
+      (_r, d, t) => [{ match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_rej', dispatchId: d, taskId: t, report: { summary: 'done', evidence: ['a:1'], checks: [], blockers: [] } })] } }, exitCode: 0 }],
       async (wf) => {
         await waitForCondition(() => wf.store.readSnapshot(wf.workflowId)?.steps?.w?.status === 'awaiting_acceptance', 'reject wait');
         await submitControl({ store: wf.store, workflowId: wf.workflowId, action: 'reject', stepId: 'w', params: { reason: 'bad' }, expectedAttempt: 1 });
       },
       'failed',
-      false,
+      true,
     );
 
     await runSingleWriteScenario(
       'skip',
-      (r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 }],
+      (_r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 }],
       async (wf) => {
         await waitForCondition(() => wf.store.readSnapshot(wf.workflowId)?.steps?.w?.status === 'running', 'skip wait');
         await submitControl({ store: wf.store, workflowId: wf.workflowId, action: 'skip', stepId: 'w', expectedAttempt: 1 });
@@ -1388,7 +1417,7 @@ test('write lock releases on reject, skip, proven stop, and failed validation, a
 
     await runSingleWriteScenario(
       'stop_ok',
-      (r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 }],
+      (_r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 }],
       async (wf) => {
         await waitForCondition(() => wf.store.readSnapshot(wf.workflowId)?.steps?.w?.status === 'running', 'stop wait');
         await submitControl({ store: wf.store, workflowId: wf.workflowId, action: 'stop' });
@@ -1399,15 +1428,15 @@ test('write lock releases on reject, skip, proven stop, and failed validation, a
 
     await runSingleWriteScenario(
       'validation_fail',
-      (r, d, t) => [{ match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_vf', dispatchId: d, taskId: t, report: { summary: 'bad', evidence: [], checks: [], blockers: ['x'] } })] } }, exitCode: 0 }],
+      (_r, d, t) => [{ match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_vf', dispatchId: d, taskId: t, report: { summary: 'bad', evidence: [], checks: [], blockers: ['x'] } })] } }, exitCode: 0 }],
       async () => undefined,
       'failed',
-      false,
+      true,
     );
 
     await runSingleWriteScenario(
       'stop_unproven',
-      (r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'unknown', processAction: 'none' } }, exitCode: 0 }],
+      (_r, d) => [{ match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: d, state: 'unknown', processAction: 'none' } }, exitCode: 0 }],
       async (wf) => {
         await waitForCondition(() => wf.store.readSnapshot(wf.workflowId)?.steps?.w?.status === 'running', 'unproven wait');
         await submitControl({ store: wf.store, workflowId: wf.workflowId, action: 'stop' });

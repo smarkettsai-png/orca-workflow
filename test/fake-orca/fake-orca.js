@@ -87,6 +87,15 @@ async function main() {
     time: new Date().toISOString(),
   });
 
+  if (argv[0] === 'orchestration' && argv[1] === 'worker-start') {
+    const specs = argv.filter((arg) => ['--task', '--spec', '--spec-file'].includes(arg));
+    if (specs.length !== 1 || (argv.includes('--retry-of') && specs[0] !== '--task')) {
+      process.stderr.write('fake-orca: choose one task or spec, --retry-of requires --task.\n');
+      process.exitCode = 64;
+      return;
+    }
+  }
+
   if (!scenarioPath) {
     process.stderr.write('fake-orca: ORCA_FAKE_SCENARIO is not set.\n');
     process.exitCode = 64;

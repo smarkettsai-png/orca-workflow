@@ -14,11 +14,11 @@ const COORDINATOR_SCRIPT_PATH = fileURLToPath(
 const READY_POLL_INTERVAL_MS = 100;
 const STOPPED_TERMINAL_STATES = new Set(['closed', 'exited', 'dead']);
 const NOT_FOUND_ORCA_CODES = new Set([
-  'not_found',
   'terminal_not_found',
   'unknown_terminal',
   'no_such_terminal',
 ]);
+const STALE_HANDLE_ORCA_CODE = 'terminal_handle_stale';
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -73,18 +73,38 @@ export async function checkTerminalStopped(orca, terminal) {
     const nested = info.terminal && typeof info.terminal === 'object' ? info.terminal : info;
     const rawState = nested.state ?? nested.status ?? nested.liveness ?? '';
     const state = typeof rawState === 'string' ? rawState.trim().toLowerCase() : '';
+    if (
+      (nested.handle !== undefined && nested.handle !== terminal) || nested.alive === true ||
+      nested.connected === true || nested.writable === true || ['live', 'alive', 'running', 'active', 'open'].includes(state)
+    ) {
+      return { stopped: false, reason: `terminal "${terminal}" has conflicting identity or liveness` };
+    }
+    if (
+      nested.handle === terminal && nested.orphaned === true && nested.connected === false &&
+      nested.writable === false && nested.exitCause?.kind === 'operator_close'
+    ) {
+      return { stopped: true, reason: `terminal "${terminal}" was closed by its operator`, operatorClosed: true };
+    }
     if (nested.alive === false || STOPPED_TERMINAL_STATES.has(state)) {
       return { stopped: true, reason: `terminal "${terminal}" is ${state || 'not alive'}` };
     }
     return { stopped: false, reason: `terminal "${terminal}" is still active (${state || 'unknown'})` };
   } catch (error) {
     const code = typeof error?.orcaCode === 'string' ? error.orcaCode.trim().toLowerCase() : '';
-    if (
-      error instanceof OrcaError &&
-      error.code === 'ORCA_COMMAND_FAILED' &&
-      NOT_FOUND_ORCA_CODES.has(code)
-    ) {
-      return { stopped: true, reason: `terminal "${terminal}" is not found in Orca (${code})` };
+    if (error instanceof OrcaError && error.code === 'ORCA_COMMAND_FAILED') {
+      const reportedHandle = error.orcaData?.terminalHandle;
+      if (reportedHandle !== undefined && reportedHandle !== terminal) {
+        return { stopped: false, reason: `Orca returned ${code} for another terminal` };
+      }
+      if (NOT_FOUND_ORCA_CODES.has(code)) {
+        return { stopped: true, reason: `terminal "${terminal}" is not found in Orca (${code})` };
+      }
+      if (code === STALE_HANDLE_ORCA_CODE && reportedHandle === terminal) {
+        return {
+          stopped: true,
+          reason: `terminal "${terminal}" is stale on this local Orca runtime (${code})`,
+        };
+      }
     }
     return { stopped: false, reason: `could not prove terminal "${terminal}" stopped: ${error.message}` };
   }
@@ -148,14 +168,16 @@ export async function startTakeoverCoordinator({
   }
 
   const oldTerminal = snapshot?.coordinatorTerminal ?? ownership?.terminal ?? null;
-  const termCheck = await checkTerminalStopped(orca, oldTerminal);
-  if (!termCheck.stopped) {
-    throw createCoordinatorError(
-      'TAKEOVER_REFUSED',
-      EXIT_STATE_CONFLICT,
-      `Refusing takeover for workflow "${workflowId}": ${termCheck.reason}.`,
-      { workflowId, coordinatorTerminal: oldTerminal, reason: termCheck.reason },
-    );
+  for (const terminal of new Set([oldTerminal, ownership?.terminal].filter(Boolean))) {
+    const termCheck = await checkTerminalStopped(orca, terminal);
+    if (!termCheck.stopped) {
+      throw createCoordinatorError(
+        'TAKEOVER_REFUSED',
+        EXIT_STATE_CONFLICT,
+        `Refusing takeover for workflow "${workflowId}": ${termCheck.reason}.`,
+        { workflowId, coordinatorTerminal: terminal, reason: termCheck.reason },
+      );
+    }
   }
 
   let token;
@@ -224,8 +246,8 @@ export async function startTakeoverCoordinator({
   } catch (cause) {
     try {
       store.releaseOwnership(workflowId, token);
-    } catch {
-      undefined;
+    } catch (error) {
+      process.stderr.write(`Could not release takeover ownership for ${workflowId}: ${error.message}\n`);
     }
     store.appendEvent(workflowId, {
       type: 'takeover_start_failed',
@@ -244,8 +266,8 @@ export async function startTakeoverCoordinator({
   const coordinatorTerminal = created.handle;
   try {
     store.updateOwnershipTerminal(workflowId, token, coordinatorTerminal);
-  } catch {
-    undefined;
+  } catch (error) {
+    process.stderr.write(`Could not record takeover terminal for ${workflowId}: ${error.message}\n`);
   }
   store.appendEvent(workflowId, {
     type: 'coordinator_terminal_created',
@@ -256,13 +278,13 @@ export async function startTakeoverCoordinator({
   async function cleanupFailedTakeover() {
     try {
       await orca.terminalClose({ terminal: coordinatorTerminal });
-    } catch {
-      undefined;
+    } catch (error) {
+      process.stderr.write(`Could not close takeover terminal for ${workflowId}: ${error.message}\n`);
     }
     try {
       store.releaseOwnership(workflowId, token);
-    } catch {
-      undefined;
+    } catch (error) {
+      process.stderr.write(`Could not release takeover ownership for ${workflowId}: ${error.message}\n`);
     }
   }
 
@@ -272,7 +294,7 @@ export async function startTakeoverCoordinator({
     const { events } = store.readEvents(workflowId);
     const takenOver = events.some(
       (ev) =>
-        ev.type === 'run_taken_over' &&
+        (ev.type === 'run_taken_over' || ev.type === 'settlement_recovered') &&
         ev.payload?.coordinatorTerminal === coordinatorTerminal,
     );
     const settledAfterTakeover = events.some(
