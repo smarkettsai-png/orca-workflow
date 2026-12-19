@@ -13,7 +13,7 @@ function createClientFor(fake) {
   });
 }
 
-test('workerRead returns text, truncates UTF-8 safely to maxBytes, and rejects invalid shapes', async () => {
+test('workerRead returns text, keeps the latest UTF-8 bytes up to maxBytes, and rejects invalid shapes', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca([
     {
@@ -39,7 +39,7 @@ test('workerRead returns text, truncates UTF-8 safely to maxBytes, and rejects i
   try {
     const client = createClientFor(fake);
     const read1 = await client.workerRead({ dispatchId: 'ctx_read_1', maxBytes: 10 });
-    assert.equal(read1.text, 'hello 中');
+    assert.equal(read1.text, '文 world');
 
     const read2 = await client.workerRead({ dispatchId: 'ctx_read_2' });
     assert.deepEqual(read2, { text: 'line1\nline2' });
@@ -221,7 +221,7 @@ test('workerRead supports real Orca terminal.tail, empty tail, CJK maxBytes, and
   try {
     const client = createClientFor(fake);
     const read1 = await client.workerRead({ dispatchId: 'ctx_t1', maxBytes: 11 });
-    assert.equal(read1.text, '第一行');
+    assert.equal(read1.text, '行內容');
 
     const read2 = await client.workerRead({ dispatchId: 'ctx_t2' });
     assert.deepEqual(read2, { text: '' });

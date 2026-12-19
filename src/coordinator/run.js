@@ -7,8 +7,7 @@ import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../schedule
 import { resolveHome } from '../state/home.js';
 import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
-import { checkTerminalStopped } from './takeover.js';
-import { deriveWindowState, isWorkerProvenEnded } from './window.js';
+import { deriveWindowState, proveWorkerEnded } from './window.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
 const CONTROL_POLL_INTERVAL_MS = 50;
@@ -263,31 +262,11 @@ export async function runCoordinator({
     }
 
     async function workerEnded(st, expectedRun = runId) {
-      if (!st.dispatchId || !st.taskId || !orca) {
-        return false;
+      const proof = await proveWorkerEnded(orca, st, expectedRun);
+      if (proof.window !== undefined) {
+        st.window = proof.window;
       }
-      try {
-        const show = await orca.workerShow({ dispatch: st.dispatchId });
-        if (show.dispatchId !== st.dispatchId || show.taskId !== st.taskId || show.runId !== expectedRun ||
-            (st.terminal && st.terminal !== show.terminal)) {
-          return false;
-        }
-        st.window = deriveWindowState(show);
-        if (isWorkerProvenEnded(show) && show.liveness !== 'unverifiable') {
-          return true;
-        }
-        if (show.liveness === 'unverifiable' && st.terminal && st.window === 'unknown' &&
-            !show.terminalState && !show.keptOpen && ['succeeded', 'failed', 'stopped'].includes(show.state)) {
-          const terminal = await checkTerminalStopped(orca, st.terminal);
-          if (terminal.operatorClosed) {
-            st.window = 'released';
-            return true;
-          }
-        }
-      } catch {
-        return false;
-      }
-      return false;
+      return proof.ended;
     }
 
     function releaseStepWriteLock(stepId) {

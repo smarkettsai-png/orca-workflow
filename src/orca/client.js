@@ -328,44 +328,63 @@ function isValidCheckMessage(message) {
   return true;
 }
 
-function parseCheck(result, runResult) {
-  if (!Array.isArray(result.messages)) {
-    throw invalidOutput(
-      'Orca returned unexpected shape for check: result.messages must be an array.',
-      runResult,
-    );
-  }
-  return result.messages.map((message) => {
-    if (!isValidCheckMessage(message)) {
-      return { malformed: true, raw: message };
-    }
-    return { ...message };
-  });
-}
-
 function parseSend(result, runResult) {
   assertNonEmptyStringFields(result, SEND_REQUIRED_FIELDS, 'send', runResult, result);
   return { ...result };
 }
 
-function parseWorkerShow(result, runResult) {
-  if (isPlainObject(result.dispatch) && isPlainObject(result.worker)) {
-    const { dispatch, worker, projection, observation, terminalResource } = result;
-    if (worker.dispatchId !== dispatch.id || worker.agentTerminalHandle !== dispatch.assigneeHandle ||
-        (projection?.dispatchId !== undefined && projection.dispatchId !== dispatch.id)) {
-      throw invalidOutput('Conflicting worker-show identity.', runResult);
+function readWorkerResult(result, runResult, command, requestedDispatch) {
+  function reject(field) {
+    throw invalidOutput(`Orca returned invalid or conflicting ${command} field "${field}".`, runResult, result);
+  }
+  const { dispatch, worker, projection, observation, terminalResource } = result;
+  for (const field of ['dispatch', 'worker', 'projection', 'observation', 'terminalResource']) {
+    if (result[field] !== undefined && !isPlainObject(result[field])) reject(field);
+  }
+  function agree(field, values, valid = isNonEmptyString) {
+    const present = values.filter((value) => value !== undefined);
+    if (present.some((value) => !valid(value) || value !== present[0])) reject(field);
+    return present[0];
+  }
+  const records = [result, dispatch, worker, projection, observation, terminalResource];
+  const values = (...fields) => records.flatMap((record) => fields.map((field) => record?.[field]));
+  const dispatchId = agree('dispatchId', [...values('dispatchId', 'dispatch_id'), dispatch?.id]);
+  if (dispatchId !== requestedDispatch) reject('dispatchId');
+  const identity = {
+    dispatchId,
+    taskId: agree('taskId', values('taskId', 'task_id')),
+    runId: agree('runId', values('runId', 'run_id')),
+    terminal: agree('terminal', [...values('terminal', 'assigneeHandle', 'assignee_handle', 'agentTerminalHandle', 'terminalHandle'), terminalResource?.handle]),
+  };
+  return { identity, agree, values, reject };
+}
+
+function parseWorkerShow(result, runResult, requestedDispatch) {
+  const { identity, agree, values, reject } = readWorkerResult(result, runResult, 'worker-show', requestedDispatch);
+  const { dispatch, worker, projection, observation, terminalResource } = result;
+  if (dispatch || worker) {
+    if (dispatch?.id !== identity.dispatchId || worker?.dispatchId !== identity.dispatchId ||
+        !isNonEmptyString(dispatch.assigneeHandle) || worker.agentTerminalHandle !== identity.terminal ||
+        !isNonEmptyString(dispatch.taskId) || !isNonEmptyString(dispatch.runId)) {
+      reject('dispatch/worker identity');
     }
     result = {
-      dispatchId: dispatch.id,
-      taskId: dispatch.taskId,
-      runId: dispatch.runId,
-      state: worker.state,
-      terminal: worker.agentTerminalHandle,
-      workspace: worker.worktreeId,
-      liveness: projection?.liveness?.verdict,
-      terminalState: terminalResource?.releaseState,
+      ...identity,
+      state: agree('state', [result.state, worker.state]),
+      workspace: agree('workspace', [result.workspace, worker.worktreeId]),
+      liveness: agree('liveness', [result.liveness, projection?.liveness?.verdict]),
+      terminalState: agree('terminalState', [result.terminalState, terminalResource?.releaseState]),
       observation: observation?.exactWorker === true ? observation : undefined,
     };
+  }
+  for (const field of ['borrowed', 'retained', 'keptOpen']) {
+    const flags = values(field).filter((value) => value !== undefined);
+    if (flags.some((value) => typeof value !== 'boolean')) reject(field);
+    if (flags.length) result[field] = flags.includes(true);
+  }
+  for (const field of ['mode', 'reason']) {
+    const value = agree(field, values(field));
+    if (value !== undefined) result[field] = value;
   }
   assertNonEmptyStringFields(result, WORKER_SHOW_REQUIRED_FIELDS, 'worker-show', runResult);
   for (const field of WORKER_SHOW_OPTIONAL_FIELDS) {
@@ -411,19 +430,15 @@ function parseTerminalCreate(result, runResult) {
   return { handle: result.terminal.handle };
 }
 
-function parseWorkerStop(result, runResult) {
-  assertNonEmptyStringFields(
-    result,
-    WORKER_STOP_STRING_FIELDS,
-    'worker-stop',
-    runResult,
-    result,
-  );
-  return {
-    dispatchId: result.dispatchId,
-    state: result.state,
-    processAction: result.processAction,
+function parseWorkerStop(result, runResult, requestedDispatch) {
+  const { identity, agree } = readWorkerResult(result, runResult, 'worker-stop', requestedDispatch);
+  const stopped = {
+    dispatchId: identity.dispatchId,
+    state: agree('state', [result.state, result.worker?.state]),
+    processAction: agree('processAction', [result.processAction, result.worker?.processAction]),
   };
+  assertNonEmptyStringFields(stopped, WORKER_STOP_STRING_FIELDS, 'worker-stop', runResult, result);
+  return stopped;
 }
 
 function parseWorkerRelease(result, runResult) {
@@ -468,16 +483,16 @@ function validateOptionalPositiveInt(value, fieldName) {
   return value;
 }
 
-function truncateUtf8(text, maxBytes) {
+function tailUtf8(text, maxBytes) {
   const buf = Buffer.from(text, 'utf8');
   if (buf.length <= maxBytes) {
     return text;
   }
-  let end = maxBytes;
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
-    end -= 1;
+  let start = buf.length - maxBytes;
+  while ((buf[start] & 0xc0) === 0x80) {
+    start += 1;
   }
-  return buf.subarray(0, end).toString('utf8');
+  return buf.subarray(start).toString('utf8');
 }
 
 function parseWorkerRead(result, runResult, maxBytes) {
@@ -521,7 +536,7 @@ function parseWorkerRead(result, runResult, maxBytes) {
     );
   }
   if (maxBytes !== undefined) {
-    text = truncateUtf8(text, maxBytes);
+    text = tailUtf8(text, maxBytes);
   }
   return { text };
 }
@@ -561,47 +576,76 @@ function normalizeInboxPayload(rawPayload) {
   return { ok: false, payload: null };
 }
 
-function parseInbox(result, runResult) {
+const MESSAGE_IDENTITY_FIELDS = [
+  ['dispatchId', 'dispatch_id'],
+  ['taskId', 'task_id'],
+  ['runId', 'run_id'],
+];
+
+function pickAlias(record, camel, snake) {
+  const values = [record[camel], record[snake]].filter((value) => value !== undefined);
+  if (values.some((value) => !isNonEmptyString(value) || value !== values[0])) {
+    return { ok: false };
+  }
+  return { ok: true, value: values[0] };
+}
+
+function normalizeMessage(message, keepMissingPayload) {
+  if (!isPlainObject(message)) {
+    return { malformed: true, raw: message };
+  }
+  const decoded = normalizeInboxPayload(message.payload);
+  const malformed = { malformed: true, raw: message };
+  if (!decoded.ok || !isValidCheckMessage({ ...message, payload: decoded.payload })) {
+    return malformed;
+  }
+  const picked = {};
+  for (const [camel, snake] of [['runId', 'run_id'], ['from', 'from_handle'], ['to', 'to_handle']]) {
+    const alias = pickAlias(message, camel, snake);
+    if (!alias.ok) {
+      return malformed;
+    }
+    picked[camel] = alias.value;
+  }
+  const payload = decoded.payload === null ? null : { ...decoded.payload };
+  for (const [camel, snake] of MESSAGE_IDENTITY_FIELDS) {
+    const inner = payload === null ? { ok: true } : pickAlias(payload, camel, snake);
+    const outer = camel === 'runId' ? { ok: true } : pickAlias(message, camel, snake);
+    if (!inner.ok || !outer.ok || (inner.value !== undefined && outer.value !== undefined && inner.value !== outer.value)) {
+      return malformed;
+    }
+    if (inner.value !== undefined) {
+      payload[camel] = inner.value;
+    }
+  }
+  const sender = picked.from?.startsWith('dispatch:') ? picked.from.slice('dispatch:'.length) : undefined;
+  if (sender !== undefined && payload?.dispatchId !== undefined && payload.dispatchId !== sender) {
+    return malformed;
+  }
+  return {
+    ...message,
+    ...Object.fromEntries(Object.entries(picked).filter(([, value]) => value !== undefined)),
+    ...(payload !== null || keepMissingPayload || Object.hasOwn(message, 'payload') ? { payload } : {}),
+  };
+}
+
+function parseMessages(result, runResult, command, keepMissingPayload) {
   if (!Array.isArray(result.messages)) {
     throw invalidOutput(
-      'Orca returned unexpected shape for inbox: result.messages must be an array.',
+      `Orca returned unexpected shape for ${command}: result.messages must be an array.`,
       runResult,
       result,
     );
   }
-  return result.messages.map((message) => {
-    if (!isPlainObject(message)) {
-      return { malformed: true, raw: message };
-    }
-    const decoded = normalizeInboxPayload(message.payload);
-    if (!decoded.ok || !isValidCheckMessage({ ...message, payload: decoded.payload }) ||
-        conflictingFields(message, 'runId', 'run_id') || conflictingFields(message, 'from', 'from_handle') ||
-        conflictingFields(message, 'to', 'to_handle')) {
-      return { malformed: true, raw: message };
-    }
-    const runId = isNonEmptyString(message.runId)
-      ? message.runId
-      : isNonEmptyString(message.run_id)
-        ? message.run_id
-        : null;
-    const from = isNonEmptyString(message.from)
-      ? message.from
-      : isNonEmptyString(message.from_handle)
-        ? message.from_handle
-        : null;
-    const to = isNonEmptyString(message.to)
-      ? message.to
-      : isNonEmptyString(message.to_handle)
-        ? message.to_handle
-        : null;
-    return {
-      ...message,
-      ...(runId !== null ? { runId } : {}),
-      ...(from !== null ? { from } : {}),
-      ...(to !== null ? { to } : {}),
-      payload: decoded.payload,
-    };
-  });
+  return result.messages.map((message) => normalizeMessage(message, keepMissingPayload));
+}
+
+function parseInbox(result, runResult) {
+  return parseMessages(result, runResult, 'inbox', true);
+}
+
+function parseCheck(result, runResult) {
+  return parseMessages(result, runResult, 'check', false);
 }
 
 function conflictingFields(record, first, second) {
@@ -903,7 +947,7 @@ export function createOrcaClient(options = {}) {
         '--json',
       ]);
       const result = parseJsonResult(res, 'worker-show');
-      return parseWorkerShow(result, res);
+      return parseWorkerShow(result, res, dispatch);
     },
 
     async workerRelease(params = {}) {
@@ -1006,7 +1050,7 @@ export function createOrcaClient(options = {}) {
         '--json',
       ]);
       const result = parseJsonResult(res, 'worker-stop');
-      return parseWorkerStop(result, res);
+      return parseWorkerStop(result, res, dispatch);
     },
 
     async terminalClose(params = {}) {

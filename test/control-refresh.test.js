@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { submitControl } from '../src/control/index.js';
+import { availableActions, refreshStepForControl, submitControl } from '../src/control/index.js';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
 
@@ -78,4 +78,58 @@ test('retry refuses failed probes, unknown or live workers, wrong identity and c
     await assert.rejects(submitControl({ store, workflowId, stepId, action: 'retry', orca: { workerShow } }));
   }
   assert.equal(store.readControlRequests(workflowId).requests.length, 0);
+});
+
+const recorded = { ...step, terminal: ended.terminal, window: 'released', liveness: 'exited' };
+const closed = { handle: ended.terminal, state: 'closed', orphaned: true, connected: false, writable: false,
+  exitCause: { kind: 'operator_close' } };
+
+for (const [label, overrides, terminalStatus, expected] of [
+  ['exited and reclaimable', { terminalState: 'reclaimable' }, null, true],
+  ['unverifiable with operator close', { liveness: 'unverifiable', terminalState: undefined }, closed, true],
+  ['unverifiable with release alone', { liveness: 'unverifiable' }, null, false],
+  ['unknown with release alone', { liveness: 'unknown' }, null, false],
+  ['borrowed', { borrowed: true }, null, false],
+  ['retained', { retained: true }, null, false],
+  ['live', { liveness: 'alive' }, null, false],
+  ['wrong Dispatch', { dispatchId: 'ctx_other' }, null, false],
+  ['wrong Task', { taskId: 'task_other' }, null, false],
+  ['wrong Run', { runId: 'run_other' }, null, false],
+  ['wrong worker terminal', { terminal: 'term_other' }, null, false],
+  ['wrong closed terminal', { liveness: 'unverifiable', terminalState: undefined }, { ...closed, handle: 'term_other' }, false],
+  ['borrowed operator-close', { liveness: 'unverifiable', terminalState: undefined, mode: 'unsupervised' }, closed, false],
+]) {
+  test(`retry shares fresh termination evidence for ${label}`, async (t) => {
+    const store = seed(t);
+    const raw = { ...snapshot, steps: { [stepId]: recorded } };
+    store.writeSnapshot(workflowId, raw);
+    const orca = {
+      workerShow: async () => ({ ...ended, ...overrides }),
+      terminalShow: async ({ terminal }) => {
+        assert.equal(terminal, recorded.terminal);
+        assert.notEqual(terminalStatus, null);
+        return { terminal: terminalStatus };
+      },
+    };
+    const refreshed = await refreshStepForControl(raw, stepId, { orca });
+    assert.equal(refreshed.steps[stepId].ended, expected);
+    assert.equal(availableActions(refreshed, stepId).includes('retry'), expected);
+    const submitted = submitControl({ store, workflowId, stepId, action: 'retry', orca });
+    if (expected) await submitted;
+    else await assert.rejects(submitted, { code: 'ACTION_NOT_AVAILABLE' });
+    assert.equal(store.readControlRequests(workflowId).requests.length, Number(expected));
+  });
+}
+
+test('availableActions ignores persisted end hints and clears a prior proof when lookup fails', async () => {
+  const raw = { ...snapshot, steps: { [stepId]: { ...recorded, window: 'open' } } };
+  assert.equal(availableActions(raw, stepId).includes('retry'), false);
+  const fresh = await refreshStepForControl(raw, stepId, { orca: { workerShow: async () => ended } });
+  assert.equal(availableActions(fresh, stepId).includes('retry'), true);
+  const lost = await refreshStepForControl(fresh, stepId, { orca: {
+    workerShow: async () => { throw new Error('offline'); },
+  } });
+  assert.equal(lost.steps[stepId].ended, false);
+  assert.equal(lost.steps[stepId].liveness, null);
+  assert.equal(availableActions(lost, stepId).includes('retry'), false);
 });

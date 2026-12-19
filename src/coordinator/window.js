@@ -1,3 +1,5 @@
+import { checkTerminalStopped } from './takeover.js';
+
 export const WINDOW_STATES = Object.freeze([
   'open',
   'retained',
@@ -25,6 +27,10 @@ export function deriveWindowState(workerInfo) {
   }
   if (termState === 'recycled' || termState === 'auto_released') {
     return 'recycled';
+  }
+  const protectedWorker = workerInfo.keptOpen === true || workerInfo.retained === true;
+  if (protectedWorker && termState === 'reclaimable') {
+    return 'retained';
   }
   if (
     termState === 'active' ||
@@ -61,7 +67,10 @@ export function isWorkerProvenEnded(workerInfo) {
   ) {
     return false;
   }
-  if (liveness === 'alive' || liveness === 'running' || liveness === 'live') {
+  if (
+    liveness === 'alive' || liveness === 'running' || liveness === 'live' ||
+    liveness === 'unverifiable' || liveness === 'unknown' || isBorrowedOrUnownedWorker(workerInfo)
+  ) {
     return false;
   }
   if (ENDED_LIVENESS_STATES.has(liveness)) {
@@ -94,6 +103,51 @@ export function isBorrowedOrUnownedWorker(workerInfo) {
     return true;
   }
   return false;
+}
+
+function isNonEmptyId(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+export function verifyWorkerIdentity(show, step, runId) {
+  return Boolean(show && typeof show === 'object' && step && isNonEmptyId(step.dispatchId) &&
+    isNonEmptyId(step.taskId) && isNonEmptyId(runId) && show.dispatchId === step.dispatchId &&
+    show.taskId === step.taskId && show.runId === runId &&
+    (!isNonEmptyId(step.terminal) || show.terminal === step.terminal));
+}
+
+async function isOperatorClosed(orca, step, show, window) {
+  const liveness = typeof show.liveness === 'string' ? show.liveness.trim().toLowerCase() : '';
+  if (liveness !== 'unverifiable' || !isNonEmptyId(step.terminal) || window !== 'unknown' ||
+      show.terminalState || isBorrowedOrUnownedWorker(show) ||
+      !['succeeded', 'failed', 'stopped'].includes(show.state)) {
+    return false;
+  }
+  return (await checkTerminalStopped(orca, step.terminal)).operatorClosed === true;
+}
+
+export async function proveWorkerEnded(orca, step, runId) {
+  const unproven = { ended: false, window: undefined, liveness: undefined };
+  if (typeof orca?.workerShow !== 'function' || !isNonEmptyId(step?.dispatchId)) {
+    return unproven;
+  }
+  try {
+    const show = await orca.workerShow({ dispatch: step.dispatchId });
+    if (!verifyWorkerIdentity(show, step, runId)) {
+      return unproven;
+    }
+    const window = deriveWindowState(show);
+    const { liveness } = show;
+    if (isWorkerProvenEnded(show)) {
+      return { ended: true, window, liveness };
+    }
+    if (await isOperatorClosed(orca, step, show, window)) {
+      return { ended: true, window: 'released', liveness };
+    }
+    return { ended: false, window, liveness };
+  } catch {
+    return unproven;
+  }
 }
 
 export async function refreshStepsWindows(steps, orca) {
