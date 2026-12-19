@@ -71,11 +71,14 @@ export async function checkTerminalStopped(orca, terminal) {
       return { stopped: false, reason: `terminal "${terminal}" returned no status` };
     }
     const nested = info.terminal && typeof info.terminal === 'object' ? info.terminal : info;
-    const rawState = nested.state ?? nested.status ?? nested.liveness ?? '';
-    const state = typeof rawState === 'string' ? rawState.trim().toLowerCase() : '';
+    const states = [nested.state, nested.status, nested.liveness]
+      .filter((value) => value != null)
+      .map((value) => typeof value === 'string' ? value.trim().toLowerCase() : '');
+    const [state] = states;
     if (
       (nested.handle !== undefined && nested.handle !== terminal) || nested.alive === true ||
-      nested.connected === true || nested.writable === true || ['live', 'alive', 'running', 'active', 'open'].includes(state)
+      nested.connected === true || nested.writable === true ||
+      states.some((value) => ['live', 'alive', 'running', 'active', 'open'].includes(value))
     ) {
       return { stopped: false, reason: `terminal "${terminal}" has conflicting identity or liveness` };
     }

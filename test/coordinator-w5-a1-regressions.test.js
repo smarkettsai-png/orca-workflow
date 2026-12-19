@@ -182,7 +182,12 @@ test('#1 checkTerminalStopped accepts local terminal_handle_stale and rejects am
     assert.equal((await checkTerminalStopped(orca, 'term_orphaned')).stopped, false);
     assert.equal((await checkTerminalStopped(orca, 'term_ambiguous')).stopped, false);
     const closed = { handle: 'term_old', orphaned: true, connected: false, writable: false, exitCause: { kind: 'operator_close' } };
-    for (const [override, stopped] of [[{}, true], [{ exitCause: null }, false], [{ handle: 'term_other' }, false], [{ connected: true }, false], [{ alive: true }, false]]) {
+    for (const [override, stopped] of [
+      [{}, true], [{ exitCause: null }, false], [{ handle: 'term_other' }, false],
+      [{ connected: true }, false], [{ alive: true }, false],
+      [{ state: 'closed', status: 'running' }, false],
+      [{ status: 'exited', liveness: ' LIVE ', exitCause: null }, false],
+    ]) {
       const client = { terminalShow: async () => ({ terminal: { ...closed, ...override } }) };
       assert.equal((await checkTerminalStopped(client, 'term_old')).stopped, stopped);
     }
