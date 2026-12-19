@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -116,6 +117,26 @@ async function main() {
 
   if (typeof rule.delayMs === 'number' && rule.delayMs > 0) {
     await sleep(rule.delayMs);
+  }
+
+  if (rule.spawnCommand === true) {
+    const cmdIndex = argv.indexOf('--command');
+    if (cmdIndex === -1 || cmdIndex + 1 >= argv.length) {
+      process.stderr.write('fake-orca: spawnCommand requires --command <text>.\n');
+      process.exitCode = 64;
+      return;
+    }
+    const commandText = argv[cmdIndex + 1];
+    const extraEnv =
+      rule.env && typeof rule.env === 'object' && !Array.isArray(rule.env) ? rule.env : {};
+    const child = spawn(commandText, {
+      shell: true,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, ...extraEnv },
+    });
+    child.unref();
   }
 
   const stdoutText = formatStreamOutput(rule.stdout);
