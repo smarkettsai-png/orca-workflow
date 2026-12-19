@@ -40,7 +40,6 @@ test('writeSnapshot writes atomically with lastSeq and leaves no temp files behi
 
     assert.equal(store.readSnapshot(id), null);
 
-    // Derive lastSeq automatically from journal when omitted.
     store.appendEvent(id, { type: 'workflow.started', payload: {} });
     store.appendEvent(id, { type: 'step.dispatched', payload: {}, stepId: 'step-a' });
 
@@ -51,7 +50,6 @@ test('writeSnapshot writes atomically with lastSeq and leaves no temp files behi
     assert.equal(Number.isNaN(Date.parse(snap1.updatedAt)), false);
     assert.deepEqual(store.readSnapshot(id), snap1);
 
-    // Replace snapshot repeatedly and check no temp files or partial JSON exist.
     const largePayload = '資料'.repeat(20_000);
     for (let i = 1; i <= 10; i += 1) {
       const snap = store.writeSnapshot(id, {
@@ -112,7 +110,6 @@ test('writeResult creates immutable sequential result-<version>.json and readLat
     assert.equal(store.readLatestResult(id), null);
     assert.equal(store.readResult(id, 1), null);
 
-    // Write 11 versions to prove numeric sorting (10/11 > 9, not lexicographical).
     const written = [];
     for (let v = 1; v <= 11; v += 1) {
       const res = store.writeResult(id, {
@@ -129,14 +126,12 @@ test('writeResult creates immutable sequential result-<version>.json and readLat
     assert.deepEqual(store.readResult(id, 1), written[0]);
     assert.deepEqual(store.readResult(id, 2), written[1]);
 
-    // Refuses overwriting an existing immutable result version.
     assert.throws(
       () => store.writeResult(id, { version: 1, status: 'tampered' }),
       (err) => err instanceof Error && err.code === 'IMMUTABLE_FILE_EXISTS',
     );
     assert.deepEqual(store.readResult(id, 1), written[0]);
 
-    // Refuses invalid or gapped explicit versions.
     assert.throws(
       () => store.writeResult(id, { version: 0, status: 'bad' }),
       (err) => err instanceof Error && err.code === 'INVALID_ARGUMENT',

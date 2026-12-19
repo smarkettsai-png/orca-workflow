@@ -182,7 +182,6 @@ test('appendEvent persists fsynced JSONL with schemaVersion, seq, ISO time, and 
     assert.equal(e1.runId, 'run-1');
     assert.equal('stepId' in e1, false);
 
-    // Reopen with a new store instance to verify seq continues from persisted journal.
     const reopened = createStore(temp.home);
     const e2 = reopened.appendEvent(id, {
       type: 'step.dispatched',
@@ -229,19 +228,16 @@ test('readEvents reports truncated or invalid last line and throws on invalid mi
     const e2 = store.appendEvent(id, { type: 'two', payload: { n: 2 } });
     const eventsPath = path.join(temp.home, 'workflows', id, 'events.jsonl');
 
-    // Crash simulation 1: truncated JSON line with no trailing newline.
     fs.appendFileSync(eventsPath, '{"schemaVersion":1,"seq":3,"type":"cut', 'utf8');
     const truncated = store.readEvents(id);
     assert.equal(truncated.tailCorrupt, true);
     assert.deepEqual(truncated.events, [e1, e2]);
 
-    // Refuses to append over corrupt tail instead of turning it into middle corruption.
     assert.throws(
       () => store.appendEvent(id, { type: 'three', payload: {} }),
       (err) => err instanceof Error && err.code === 'CORRUPT_JOURNAL',
     );
 
-    // Crash simulation 2: invalid JSON last line ending with newline.
     fs.writeFileSync(
       eventsPath,
       `${JSON.stringify(e1)}\n${JSON.stringify(e2)}\n{not-json}\n`,
@@ -251,13 +247,11 @@ test('readEvents reports truncated or invalid last line and throws on invalid mi
     assert.equal(invalidLast.tailCorrupt, true);
     assert.deepEqual(invalidLast.events, [e1, e2]);
 
-    // Crash simulation 3: valid JSON last line missing trailing newline (cut before LF).
     fs.writeFileSync(eventsPath, `${JSON.stringify(e1)}\n${JSON.stringify(e2)}`, 'utf8');
     const noNewline = store.readEvents(id);
     assert.equal(noNewline.tailCorrupt, true);
     assert.deepEqual(noNewline.events, [e1]);
 
-    // Crash simulation 4: invalid middle line must throw.
     const e3 = { ...e2, seq: 3, type: 'three' };
     fs.writeFileSync(
       eventsPath,
@@ -269,7 +263,6 @@ test('readEvents reports truncated or invalid last line and throws on invalid mi
       (err) => err instanceof Error && err.code === 'CORRUPT_JOURNAL',
     );
 
-    // Crash simulation 5: empty middle line must throw.
     fs.writeFileSync(eventsPath, `${JSON.stringify(e1)}\n\n${JSON.stringify(e3)}\n`, 'utf8');
     assert.throws(
       () => store.readEvents(id),
@@ -322,13 +315,11 @@ test('control requests, control receipts, and delivery receipts use separate JSO
     assert.equal(fs.existsSync(path.join(wfDir, 'control-receipts.jsonl')), true);
     assert.equal(fs.existsSync(path.join(wfDir, 'delivery-receipts.jsonl')), true);
 
-    // Same tail-corrupt rule applies to auxiliary journals.
     fs.appendFileSync(path.join(wfDir, 'control-requests.jsonl'), '{"requestId":"cut', 'utf8');
     const cr = store.readControlRequests(id);
     assert.equal(cr.tailCorrupt, true);
     assert.deepEqual(cr.requests, [req]);
 
-    // Same middle-corrupt throw applies to delivery receipts.
     fs.writeFileSync(
       path.join(wfDir, 'delivery-receipts.jsonl'),
       `${JSON.stringify(delivery)}\nbad-line\n${JSON.stringify({ ...delivery, seq: 2 })}\n`,
@@ -339,7 +330,6 @@ test('control requests, control receipts, and delivery receipts use separate JSO
       (err) => err instanceof Error && err.code === 'CORRUPT_JOURNAL',
     );
 
-    // Events journal remains untouched.
     assert.deepEqual(store.readEvents(id), { events: [], tailCorrupt: false });
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -361,7 +351,6 @@ test('listWorkflows returns initialized workflows newest first and ignores unrel
     store.initWorkflow(id2, { plan: makeFrozenPlan(), source: { order: 2 } });
     store.initWorkflow(id3, { plan: makeFrozenPlan(), source: { order: 3 } });
 
-    // Place unrelated entries under workflows/ to ensure they are ignored.
     const wfRoot = path.join(temp.home, 'workflows');
     fs.writeFileSync(path.join(wfRoot, 'stray-file.txt'), 'ignore', 'utf8');
     fs.mkdirSync(path.join(wfRoot, 'Invalid_Dir_Name'));

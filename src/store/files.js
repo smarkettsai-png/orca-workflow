@@ -6,31 +6,14 @@ import { createStoreError } from './errors.js';
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 
-/**
- * Check whether a value is a non-null, non-array object.
- *
- * @param {unknown} value
- * @returns {value is Record<string, unknown>}
- */
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/**
- * Create a directory recursively with user-only permissions on POSIX.
- *
- * @param {string} dirPath
- */
 export function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true, mode: DIR_MODE });
 }
 
-/**
- * Write the entire UTF-8 buffer to an open file descriptor.
- *
- * @param {number} fd
- * @param {Buffer} buffer
- */
 function writeAllSync(fd, buffer) {
   let offset = 0;
   while (offset < buffer.length) {
@@ -38,11 +21,6 @@ function writeAllSync(fd, buffer) {
   }
 }
 
-/**
- * Best-effort directory fsync on non-Windows platforms for rename/create durability.
- *
- * @param {string} dirPath
- */
 export function syncDirIfSupported(dirPath) {
   if (process.platform === 'win32') {
     return;
@@ -62,13 +40,6 @@ export function syncDirIfSupported(dirPath) {
   }
 }
 
-/**
- * Serialize a value to JSON or throw `INVALID_ARGUMENT` if not JSON-serializable.
- *
- * @param {unknown} value
- * @param {string} label
- * @returns {string}
- */
 export function serializeJson(value, label) {
   if (value === undefined) {
     throw createStoreError('INVALID_ARGUMENT', `${label} must not be undefined.`);
@@ -89,14 +60,6 @@ export function serializeJson(value, label) {
   return json;
 }
 
-/**
- * Create a new file exclusively (`wx`), write content, and fsync before returning.
- *
- * @param {string} filePath
- * @param {string} content
- * @param {string} existsErrorCode
- * @param {string} existsMessage
- */
 export function writeExclusiveFile(filePath, content, existsErrorCode, existsMessage) {
   const buffer = Buffer.from(content, 'utf8');
   let fd;
@@ -117,12 +80,14 @@ export function writeExclusiveFile(filePath, content, existsErrorCode, existsMes
   syncDirIfSupported(path.dirname(filePath));
 }
 
-/**
- * Atomically replace `filePath` via a temporary file in the same directory and rename.
- *
- * @param {string} filePath
- * @param {string} content
- */
+function removeTempFileQuietly(tempPath) {
+  try {
+    fs.unlinkSync(tempPath);
+  } catch {
+    return;
+  }
+}
+
 export function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   const tempName = `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
@@ -146,23 +111,11 @@ export function writeFileAtomic(filePath, content) {
       fs.closeSync(fd);
     }
     if (!renamed) {
-      try {
-        fs.unlinkSync(tempPath);
-      } catch {
-        // Best-effort cleanup of temp file on failure.
-      }
+      removeTempFileQuietly(tempPath);
     }
   }
 }
 
-/**
- * Read a JSON file and return its parsed value, or `null` if it does not exist.
- *
- * @param {string} filePath
- * @param {string} corruptCode
- * @param {string} label
- * @returns {unknown}
- */
 export function readJsonOrNull(filePath, corruptCode, label) {
   let raw;
   try {
@@ -183,14 +136,6 @@ export function readJsonOrNull(filePath, corruptCode, label) {
   }
 }
 
-/**
- * Read a JSON file and ensure it parses to a plain object, or return `null` if missing.
- *
- * @param {string} filePath
- * @param {string} corruptCode
- * @param {string} label
- * @returns {Record<string, unknown> | null}
- */
 export function readJsonObjectOrNull(filePath, corruptCode, label) {
   const parsed = readJsonOrNull(filePath, corruptCode, label);
   if (parsed === null) {
@@ -202,15 +147,6 @@ export function readJsonObjectOrNull(filePath, corruptCode, label) {
   return parsed;
 }
 
-/**
- * Read an append-only JSON Lines file of JSON objects.
- * A truncated or invalid LAST line sets `tailCorrupt: true` without throwing.
- * Any blank, truncated, invalid, or non-object earlier line throws `CORRUPT_JOURNAL`.
- *
- * @param {string} filePath
- * @param {string} label
- * @returns {{ records: Record<string, unknown>[], tailCorrupt: boolean }}
- */
 export function readJsonlObjects(filePath, label) {
   let raw;
   try {
@@ -290,12 +226,6 @@ export function readJsonlObjects(filePath, label) {
   return { records, tailCorrupt };
 }
 
-/**
- * Append a single JSON line terminated by LF and fsync before returning.
- *
- * @param {string} filePath
- * @param {string} jsonLine
- */
 export function appendJsonlLine(filePath, jsonLine) {
   const buffer = Buffer.from(`${jsonLine}\n`, 'utf8');
   const fd = fs.openSync(filePath, 'a', FILE_MODE);

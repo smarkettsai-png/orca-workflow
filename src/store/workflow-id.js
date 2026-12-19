@@ -18,12 +18,6 @@ function formatUtcCompactTimestamp(ms) {
   return `${year}${month}${day}t${hour}${minute}${second}${millis}z`;
 }
 
-/**
- * Generate a time-sortable workflow ID containing only lowercase ASCII letters,
- * digits, and hyphens. Unique across rapid in-process calls and across processes.
- *
- * @returns {string}
- */
 export function newWorkflowId() {
   const now = Date.now();
   if (now > lastTimestampMs) {
@@ -39,22 +33,10 @@ export function newWorkflowId() {
   return `${ts}-${counter}-${random}`;
 }
 
-/**
- * Check whether a value is a safe workflow ID (`[a-z0-9-]` only, no path characters).
- *
- * @param {unknown} value
- * @returns {value is string}
- */
 export function isValidWorkflowId(value) {
   return typeof value === 'string' && WORKFLOW_ID_PATTERN.test(value);
 }
 
-/**
- * Validate a workflow ID and throw `INVALID_WORKFLOW_ID` if invalid.
- *
- * @param {unknown} id
- * @returns {string}
- */
 export function assertWorkflowId(id) {
   if (!isValidWorkflowId(id)) {
     throw createStoreError(

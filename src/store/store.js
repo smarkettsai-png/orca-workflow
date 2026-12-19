@@ -99,13 +99,6 @@ function assertNonNegativeInteger(value, label) {
   }
 }
 
-/**
- * Create a workflow state store rooted at `root` (defaults to `resolveHome()`).
- * The coordinator is expected to be the single writer per workflow; ownership
- * is serialized via exclusive `owner.json` creation with no automatic timeout takeover.
- *
- * @param {string} [root]
- */
 export function createStore(root) {
   const storeRoot = resolveStoreRoot(root);
   const workflowsRoot = path.join(storeRoot, WORKFLOWS_DIR);
@@ -158,14 +151,6 @@ export function createStore(root) {
     }));
   }
 
-  /**
-   * Initialize a workflow directory and write its immutable plan, source, and metadata once.
-   * Refuses if any of `plan.json`, `source.json`, or `meta.json` already exist.
-   *
-   * @param {string} id
-   * @param {{ plan: unknown, source: unknown }} input
-   * @returns {{ workflowId: string, createdAt: string }}
-   */
   function initWorkflow(id, input) {
     const dir = workflowDir(id);
     if (!isPlainObject(input)) {
@@ -219,35 +204,16 @@ export function createStore(root) {
     return { workflowId: id, createdAt };
   }
 
-  /**
-   * Read the immutable plan for a workflow, or `null` if missing.
-   *
-   * @param {string} id
-   * @returns {Record<string, unknown> | null}
-   */
   function readPlan(id) {
     const dir = workflowDir(id);
     return readJsonObjectOrNull(path.join(dir, PLAN_FILE), 'CORRUPT_PLAN', 'plan.json');
   }
 
-  /**
-   * Read the immutable source record for a workflow, or `null` if missing.
-   *
-   * @param {string} id
-   * @returns {unknown}
-   */
   function readSource(id) {
     const dir = workflowDir(id);
     return readJsonOrNull(path.join(dir, SOURCE_FILE), 'CORRUPT_SOURCE', 'source.json');
   }
 
-  /**
-   * Append a single event JSON line to `events.jsonl` and fsync before returning the stored event.
-   *
-   * @param {string} id
-   * @param {{ type: string, payload?: unknown, stepId?: string, attempt?: number, runId?: string, taskId?: string, dispatchId?: string, agent?: string, messageId?: string, requestId?: string }} event
-   * @returns {Record<string, unknown>}
-   */
   function appendEvent(id, event) {
     if (!isPlainObject(event)) {
       throw createStoreError('INVALID_ARGUMENT', 'event must be a plain object.');
@@ -277,28 +243,12 @@ export function createStore(root) {
     });
   }
 
-  /**
-   * Read all valid events from `events.jsonl`.
-   * Reports a truncated or invalid trailing line via `tailCorrupt: true` without throwing.
-   * Throws `CORRUPT_JOURNAL` if an earlier line is invalid.
-   *
-   * @param {string} id
-   * @returns {{ events: Record<string, unknown>[], tailCorrupt: boolean }}
-   */
   function readEvents(id) {
     const dir = workflowDir(id);
     const { records, tailCorrupt } = readJsonlObjects(path.join(dir, EVENTS_FILE), EVENTS_FILE);
     return { events: records, tailCorrupt };
   }
 
-  /**
-   * Atomically write `snapshot.json` via temp file in the same directory + rename.
-   * Includes `lastSeq` (derived from `events.jsonl` when omitted).
-   *
-   * @param {string} id
-   * @param {Record<string, unknown>} snapshot
-   * @returns {Record<string, unknown>}
-   */
   function writeSnapshot(id, snapshot) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(snapshot)) {
@@ -326,24 +276,11 @@ export function createStore(root) {
     return JSON.parse(json);
   }
 
-  /**
-   * Read `snapshot.json` for a workflow, or `null` if no snapshot exists.
-   *
-   * @param {string} id
-   * @returns {Record<string, unknown> | null}
-   */
   function readSnapshot(id) {
     const dir = workflowDir(id);
     return readJsonObjectOrNull(path.join(dir, SNAPSHOT_FILE), 'CORRUPT_SNAPSHOT', SNAPSHOT_FILE);
   }
 
-  /**
-   * Write an immutable versioned result file `result-<version>.json` (`version` 1, 2, 3, ...).
-   *
-   * @param {string} id
-   * @param {Record<string, unknown>} result
-   * @returns {Record<string, unknown>}
-   */
   function writeResult(id, result) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(result)) {
@@ -392,13 +329,6 @@ export function createStore(root) {
     return JSON.parse(json);
   }
 
-  /**
-   * Read a specific immutable result version, or `null` if it does not exist.
-   *
-   * @param {string} id
-   * @param {number} version
-   * @returns {Record<string, unknown> | null}
-   */
   function readResult(id, version) {
     const dir = workflowDir(id);
     assertPositiveInteger(version, 'version');
@@ -406,12 +336,6 @@ export function createStore(root) {
     return readJsonObjectOrNull(path.join(dir, fileName), 'CORRUPT_RESULT', fileName);
   }
 
-  /**
-   * Read the highest-versioned immutable result for a workflow, or `null` if none exist.
-   *
-   * @param {string} id
-   * @returns {Record<string, unknown> | null}
-   */
   function readLatestResult(id) {
     const dir = workflowDir(id);
     const versions = listResultVersions(dir);
@@ -423,11 +347,6 @@ export function createStore(root) {
     return readJsonObjectOrNull(path.join(dir, fileName), 'CORRUPT_RESULT', fileName);
   }
 
-  /**
-   * List initialized workflows newest first.
-   *
-   * @returns {{ workflowId: string, createdAt: string }[]}
-   */
   function listWorkflows() {
     let entries;
     try {
@@ -478,23 +397,10 @@ export function createStore(root) {
     return workflows;
   }
 
-  /**
-   * Append a control request record to `control-requests.jsonl` and fsync.
-   *
-   * @param {string} id
-   * @param {Record<string, unknown>} request
-   * @returns {Record<string, unknown>}
-   */
   function appendControlRequest(id, request) {
     return appendAuxiliaryRecord(id, CONTROL_REQUESTS_FILE, CONTROL_REQUESTS_FILE, request);
   }
 
-  /**
-   * Read control requests with the same JSON-lines tail-corruption rules as `readEvents`.
-   *
-   * @param {string} id
-   * @returns {{ requests: Record<string, unknown>[], tailCorrupt: boolean }}
-   */
   function readControlRequests(id) {
     const dir = workflowDir(id);
     const { records, tailCorrupt } = readJsonlObjects(
@@ -504,23 +410,10 @@ export function createStore(root) {
     return { requests: records, tailCorrupt };
   }
 
-  /**
-   * Append a control receipt record to `control-receipts.jsonl` and fsync.
-   *
-   * @param {string} id
-   * @param {Record<string, unknown>} receipt
-   * @returns {Record<string, unknown>}
-   */
   function appendControlReceipt(id, receipt) {
     return appendAuxiliaryRecord(id, CONTROL_RECEIPTS_FILE, CONTROL_RECEIPTS_FILE, receipt);
   }
 
-  /**
-   * Read control receipts with the same JSON-lines tail-corruption rules as `readEvents`.
-   *
-   * @param {string} id
-   * @returns {{ receipts: Record<string, unknown>[], tailCorrupt: boolean }}
-   */
   function readControlReceipts(id) {
     const dir = workflowDir(id);
     const { records, tailCorrupt } = readJsonlObjects(
@@ -530,23 +423,10 @@ export function createStore(root) {
     return { receipts: records, tailCorrupt };
   }
 
-  /**
-   * Append a delivery receipt record to `delivery-receipts.jsonl` and fsync.
-   *
-   * @param {string} id
-   * @param {Record<string, unknown>} receipt
-   * @returns {Record<string, unknown>}
-   */
   function appendDeliveryReceipt(id, receipt) {
     return appendAuxiliaryRecord(id, DELIVERY_RECEIPTS_FILE, DELIVERY_RECEIPTS_FILE, receipt);
   }
 
-  /**
-   * Read delivery receipts with the same JSON-lines tail-corruption rules as `readEvents`.
-   *
-   * @param {string} id
-   * @returns {{ receipts: Record<string, unknown>[], tailCorrupt: boolean }}
-   */
   function readDeliveryReceipts(id) {
     const dir = workflowDir(id);
     const { records, tailCorrupt } = readJsonlObjects(
@@ -556,12 +436,6 @@ export function createStore(root) {
     return { receipts: records, tailCorrupt };
   }
 
-  /**
-   * Read the current ownership record for a workflow, or `null` if unowned.
-   *
-   * @param {string} id
-   * @returns {{ owner: string, generation: string, acquiredAt: string } | null}
-   */
   function readOwnership(id) {
     const dir = workflowDir(id);
     const record = readJsonObjectOrNull(
@@ -590,14 +464,14 @@ export function createStore(root) {
     };
   }
 
-  /**
-   * Exclusively acquire coordinator ownership for a workflow using `wx` file creation.
-   * Never steals ownership automatically and never expires based on timeouts.
-   *
-   * @param {string} id
-   * @param {{ owner: string }} input
-   * @returns {{ owner: string, generation: string }}
-   */
+  function readOwnershipHolderOrNull(id) {
+    try {
+      return readOwnership(id);
+    } catch {
+      return null;
+    }
+  }
+
   function acquireOwnership(id, input) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(input) || typeof input.owner !== 'string' || input.owner.trim().length === 0) {
@@ -621,12 +495,7 @@ export function createStore(root) {
       );
     } catch (error) {
       if (error?.code === 'OWNERSHIP_HELD') {
-        let holder = null;
-        try {
-          holder = readOwnership(id);
-        } catch {
-          // Preserve OWNERSHIP_HELD even if the existing record cannot be parsed.
-        }
+        const holder = readOwnershipHolderOrNull(id);
         throw createStoreError(
           'OWNERSHIP_HELD',
           holder
@@ -644,13 +513,6 @@ export function createStore(root) {
     return { owner: input.owner, generation };
   }
 
-  /**
-   * Release coordinator ownership only when `token.generation` matches the stored record.
-   *
-   * @param {string} id
-   * @param {{ owner?: string, generation: string }} token
-   * @returns {{ released: true, owner: string, generation: string }}
-   */
   function releaseOwnership(id, token) {
     const dir = workflowDir(id);
     if (!isPlainObject(token) || typeof token.generation !== 'string' || token.generation.length === 0) {
