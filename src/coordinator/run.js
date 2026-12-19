@@ -248,7 +248,10 @@ export async function runCoordinator({
     const handledRequestIds = new Set();
     let consecutiveCheckErrors = 0;
 
-    const existingReceipts = store.readControlReceipts(workflowId).receipts;
+    const { receipts: existingReceipts, tailCorrupt } = store.readControlReceipts(workflowId);
+    if (takeover && tailCorrupt) {
+      store.quarantineControlReceiptsTail(workflowId);
+    }
     for (const receipt of existingReceipts) {
       if (typeof receipt.requestId === 'string') {
         handledRequestIds.add(receipt.requestId);
@@ -2497,90 +2500,35 @@ export async function runCoordinator({
         return recoveredSettlement;
       }
 
-      if (!handle) {
-        const reason = 'Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      function failTakeoverSetup(reason) {
+        store.appendEvent(workflowId, { type: 'takeover_failed', runId: runId ?? undefined, payload: { reason } });
+        return { workflowId, status: 'unknown', runId, result: null };
       }
 
+      if (!handle) {
+        return failTakeoverSetup('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
+      }
       if (source?.submitterTerminal && handle === source.submitterTerminal) {
-        const reason = 'Coordinator terminal handle matches submitter terminal handle.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+        return failTakeoverSetup('Coordinator terminal handle matches submitter terminal handle.');
+      }
+      if (!runId) {
+        return failTakeoverSetup('Cannot take over workflow without a bound runId.');
       }
 
       try {
         const argv = resolveOrcaArgv(env);
         orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
+        const useResult = await orca.runUse({ runId });
+        const boundHandle = useResult.coordinatorHandle ?? useResult.coordinator_handle ?? null;
+        if (boundHandle !== null && boundHandle !== handle) {
+          throw new Error(`binding mismatch: expected coordinator_handle ${handle}, got ${boundHandle}`);
+        }
+        const currentRun = await orca.runCurrent();
+        if (currentRun.runId !== runId) {
+          throw new Error(`binding mismatch: expected ${runId}, got ${currentRun.runId}`);
+        }
       } catch (error) {
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason: error.message },
-        });
-        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      if (!runId) {
-        const reason = 'Cannot take over workflow without a bound runId.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: [buildCleanupEntry(null)] });
-      }
-
-      let useResult;
-      try {
-        useResult = await orca.runUse({ runId });
-      } catch (error) {
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          runId,
-          payload: { reason: error.message },
-        });
-        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      const boundHandle = useResult.coordinatorHandle ?? useResult.coordinator_handle ?? null;
-      if (boundHandle !== null && boundHandle !== handle) {
-        const reason = `binding mismatch: expected coordinator_handle ${handle}, got ${boundHandle}`;
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          runId,
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      let currentRun;
-      try {
-        currentRun = await orca.runCurrent();
-      } catch (error) {
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          runId,
-          payload: { reason: error.message },
-        });
-        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      if (currentRun.runId !== runId) {
-        const reason = `binding mismatch: expected ${runId}, got ${currentRun.runId}`;
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          runId,
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+        return failTakeoverSetup(error.message);
       }
 
       const inboxMessages = await loadTakeoverInbox(pendingIntents);

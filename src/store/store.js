@@ -251,29 +251,35 @@ export function createStore(root) {
     return { events: records, tailCorrupt };
   }
 
-  function quarantineEventsTail(id) {
+  function quarantineJournalTail(id, fileName) {
     const dir = requireWorkflowDir(id);
-    const filePath = path.join(dir, EVENTS_FILE);
-    const { records, tailCorrupt } = readJsonlObjects(filePath, EVENTS_FILE);
+    const filePath = path.join(dir, fileName);
+    const { records, tailCorrupt } = readJsonlObjects(filePath, fileName);
     if (!tailCorrupt) {
-      return { quarantined: false, file: null, bytes: 0, validEvents: records.length };
+      return { quarantined: false, file: null, bytes: 0, validRecords: records.length };
     }
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const lines = raw.split('\n');
-    const validLines = lines.slice(0, records.length);
-    const corruptTail = lines.slice(records.length).join('\n');
+    const raw = fs.readFileSync(filePath);
+    let tailOffset = 0;
+    for (const _record of records) {
+      tailOffset = raw.indexOf(10, tailOffset) + 1;
+    }
+    const corruptTail = raw.subarray(tailOffset);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const quarantineName = `events.corrupt-${stamp}-${crypto.randomBytes(3).toString('hex')}.txt`;
+    const journalName = path.basename(fileName, '.jsonl');
+    const quarantineName = `${journalName}.corrupt-${stamp}-${crypto.randomBytes(3).toString('hex')}.txt`;
     const quarantinePath = path.join(dir, quarantineName);
     writeFileAtomic(quarantinePath, corruptTail);
-    const cleaned = validLines.length > 0 ? `${validLines.join('\n')}\n` : '';
-    writeFileAtomic(filePath, cleaned);
-    return {
-      quarantined: true,
-      file: quarantinePath,
-      bytes: Buffer.byteLength(corruptTail, 'utf8'),
-      validEvents: records.length,
-    };
+    writeFileAtomic(filePath, raw.subarray(0, tailOffset));
+    return { quarantined: true, file: quarantinePath, bytes: corruptTail.length, validRecords: records.length };
+  }
+
+  function quarantineEventsTail(id) {
+    const { validRecords, ...quarantine } = quarantineJournalTail(id, EVENTS_FILE);
+    return { ...quarantine, validEvents: validRecords };
+  }
+
+  function quarantineControlReceiptsTail(id) {
+    return quarantineJournalTail(id, CONTROL_RECEIPTS_FILE);
   }
 
   function writeSnapshot(id, snapshot) {
@@ -706,6 +712,7 @@ export function createStore(root) {
     readControlRequests,
     appendControlReceipt,
     readControlReceipts,
+    quarantineControlReceiptsTail,
     appendDeliveryReceipt,
     readDeliveryReceipts,
     acquireOwnership,
