@@ -67,7 +67,7 @@ export async function skipCommand(args, env = process.env) {
   }
 
   try {
-    const submitted = submitControl({
+    const submitted = await submitControl({
       store,
       workflowId,
       action: 'skip',

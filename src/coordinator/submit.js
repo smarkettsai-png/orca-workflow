@@ -223,6 +223,7 @@ export async function submitWorkflow({
       question: null,
       window: 'unknown',
       attempts: [],
+      terminal: null,
     };
   }
 

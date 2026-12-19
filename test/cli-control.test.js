@@ -200,6 +200,7 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
           summary: 'scan failed',
           evidence: ['log.txt:1'],
           specFile: 'C:/tmp/scan.md',
+          window: 'released',
         },
         'review-step': {
           status: 'pending',
@@ -272,12 +273,12 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
     assert.equal(retryNoYesEnv.data.failure, 'failed check');
     assert.equal(retryNoYesEnv.data.nextAction, CLI + ' retry wf-dag scan --yes --json');
 
-    const retryRunning = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
+    const retryOk = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
       cwd: temp.home,
       env: temp.env,
     });
-    assert.equal(retryRunning.exitCode, 4);
-    assert.equal(parseEnvelope(retryRunning).error.code, 'ACTION_NOT_AVAILABLE');
+    assert.equal(retryOk.exitCode, 0);
+    assert.equal(parseEnvelope(retryOk).data.status, 'pending');
 
     const retryBadStepState = await runCli(['retry', 'wf-dag', 'build', '--yes', '--json'], {
       cwd: temp.home,
@@ -301,11 +302,15 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
     assert.equal(parseEnvelope(retryUnknownStep).error.code, 'NOT_FOUND');
 
     const { requests } = store.readControlRequests('wf-dag');
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
     assert.equal(requests[0].action, 'skip');
     assert.equal(requests[0].stepId, 'scan');
     assert.equal(requests[0].expectedAttempt, 1);
     assert.deepEqual(requests[0].params, {});
+    assert.equal(requests[1].action, 'retry');
+    assert.equal(requests[1].stepId, 'scan');
+    assert.equal(requests[1].expectedAttempt, 2);
+    assert.deepEqual(requests[1].params, {});
 
     seedDagWorkflow(store, 'wf-dag-failed', {
       status: 'failed',
@@ -517,7 +522,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     assert.equal(requests[2].action, 'reply');
     assert.equal(requests[2].stepId, 'scan');
     assert.equal(requests[2].expectedAttempt, 0);
-    assert.deepEqual(requests[2].params, { text: replyText });
+    assert.deepEqual(requests[2].params, { text: replyText, messageId: 'msg_q1' });
 
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -654,6 +659,72 @@ test('status shows control request lifecycle from pending to applied and rejecte
     ]);
 
     assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('retry checks availableActions before CONFIRMATION_REQUIRED and resume rejects corrupt or unbound takeover', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    seedDagWorkflow(store, 'wf-retry-gate', {
+      status: 'running',
+      runId: 'run-gate',
+      coordinatorTerminal: 'term-gate',
+      paused: false,
+      lastSeq: 1,
+      steps: {
+        scan: {
+          status: 'running',
+          attempt: 1,
+          dispatchId: 'ctx-scan',
+          taskId: 'task-scan',
+          window: 'open',
+        },
+      },
+    });
+    const retryRunningNoYes = await runCli(['retry', 'wf-retry-gate', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retryRunningNoYes.exitCode, 4);
+    assert.equal(parseEnvelope(retryRunningNoYes).error.code, 'ACTION_NOT_AVAILABLE');
+    assert.equal(retryRunningNoYes.stderr.includes('Retrying step'), false);
+
+    seedDagWorkflow(store, 'wf-corrupt-own', {
+      status: 'running',
+      runId: 'run-corrupt',
+      coordinatorTerminal: 'term-corrupt',
+      paused: false,
+      steps: {},
+    });
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    fs.writeFileSync(path.join(temp.home, 'workflows', 'wf-corrupt-own', 'owner.json'), '{bad', 'utf8');
+    const corruptRes = await runCli(['resume', 'wf-corrupt-own', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(corruptRes.exitCode, 4);
+    assert.equal(parseEnvelope(corruptRes).error.code, 'OWNERSHIP_CORRUPT');
+    assert.deepEqual(store.readControlRequests('wf-corrupt-own').requests, []);
+
+    seedDagWorkflow(store, 'wf-unbound-dead', {
+      status: 'paused',
+      runId: null,
+      coordinatorTerminal: null,
+      paused: true,
+      steps: {},
+    });
+    store.acquireOwnership('wf-unbound-dead', { owner: 'coordinator:999999@term_dead', pid: 999999 });
+    const unboundRes = await runCli(['resume', 'wf-unbound-dead', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(unboundRes.exitCode, 4);
+    assert.equal(parseEnvelope(unboundRes).error.code, 'TAKEOVER_UNAVAILABLE');
+    assert.deepEqual(store.readControlRequests('wf-unbound-dead').requests, []);
   } finally {
     temp.cleanup();
   }

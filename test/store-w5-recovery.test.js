@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
+import {
+  createStore,
+  createWriteLockManager,
+  newWorkflowId,
+  normalizeWorkspaceKey,
+} from '../src/store/index.js';
 import { makeTempHome } from './helpers/index.js';
 
 function initMinimal(store, id) {
@@ -26,6 +32,12 @@ function initMinimal(store, id) {
     },
     source: { host: 'cli' },
   });
+}
+
+function lockDirFor(home, workspaceRoot, platform) {
+  const wsKey = normalizeWorkspaceKey(workspaceRoot, platform);
+  const hash = crypto.createHash('sha256').update(wsKey, 'utf8').digest('hex');
+  return path.join(home, 'write-locks', hash);
 }
 
 test('quarantineEventsTail isolates truncated last line and preserves valid events', () => {
@@ -61,7 +73,7 @@ test('quarantineEventsTail isolates truncated last line and preserves valid even
   }
 });
 
-test('takeoverOwnership enforces expectedGeneration and rotates generation', () => {
+test('takeoverOwnership enforces expectedGeneration, updates terminal, and treats empty or corrupt lock as stale', () => {
   const temp = makeTempHome();
   try {
     const store = createStore(temp.home);
@@ -74,6 +86,8 @@ test('takeoverOwnership enforces expectedGeneration and rotates generation', () 
       (err) => err.code === 'OWNERSHIP_HELD',
     );
 
+    const lockPath = path.join(temp.home, 'workflows', id, 'owner.takeover.lock');
+    fs.writeFileSync(lockPath, '', 'utf8');
     const next = store.takeoverOwnership(id, {
       owner: 'coordinator:1234@term_new',
       pid: 1234,
@@ -85,24 +99,36 @@ test('takeoverOwnership enforces expectedGeneration and rotates generation', () 
     assert.equal(store.readOwnership(id).pid, 1234);
     assert.equal(store.readOwnership(id).terminal, 'term_new');
 
+    store.updateOwnershipTerminal(id, next, 'term_updated');
+    assert.equal(store.readOwnership(id).terminal, 'term_updated');
+    assert.equal(store.readOwnership(id).generation, next.generation);
+
+    fs.writeFileSync(lockPath, '{not-json', 'utf8');
+    const afterCorruptLock = store.takeoverOwnership(id, {
+      owner: 'coordinator:5678@term_after',
+      pid: 5678,
+      expectedGeneration: next.generation,
+    });
+    assert.notEqual(afterCorruptLock.generation, next.generation);
+
     assert.throws(
       () => store.releaseOwnership(id, initial),
       (err) => err.code === 'OWNERSHIP_MISMATCH',
     );
-    store.releaseOwnership(id, next);
+    store.releaseOwnership(id, afterCorruptLock);
     assert.equal(store.readOwnership(id), null);
   } finally {
     temp.cleanup();
   }
 });
 
-test('writeLockManager enforces overlap and platform case rules and releases cleanly', () => {
+test('writeLockManager enforces win32 case-insensitive and posix case-sensitive overlap on same workspace', () => {
   const temp = makeTempHome();
   try {
     const locks = createWriteLockManager(temp.home);
     const ws = path.join(temp.home, 'ws-case');
 
-    const acquiredA = locks.acquire({
+    const winA = locks.acquire({
       workflowId: 'wf-a',
       stepId: 'w1',
       attempt: 1,
@@ -110,9 +136,8 @@ test('writeLockManager enforces overlap and platform case rules and releases cle
       paths: ['src/App.js'],
       platform: 'win32',
     });
-    assert.equal(acquiredA.ok, true);
-
-    const conflictChildWin = locks.acquire({
+    assert.equal(winA.ok, true);
+    const winConflict = locks.acquire({
       workflowId: 'wf-b',
       stepId: 'w2',
       attempt: 1,
@@ -120,40 +145,86 @@ test('writeLockManager enforces overlap and platform case rules and releases cle
       paths: ['SRC'],
       platform: 'win32',
     });
-    assert.equal(conflictChildWin.ok, false);
-    assert.equal(conflictChildWin.holder.workflowId, 'wf-a');
-    assert.equal(conflictChildWin.holder.stepId, 'w1');
+    assert.equal(winConflict.ok, false);
+    assert.equal(winConflict.holder.workflowId, 'wf-a');
+    assert.equal(winConflict.holder.stepId, 'w1');
+    locks.release({ workflowId: 'wf-a', stepId: 'w1', workspaceRoot: ws, platform: 'win32' });
+    const winAfterRelease = locks.acquire({
+      workflowId: 'wf-b',
+      stepId: 'w2',
+      attempt: 1,
+      workspaceRoot: ws,
+      paths: ['SRC'],
+      platform: 'win32',
+    });
+    assert.equal(winAfterRelease.ok, true);
 
-    const allowedCasePosix = locks.acquire({
-      workflowId: 'wf-c',
-      stepId: 'w3',
+    const posixA = locks.acquire({
+      workflowId: 'wf-p1',
+      stepId: 'p1',
+      attempt: 1,
+      workspaceRoot: ws,
+      paths: ['src/App.js'],
+      platform: 'linux',
+    });
+    assert.equal(posixA.ok, true);
+    const posixDiffCase = locks.acquire({
+      workflowId: 'wf-p2',
+      stepId: 'p2',
       attempt: 1,
       workspaceRoot: ws,
       paths: ['SRC/App.js'],
       platform: 'linux',
     });
-    assert.equal(allowedCasePosix.ok, true);
-
-    const disjoint = locks.acquire({
-      workflowId: 'wf-d',
-      stepId: 'w4',
+    assert.equal(posixDiffCase.ok, true);
+    const posixSameCase = locks.acquire({
+      workflowId: 'wf-p3',
+      stepId: 'p3',
       attempt: 1,
       workspaceRoot: ws,
-      paths: ['docs/readme.md'],
-      platform: 'win32',
+      paths: ['src'],
+      platform: 'linux',
     });
-    assert.equal(disjoint.ok, true);
+    assert.equal(posixSameCase.ok, false);
+    assert.equal(posixSameCase.holder.workflowId, 'wf-p1');
+  } finally {
+    temp.cleanup();
+  }
+});
 
-    locks.release({ workflowId: 'wf-a', stepId: 'w1', workspaceRoot: ws, platform: 'win32' });
-    const afterRelease = locks.acquire({
-      workflowId: 'wf-b',
-      stepId: 'w2',
+test('writeLockManager breaks dead-pid mutex atomically and returns busy on live-pid timeout', () => {
+  const temp = makeTempHome();
+  try {
+    const ws = path.join(temp.home, 'ws-mutex');
+    const dir = lockDirFor(temp.home, ws, 'linux');
+    fs.mkdirSync(dir, { recursive: true });
+    const mutexPath = path.join(dir, 'mutex.lock');
+    fs.writeFileSync(mutexPath, JSON.stringify({ pid: 999999, time: '2026-01-01T00:00:00.000Z' }), 'utf8');
+
+    const locks = createWriteLockManager(temp.home, { mutexTimeoutMs: 60 });
+    const broken = locks.acquire({
+      workflowId: 'wf-dead',
+      stepId: 's1',
       attempt: 1,
       workspaceRoot: ws,
-      paths: ['SRC'],
-      platform: 'win32',
+      paths: ['src/a.js'],
+      platform: 'linux',
     });
-    assert.equal(afterRelease.ok, true);
+    assert.equal(broken.ok, true);
+
+    fs.writeFileSync(mutexPath, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }), 'utf8');
+    const busy = locks.acquire({
+      workflowId: 'wf-busy',
+      stepId: 's2',
+      attempt: 1,
+      workspaceRoot: ws,
+      paths: ['src/b.js'],
+      platform: 'linux',
+    });
+    assert.equal(busy.ok, false);
+    assert.equal(busy.busy, true);
+    assert.equal(busy.holder, null);
+    fs.unlinkSync(mutexPath);
   } finally {
     temp.cleanup();
   }

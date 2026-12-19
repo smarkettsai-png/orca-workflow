@@ -170,6 +170,15 @@ test('availableActions covers every workflow status and step status', () => {
         f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', endedAt: '2026-01-01T00:00:00.000Z' },
       },
     }, 'f'),
+    ['skip'],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'running',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'released' },
+      },
+    }, 'f'),
     ['retry', 'skip'],
   );
   assert.deepEqual(
@@ -185,7 +194,16 @@ test('availableActions covers every workflow status and step status', () => {
     availableActions({
       status: 'failed',
       steps: {
-        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'open' },
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'open', liveness: 'exited' },
+      },
+    }, 'f'),
+    [],
+  );
+  assert.deepEqual(
+    availableActions({
+      status: 'failed',
+      steps: {
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'retained', liveness: 'exited' },
       },
     }, 'f'),
     [],
@@ -194,7 +212,7 @@ test('availableActions covers every workflow status and step status', () => {
     availableActions({
       status: 'unknown',
       steps: {
-        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', endedAt: '2026-01-01T00:00:00.000Z' },
+        f: { status: 'failed', attempt: 1, dispatchId: 'ctx_1', window: 'released' },
       },
     }, 'f'),
     [],
@@ -220,7 +238,7 @@ test('affectedDownstream returns transitive dependents in plan order without sel
   assert.deepEqual(affectedDownstream(diamond, 'root'), ['left', 'right', 'join']);
 });
 
-test('submitControl validates inputs, writes requests with exact fields and params', () => {
+test('submitControl validates inputs, writes requests with exact fields and params', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
   const before = snapshotRepo();
@@ -247,43 +265,43 @@ test('submitControl validates inputs, writes requests with exact fields and para
       },
     });
 
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'bogus' }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'BAD!', action: 'pause' }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-missing', action: 'pause' }),
       (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause', stepId: 'a' }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: null }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'nope' }),
       (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'resume' }),
       (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'd' }),
       (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'reject', stepId: 'b', params: {} }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'reply', stepId: 'a', params: { text: '   ' } }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
@@ -291,19 +309,21 @@ test('submitControl validates inputs, writes requests with exact fields and para
     assert.deepEqual(store.readControlRequests('wf-ctl').requests, []);
 
     const replyText = '中文回覆 "引號" \'單引號\'\n第二行內容';
-    const replyRes = submitControl({
+    const replyPromise = submitControl({
       store,
       workflowId: 'wf-ctl',
       action: 'reply',
       stepId: 'a',
       params: { text: replyText },
     });
+    assert.equal(typeof replyPromise.then, 'function');
+    const replyRes = await replyPromise;
     assert.match(replyRes.requestId, /^req_/);
     assert.equal(replyRes.snapshotSeq, 2);
     assert.equal(replyRes.expectedAttempt, 2);
 
     const rejectReason = '缺少驗證\n請補充 "evidence"';
-    const rejectRes = submitControl({
+    const rejectRes = await submitControl({
       store,
       workflowId: 'wf-ctl',
       action: 'reject',
@@ -312,10 +332,10 @@ test('submitControl validates inputs, writes requests with exact fields and para
     });
     assert.equal(rejectRes.expectedAttempt, 3);
 
-    const pauseRes = submitControl({ store, workflowId: 'wf-ctl', action: 'pause' });
+    const pauseRes = await submitControl({ store, workflowId: 'wf-ctl', action: 'pause' });
     assert.equal(pauseRes.expectedAttempt, null);
 
-    const overrideRes = submitControl({
+    const overrideRes = await submitControl({
       store,
       workflowId: 'wf-ctl',
       action: 'skip',
@@ -324,22 +344,22 @@ test('submitControl validates inputs, writes requests with exact fields and para
     });
     assert.equal(overrideRes.expectedAttempt, 1);
 
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c', expectedAttempt: -1 }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause', expectedAttempt: 0 }),
       (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
       (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
     );
 
     const { requests } = store.readControlRequests('wf-ctl');
     assert.equal(requests.length, 4);
-    assert.deepEqual(requests[0].params, { text: replyText });
+    assert.deepEqual(requests[0].params, { text: replyText, messageId: 'msg-q1' });
     assert.equal(requests[0].stepId, 'a');
     assert.equal(requests[0].expectedAttempt, 2);
     assert.deepEqual(requests[1].params, { reason: rejectReason });
@@ -362,15 +382,15 @@ test('submitControl validates inputs, writes requests with exact fields and para
         d: { status: 'accepted', attempt: 1, dispatchId: 'ctx-d', taskId: 'task-d' },
       },
     });
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'stop' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
@@ -384,15 +404,15 @@ test('submitControl validates inputs, writes requests with exact fields and para
         c: { status: 'running', attempt: 4, dispatchId: 'ctx-c', taskId: 'task-c' },
       },
     });
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'stop' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
-    assert.throws(
+    await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
@@ -404,7 +424,7 @@ test('submitControl validates inputs, writes requests with exact fields and para
   }
 });
 
-test('controlOutcome reports pending, applied and rejected states', () => {
+test('controlOutcome reports pending, applied and rejected states', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
   const before = snapshotRepo();
@@ -417,7 +437,7 @@ test('controlOutcome reports pending, applied and rejected states', () => {
       steps: {},
     });
 
-    const submitted = submitControl({ store, workflowId: 'wf-out', action: 'pause' });
+    const submitted = await submitControl({ store, workflowId: 'wf-out', action: 'pause' });
     assert.deepEqual(
       controlOutcome({ store, workflowId: 'wf-out', requestId: submitted.requestId }),
       { state: 'pending', reason: null },

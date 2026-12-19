@@ -5,13 +5,16 @@ import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, findWriteConflicts } from '../plan/index.js';
 import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
-import { createStore, createWriteLockManager } from '../store/index.js';
+import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 import { deriveWindowState, isWorkerProvenEnded } from './window.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
 const CONTROL_POLL_INTERVAL_MS = 50;
+const LOCK_WAIT_BACKOFF_MS = 1000;
+const INBOX_LIMIT = 200;
 const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
+const TERMINAL_WORKFLOW_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 const CLOSED_TERMINAL_ACTION = 'closed_agent_terminal';
 const ACTIVE_STEP_STATUSES = new Set(['dispatching', 'running', 'waiting_human']);
@@ -113,6 +116,7 @@ function createEmptyStepState() {
     question: null,
     window: 'unknown',
     attempts: [],
+    terminal: null,
     retryOfDispatchId: null,
     retryOfTaskId: null,
   };
@@ -220,7 +224,7 @@ export async function runCoordinator({
     let workflowStartedAt = new Date().toISOString();
     let paused = false;
     let awaitControlActive = Boolean(awaitControl);
-    const awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
+    let awaitControlDeadline = null;
     let orca = null;
     const seenMessageIds = new Set();
     const handledRequestIds = new Set();
@@ -251,6 +255,19 @@ export async function runCoordinator({
         outcome,
         reason,
       });
+    }
+
+    async function refreshFailedStepWindow(stepId) {
+      const st = stepStates.get(stepId);
+      if (!st || !st.dispatchId || orca === null) {
+        return;
+      }
+      try {
+        const show = await orca.workerShow({ dispatch: st.dispatchId });
+        st.window = deriveWindowState(show);
+      } catch {
+        undefined;
+      }
     }
 
     function releaseStepWriteLock(stepId) {
@@ -316,6 +333,7 @@ export async function runCoordinator({
           question: cloneQuestion(st.question),
           window: st.window ?? 'unknown',
           attempts: cloneAttempts(st.attempts),
+          terminal: st.terminal ?? null,
         };
       }
       return {
@@ -387,6 +405,7 @@ export async function runCoordinator({
           endedAt: st.endedAt,
           window: st.window ?? 'unknown',
           attempts: cloneAttempts(st.attempts),
+          terminal: st.terminal ?? null,
         };
       }
 
@@ -544,7 +563,7 @@ export async function runCoordinator({
       }
 
       if (awaitControlActive && !hasRunningOrDispatching && !hasHumanWait && !hasUnblockedPending) {
-        if (Date.now() < awaitControlDeadline) {
+        if (awaitControlDeadline === null || Date.now() < awaitControlDeadline) {
           return { settleStatus: null, status: 'waiting', schedule, blockedMap };
         }
         awaitControlActive = false;
@@ -742,6 +761,7 @@ export async function runCoordinator({
       st.stalled = false;
       st.question = null;
       st.window = 'unknown';
+      st.terminal = null;
       delete accepted[req.stepId];
       awaitControlActive = false;
 
@@ -946,6 +966,7 @@ export async function runCoordinator({
           st.reasons = [reason];
           st.endedAt = st.endedAt ?? new Date().toISOString();
           st.stalled = false;
+          await refreshFailedStepWindow(req.stepId);
           releaseStepWriteLock(req.stepId);
           store.appendEvent(workflowId, {
             type: 'step_rejected',
@@ -1136,7 +1157,26 @@ export async function runCoordinator({
             owner,
           });
           if (!lockRes.ok) {
-            const lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+            let lockReason;
+            if (lockRes.busy) {
+              lockReason = 'Waiting for busy write lock mutex.';
+            } else {
+              lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+              try {
+                const holderSnap = store.readSnapshot(lockRes.holder.workflowId);
+                const holderOwner = store.readOwnership(lockRes.holder.workflowId);
+                const holderStatus = holderSnap?.status ?? null;
+                const holderPid = typeof holderOwner?.pid === 'number' ? holderOwner.pid : null;
+                const holderDead = holderOwner === null || (holderPid !== null && !isPidAlive(holderPid));
+                if (holderStatus && TERMINAL_WORKFLOW_STATUSES.has(holderStatus)) {
+                  lockReason = `Waiting for write lock held by settled workflow "${lockRes.holder.workflowId}" (${holderStatus}) step "${lockRes.holder.stepId}".`;
+                } else if (holderDead) {
+                  lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}" (holder owner is not live).`;
+                }
+              } catch {
+                lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+              }
+            }
             if (lockBlockedSteps.get(stepId) !== lockReason) {
               lockBlockedSteps.set(stepId, lockReason);
               changed = true;
@@ -1150,11 +1190,29 @@ export async function runCoordinator({
           }
         }
 
-        st.attempt += 1;
-        const specPath = path.join(resolvedHome, 'specs', workflowId, `${step.id}-${st.attempt}.md`);
-        ensureDir(path.dirname(specPath));
-        const specContent = buildWorkSpec(step, upstream, { workflowId, attempt: st.attempt });
-        writeFileAtomic(specPath, specContent);
+        const nextAttempt = st.attempt + 1;
+        const specPath = path.join(resolvedHome, 'specs', workflowId, `${step.id}-${nextAttempt}.md`);
+        try {
+          ensureDir(path.dirname(specPath));
+          const specContent = buildWorkSpec(step, upstream, { workflowId, attempt: nextAttempt });
+          writeFileAtomic(specPath, specContent);
+        } catch (error) {
+          releaseStepWriteLock(stepId);
+          st.status = 'failed';
+          st.reason = error.message;
+          st.reasons = [error.message];
+          st.endedAt = new Date().toISOString();
+          store.appendEvent(workflowId, {
+            type: 'spec_build_failed',
+            runId,
+            stepId,
+            attempt: st.attempt,
+            payload: { message: error.message },
+          });
+          changed = true;
+          continue;
+        }
+        st.attempt = nextAttempt;
         st.specFile = specPath;
 
         const nowIso = new Date().toISOString();
@@ -1162,6 +1220,7 @@ export async function runCoordinator({
         st.status = 'dispatching';
         st.dispatchId = null;
         st.taskId = null;
+        st.terminal = null;
         st.reason = null;
         st.reasons = [];
         st.verdict = null;
@@ -1181,8 +1240,10 @@ export async function runCoordinator({
           stepId: step.id,
           attempt: st.attempt,
           agent: step.agent,
+          ...(st.retryOfTaskId ? { taskId: st.retryOfTaskId } : {}),
           payload: {
             specFile: specPath,
+            ...(st.retryOfTaskId ? { taskId: st.retryOfTaskId } : {}),
             ...(retryOf ? { retryOf } : {}),
           },
         });
@@ -1200,6 +1261,7 @@ export async function runCoordinator({
           }
           started = await orca.workerStart(startParams);
         } catch (error) {
+          st.status = 'unknown';
           st.reason = error.message;
           st.reasons = [error.message];
           st.window = 'unknown';
@@ -1227,6 +1289,7 @@ export async function runCoordinator({
 
         st.dispatchId = started.dispatchId;
         st.taskId = started.taskId;
+        st.terminal = started.terminal ?? null;
         st.status = 'running';
         st.reason = null;
         st.reasons = [];
@@ -1270,7 +1333,7 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
-    function handleMessages(messages) {
+    async function handleMessages(messages) {
       let changed = false;
       const nowIso = new Date().toISOString();
 
@@ -1291,12 +1354,21 @@ export async function runCoordinator({
 
         const msgDispatchId = message.payload?.dispatchId;
         const msgTaskId = message.payload?.taskId;
+        const routedStepId =
+          typeof msgDispatchId === 'string' ? dispatchToStepId.get(msgDispatchId) : undefined;
+        const routedStepState = routedStepId ? stepStates.get(routedStepId) : null;
         const msgEvent = {
           type: 'message',
           runId,
           messageId: message.id,
           payload: message,
         };
+        if (routedStepId) {
+          msgEvent.stepId = routedStepId;
+        }
+        if (routedStepState && Number.isInteger(routedStepState.attempt)) {
+          msgEvent.attempt = routedStepState.attempt;
+        }
         if (typeof msgTaskId === 'string') {
           msgEvent.taskId = msgTaskId;
         }
@@ -1304,9 +1376,6 @@ export async function runCoordinator({
           msgEvent.dispatchId = msgDispatchId;
         }
         store.appendEvent(workflowId, msgEvent);
-
-        const routedStepId =
-          typeof msgDispatchId === 'string' ? dispatchToStepId.get(msgDispatchId) : undefined;
 
         if (typeof msgDispatchId === 'string' && oldDispatchIds.has(msgDispatchId)) {
           store.appendEvent(workflowId, {
@@ -1457,6 +1526,7 @@ export async function runCoordinator({
           } else {
             st.status = 'failed';
             st.reason = validation.reasons.join('; ');
+            await refreshFailedStepWindow(step.id);
             releaseStepWriteLock(step.id);
             store.appendEvent(workflowId, {
               type: 'step_failed',
@@ -1613,6 +1683,7 @@ export async function runCoordinator({
         st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
         st.dispatchId = ev.dispatchId ?? ev.payload?.dispatchId ?? st.dispatchId;
         st.taskId = ev.taskId ?? ev.payload?.taskId ?? st.taskId;
+        st.terminal = ev.payload?.terminal ?? st.terminal;
         st.status = 'running';
         st.lastActivityAt = ev.time ?? st.lastActivityAt;
         st.window = ev.payload?.keptOpen === true ? 'retained' : 'open';
@@ -1624,6 +1695,7 @@ export async function runCoordinator({
 
       if (ev.type === 'dispatch_failed') {
         pendingIntents.delete(intentKey);
+        st.status = 'unknown';
         st.reason = ev.payload?.message ?? st.reason;
         st.reasons = ev.payload?.message ? [ev.payload.message] : st.reasons;
         st.window = 'unknown';
@@ -1634,6 +1706,7 @@ export async function runCoordinator({
         pendingIntents.delete(intentKey);
         st.dispatchId = ev.dispatchId ?? ev.payload?.dispatchId ?? st.dispatchId;
         st.taskId = ev.taskId ?? ev.payload?.taskId ?? st.taskId;
+        st.terminal = ev.payload?.terminal ?? st.terminal;
         st.status = 'running';
         st.window = 'open';
         if (st.dispatchId) {
@@ -1671,6 +1744,11 @@ export async function runCoordinator({
 
       if (ev.type === 'stall_suspected') {
         st.stalled = true;
+        return;
+      }
+
+      if (ev.type === 'window_kept_open') {
+        st.window = 'retained';
         return;
       }
 
@@ -1747,11 +1825,13 @@ export async function runCoordinator({
         st.status = 'pending';
         st.dispatchId = null;
         st.taskId = null;
+        st.terminal = null;
         st.reason = null;
         st.reasons = [];
         st.verdict = null;
         st.summary = null;
         st.evidence = [];
+        st.attachments = undefined;
         st.startedAt = null;
         st.endedAt = null;
         st.lastActivityAt = null;
@@ -1763,6 +1843,13 @@ export async function runCoordinator({
       }
 
       if (ev.type === 'message' && ev.payload?.type === 'worker_done') {
+        const msgDisp = ev.dispatchId ?? ev.payload?.payload?.dispatchId ?? null;
+        if (msgDisp && oldDispatchIds.has(msgDisp)) {
+          return;
+        }
+        if (st.dispatchId && msgDisp && msgDisp !== st.dispatchId) {
+          return;
+        }
         const report = parseReport(ev.payload.body);
         if (report) {
           if (typeof report.summary === 'string') {
@@ -1776,6 +1863,33 @@ export async function runCoordinator({
           }
         }
       }
+    }
+
+    function messageMatchesIntent(msg, intent) {
+      const msgTaskId = typeof msg?.payload?.taskId === 'string' ? msg.payload.taskId : null;
+      if (intent.taskId && msgTaskId && msgTaskId === intent.taskId) {
+        return true;
+      }
+      const msgSpec =
+        typeof msg?.payload?.specFile === 'string' ? msg.payload.specFile : null;
+      if (intent.specFile && msgSpec && msgSpec === intent.specFile) {
+        return true;
+      }
+      if (intent.specFile) {
+        const haystack = `${msg?.subject ?? ''}\n${msg?.body ?? ''}`;
+        if (haystack.includes(intent.specFile)) {
+          return true;
+        }
+      }
+      if (!intent.taskId && intent.stepId) {
+        const msgStepId = typeof msg?.payload?.stepId === 'string' ? msg.payload.stepId : null;
+        const msgAttempt =
+          typeof msg?.payload?.attempt === 'number' ? msg.payload.attempt : null;
+        if (msgStepId === intent.stepId && (msgAttempt === null || msgAttempt === intent.attempt)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     async function reconcilePendingIntents(pendingIntents) {
@@ -1796,7 +1910,7 @@ export async function runCoordinator({
 
       let inboxMessages = [];
       try {
-        inboxMessages = await orca.inbox({ run: runId });
+        inboxMessages = await orca.inbox({ run: runId, limit: INBOX_LIMIT });
       } catch {
         inboxMessages = [];
       }
@@ -1813,10 +1927,17 @@ export async function runCoordinator({
           try {
             const shown = await orca.dispatchShow({ taskId: intent.taskId });
             const dispId = shown?.dispatchId ?? shown?.dispatch?.dispatchId ?? null;
-            if (typeof dispId === 'string' && dispId.length > 0 && !claimedDispatches.has(dispId)) {
+            const shownTaskId = shown?.taskId ?? shown?.dispatch?.taskId ?? intent.taskId;
+            if (
+              typeof dispId === 'string' &&
+              dispId.length > 0 &&
+              shownTaskId === intent.taskId &&
+              !claimedDispatches.has(dispId)
+            ) {
               candidates.set(dispId, {
                 dispatchId: dispId,
-                taskId: shown?.taskId ?? intent.taskId,
+                taskId: shownTaskId,
+                terminal: shown?.terminal ?? shown?.dispatch?.terminal ?? null,
                 window: deriveWindowState(shown),
                 message: null,
               });
@@ -1834,11 +1955,15 @@ export async function runCoordinator({
           if (claimedDispatches.has(dispId)) {
             continue;
           }
+          if (!messageMatchesIntent(msg, intent)) {
+            continue;
+          }
           const taskId = typeof msg?.payload?.taskId === 'string' ? msg.payload.taskId : null;
           if (!candidates.has(dispId)) {
             candidates.set(dispId, {
               dispatchId: dispId,
               taskId,
+              terminal: typeof msg?.from === 'string' && msg.from.length > 0 ? msg.from : null,
               window: 'open',
               message: msg,
             });
@@ -1847,19 +1972,29 @@ export async function runCoordinator({
 
         const intentId = `intent:${intent.seq}`;
         const checkCommand = intent.taskId
-          ? `orca orchestration dispatch-show --task ${intent.taskId} --json; orca orchestration inbox --run ${runId} --full --json`
-          : `orca orchestration inbox --run ${runId} --full --json`;
+          ? `orca orchestration dispatch-show --task ${intent.taskId} --json; orca orchestration inbox --run ${runId} --limit ${INBOX_LIMIT} --full --json`
+          : `orca orchestration inbox --run ${runId} --limit ${INBOX_LIMIT} --full --json`;
 
         if (candidates.size === 1) {
           const [match] = candidates.values();
           claimedDispatches.add(match.dispatchId);
           st.dispatchId = match.dispatchId;
           st.taskId = match.taskId ?? st.taskId;
+          st.terminal = match.terminal ?? st.terminal;
           st.status = 'running';
           st.window = match.window;
           st.reason = null;
           st.reasons = [];
           dispatchToStepId.set(match.dispatchId, intent.stepId);
+          const intentStep = stepById.get(intent.stepId);
+          if (intentStep?.access === 'write' && source?.workspaceRoot) {
+            writeLocks.updateDispatch({
+              workflowId,
+              stepId: intent.stepId,
+              workspaceRoot: source.workspaceRoot,
+              dispatchId: match.dispatchId,
+            });
+          }
           store.appendEvent(workflowId, {
             type: 'intent_adopted',
             runId,
@@ -1872,10 +2007,11 @@ export async function runCoordinator({
               intentSeq: intent.seq,
               dispatchId: match.dispatchId,
               taskId: st.taskId,
+              terminal: st.terminal,
             },
           });
           if (match.message && typeof match.message.id === 'string' && !seenMessageIds.has(match.message.id)) {
-            handleMessages([match.message]);
+            await handleMessages([match.message]);
           }
           changed = true;
           continue;
@@ -1924,21 +2060,6 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
-    if (!handle) {
-      return failAllAndSettle('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
-    }
-
-    if (source?.submitterTerminal && handle === source.submitterTerminal) {
-      return failAllAndSettle('Coordinator terminal handle matches submitter terminal handle.');
-    }
-
-    try {
-      const argv = resolveOrcaArgv(env);
-      orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
-    } catch (error) {
-      return failAllAndSettle(error.message);
-    }
-
     if (takeover) {
       const quarantine = store.quarantineEventsTail(workflowId);
       if (quarantine.quarantined) {
@@ -1955,6 +2076,87 @@ export async function runCoordinator({
       const snapshot = store.readSnapshot(workflowId);
       const { events } = store.readEvents(workflowId);
       const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
+
+      runId = snapshot?.runId ?? null;
+      workflowStartedAt = snapshot?.startedAt ?? workflowStartedAt;
+      paused = snapshot?.paused === true;
+
+      if (snapshot?.steps && typeof snapshot.steps === 'object') {
+        for (const [id, raw] of Object.entries(snapshot.steps)) {
+          if (!stepStates.has(id) || !raw || typeof raw !== 'object') {
+            continue;
+          }
+          const st = stepStates.get(id);
+          st.status = typeof raw.status === 'string' ? raw.status : 'pending';
+          st.attempt = typeof raw.attempt === 'number' ? raw.attempt : 0;
+          st.dispatchId = raw.dispatchId ?? null;
+          st.taskId = raw.taskId ?? null;
+          st.terminal = raw.terminal ?? null;
+          st.reason = raw.reason ?? null;
+          st.reasons = raw.reason ? [raw.reason] : [];
+          st.verdict = raw.verdict ?? null;
+          st.summary = raw.summary ?? null;
+          st.evidence = Array.isArray(raw.evidence) ? [...raw.evidence] : [];
+          st.attachments = raw.attachments !== undefined ? raw.attachments : undefined;
+          st.specFile = raw.specFile ?? null;
+          st.startedAt = raw.startedAt ?? null;
+          st.endedAt = raw.endedAt ?? null;
+          st.lastActivityAt = raw.lastActivityAt ?? null;
+          st.stalled = raw.stalled === true;
+          st.question = cloneQuestion(raw.question);
+          st.window = typeof raw.window === 'string' ? raw.window : 'unknown';
+          st.attempts = cloneAttempts(raw.attempts);
+          st.retryOfDispatchId = raw.retryOfDispatchId ?? null;
+          if (st.dispatchId) {
+            dispatchToStepId.set(st.dispatchId, id);
+          }
+          for (const old of st.attempts) {
+            if (old.dispatchId) {
+              oldDispatchIds.add(old.dispatchId);
+              dispatchToStepId.set(old.dispatchId, id);
+            }
+          }
+          if (st.status === 'accepted' && st.summary !== null) {
+            accepted[id] = {
+              summary: st.summary,
+              evidence: [...st.evidence],
+              ...(st.attachments !== undefined ? { attachments: st.attachments } : {}),
+            };
+          }
+        }
+      }
+
+      if (!handle) {
+        const reason = 'Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.';
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      if (source?.submitterTerminal && handle === source.submitterTerminal) {
+        const reason = 'Coordinator terminal handle matches submitter terminal handle.';
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      try {
+        const argv = resolveOrcaArgv(env);
+        orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
+      } catch (error) {
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason: error.message },
+        });
+        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
+      }
 
       for (let i = 0; i < events.length; i += 1) {
         if (events[i].seq !== i + 1) {
@@ -1976,51 +2178,6 @@ export async function runCoordinator({
           payload: { expectedSeq: snapshotSeq, actualSeq: events.length, reason: gapReason },
         });
         return settle({ status: 'unknown', reasons: [gapReason], pendingCleanup: [buildCleanupEntry(null)] });
-      }
-
-      runId = snapshot?.runId ?? null;
-      workflowStartedAt = snapshot?.startedAt ?? workflowStartedAt;
-      paused = snapshot?.paused === true;
-
-      if (snapshot?.steps && typeof snapshot.steps === 'object') {
-        for (const [id, raw] of Object.entries(snapshot.steps)) {
-          if (!stepStates.has(id) || !raw || typeof raw !== 'object') {
-            continue;
-          }
-          const st = stepStates.get(id);
-          st.status = typeof raw.status === 'string' ? raw.status : 'pending';
-          st.attempt = typeof raw.attempt === 'number' ? raw.attempt : 0;
-          st.dispatchId = raw.dispatchId ?? null;
-          st.taskId = raw.taskId ?? null;
-          st.reason = raw.reason ?? null;
-          st.reasons = raw.reason ? [raw.reason] : [];
-          st.verdict = raw.verdict ?? null;
-          st.summary = raw.summary ?? null;
-          st.evidence = Array.isArray(raw.evidence) ? [...raw.evidence] : [];
-          st.specFile = raw.specFile ?? null;
-          st.startedAt = raw.startedAt ?? null;
-          st.endedAt = raw.endedAt ?? null;
-          st.lastActivityAt = raw.lastActivityAt ?? null;
-          st.stalled = raw.stalled === true;
-          st.question = cloneQuestion(raw.question);
-          st.window = typeof raw.window === 'string' ? raw.window : 'unknown';
-          st.attempts = cloneAttempts(raw.attempts);
-          if (st.dispatchId) {
-            dispatchToStepId.set(st.dispatchId, id);
-          }
-          for (const old of st.attempts) {
-            if (old.dispatchId) {
-              oldDispatchIds.add(old.dispatchId);
-              dispatchToStepId.set(old.dispatchId, id);
-            }
-          }
-          if (st.status === 'accepted' && st.summary !== null) {
-            accepted[id] = {
-              summary: st.summary,
-              evidence: [...st.evidence],
-            };
-          }
-        }
       }
 
       const pendingIntents = new Map();
@@ -2057,7 +2214,7 @@ export async function runCoordinator({
               agent: ev.agent ?? stepById.get(stepId)?.agent ?? null,
               specFile: ev.payload?.specFile ?? null,
               time: ev.time ?? null,
-              taskId: ev.taskId ?? stepStates.get(stepId).taskId ?? null,
+              taskId: ev.taskId ?? ev.payload?.taskId ?? null,
             });
           } else if (
             ev.type === 'dispatched' ||
@@ -2137,12 +2294,30 @@ export async function runCoordinator({
           generation: token.generation,
         },
       });
+      if (awaitControlActive) {
+        awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
+      }
 
       const reconciled = await reconcilePendingIntents(pendingIntents);
       if (reconciled.settled !== null) {
         return reconciled.settled;
       }
     } else {
+      if (!handle) {
+        return failAllAndSettle('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
+      }
+
+      if (source?.submitterTerminal && handle === source.submitterTerminal) {
+        return failAllAndSettle('Coordinator terminal handle matches submitter terminal handle.');
+      }
+
+      try {
+        const argv = resolveOrcaArgv(env);
+        orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
+      } catch (error) {
+        return failAllAndSettle(error.message);
+      }
+
       const preBindControl = await handleControlRequests('Stopped before run binding.');
       if (preBindControl.settled !== null) {
         return preBindControl.settled;
@@ -2212,7 +2387,7 @@ export async function runCoordinator({
       }
 
       if (activeSteps().length === 0) {
-        await sleep(CONTROL_POLL_INTERVAL_MS);
+        await sleep(hasLockWaitingSteps() ? LOCK_WAIT_BACKOFF_MS : CONTROL_POLL_INTERVAL_MS);
         continue;
       }
 
@@ -2273,7 +2448,7 @@ export async function runCoordinator({
         messages = [];
       }
 
-      const msgChanged = handleMessages(messages);
+      const msgChanged = await handleMessages(messages);
       const probeChanged = await probeActiveSteps();
       if (msgChanged || probeChanged) {
         const postMsgEval = evaluateWorkflow();

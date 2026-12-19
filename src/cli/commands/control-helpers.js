@@ -204,7 +204,7 @@ export async function runWorkflowControl({
   }
 
   try {
-    const submitted = submitControl({
+    const submitted = await submitControl({
       store,
       workflowId,
       action,

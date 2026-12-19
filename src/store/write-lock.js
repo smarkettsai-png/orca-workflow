@@ -48,27 +48,83 @@ function sleepSync(ms) {
   Atomics.wait(view, 0, 0, ms);
 }
 
+function unlinkIgnoreNotFound(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      throw error;
+    }
+  }
+}
+
+function isLockContentStale(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.pid !== 'number') {
+    return true;
+  }
+  return !isPidAlive(parsed.pid);
+}
+
 function tryBreakStaleMutex(mutexPath) {
   let raw;
   try {
     raw = fs.readFileSync(mutexPath, 'utf8');
-  } catch {
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return;
+    }
+    throw error;
+  }
+  if (!isLockContentStale(raw)) {
+    return;
+  }
+  const stalePath = `${mutexPath}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.renameSync(mutexPath, stalePath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return;
+    }
+    return;
+  }
+  let renamedRaw = '';
+  try {
+    renamedRaw = fs.readFileSync(stalePath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return;
+    }
+    unlinkIgnoreNotFound(stalePath);
+    return;
+  }
+  if (isLockContentStale(renamedRaw)) {
+    unlinkIgnoreNotFound(stalePath);
     return;
   }
   try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.pid === 'number' && !isPidAlive(parsed.pid)) {
-      fs.unlinkSync(mutexPath);
+    fs.linkSync(stalePath, mutexPath);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') {
+      unlinkIgnoreNotFound(stalePath);
+      throw error;
     }
-  } catch {
-    return;
   }
+  unlinkIgnoreNotFound(stalePath);
 }
 
-function withDirMutex(dirPath, fn) {
+function withDirMutex(dirPath, fn, onTimeout, timeoutMs = MUTEX_TIMEOUT_MS) {
   ensureDir(dirPath);
   const mutexPath = path.join(dirPath, MUTEX_FILE);
-  const deadline = Date.now() + MUTEX_TIMEOUT_MS;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   let fd;
 
   while (true) {
@@ -92,9 +148,7 @@ function withDirMutex(dirPath, fn) {
       }
       tryBreakStaleMutex(mutexPath);
       if (Date.now() >= deadline) {
-        const timeoutErr = new Error(`Timed out acquiring filesystem mutex at "${mutexPath}".`);
-        timeoutErr.code = 'LOCK_MUTEX_TIMEOUT';
-        throw timeoutErr;
+        return onTimeout();
       }
       sleepSync(MUTEX_RETRY_MS);
     }
@@ -103,11 +157,7 @@ function withDirMutex(dirPath, fn) {
   try {
     return fn();
   } finally {
-    try {
-      fs.unlinkSync(mutexPath);
-    } catch {
-      return;
-    }
+    unlinkIgnoreNotFound(mutexPath);
   }
 }
 
@@ -157,9 +207,13 @@ function readLocksInDir(dirPath) {
   return locks;
 }
 
-export function createWriteLockManager(root) {
+export function createWriteLockManager(root, options = {}) {
   const storeRoot = root === undefined ? resolveHome() : path.resolve(root);
   const locksRoot = path.join(storeRoot, LOCKS_DIR);
+  const mutexTimeoutMs =
+    typeof options?.mutexTimeoutMs === 'number' && options.mutexTimeoutMs >= 0
+      ? options.mutexTimeoutMs
+      : MUTEX_TIMEOUT_MS;
 
   function workspaceLockDir(workspaceRoot, platform = process.platform) {
     const wsKey = normalizeWorkspaceKey(workspaceRoot, platform);
@@ -189,46 +243,51 @@ export function createWriteLockManager(root) {
     const lockKey = sha256(`${wsKey}\n${normalizedPaths.join('\n')}`);
     const lockFile = holderFilePath(dirPath, workflowId, stepId);
 
-    return withDirMutex(dirPath, () => {
-      const existing = readLocksInDir(dirPath);
-      for (const { data } of existing) {
-        if (data.workflowId === workflowId && data.stepId === stepId) {
-          continue;
-        }
-        const otherPaths = Array.isArray(data.paths) ? data.paths : [];
-        for (const pathA of normalizedPaths) {
-          for (const pathB of otherPaths) {
-            if (pathsOverlap(pathA, pathB, caseInsensitive)) {
-              return {
-                ok: false,
-                holder: {
-                  workflowId: data.workflowId,
-                  stepId: data.stepId,
-                  attempt: data.attempt ?? 0,
-                  dispatchId: data.dispatchId ?? null,
-                  paths: [...otherPaths],
-                },
-              };
+    return withDirMutex(
+      dirPath,
+      () => {
+        const existing = readLocksInDir(dirPath);
+        for (const { data } of existing) {
+          if (data.workflowId === workflowId && data.stepId === stepId) {
+            continue;
+          }
+          const otherPaths = Array.isArray(data.paths) ? data.paths : [];
+          for (const pathA of normalizedPaths) {
+            for (const pathB of otherPaths) {
+              if (pathsOverlap(pathA, pathB, caseInsensitive)) {
+                return {
+                  ok: false,
+                  holder: {
+                    workflowId: data.workflowId,
+                    stepId: data.stepId,
+                    attempt: data.attempt ?? 0,
+                    dispatchId: data.dispatchId ?? null,
+                    paths: [...otherPaths],
+                  },
+                };
+              }
             }
           }
         }
-      }
 
-      const record = {
-        key: lockKey,
-        workflowId,
-        stepId,
-        attempt,
-        dispatchId,
-        workspaceRoot: path.resolve(workspaceRoot),
-        normalizedWorkspace: wsKey,
-        paths: normalizedPaths,
-        owner,
-        acquiredAt: new Date().toISOString(),
-      };
-      writeFileAtomic(lockFile, JSON.stringify(record));
-      return { ok: true, key: lockKey, lockFile };
-    });
+        const record = {
+          key: lockKey,
+          workflowId,
+          stepId,
+          attempt,
+          dispatchId,
+          workspaceRoot: path.resolve(workspaceRoot),
+          normalizedWorkspace: wsKey,
+          paths: normalizedPaths,
+          owner,
+          acquiredAt: new Date().toISOString(),
+        };
+        writeFileAtomic(lockFile, JSON.stringify(record));
+        return { ok: true, key: lockKey, lockFile };
+      },
+      () => ({ ok: false, busy: true, holder: null }),
+      mutexTimeoutMs,
+    );
   }
 
   function updateDispatch({ workflowId, stepId, workspaceRoot, dispatchId, platform = process.platform }) {
@@ -237,15 +296,20 @@ export function createWriteLockManager(root) {
       return { updated: false };
     }
     const lockFile = holderFilePath(dirPath, workflowId, stepId);
-    return withDirMutex(dirPath, () => {
-      const current = readJsonObjectOrNull(lockFile, 'CORRUPT_LOCK', path.basename(lockFile));
-      if (!current) {
-        return { updated: false };
-      }
-      current.dispatchId = dispatchId;
-      writeFileAtomic(lockFile, JSON.stringify(current));
-      return { updated: true };
-    });
+    return withDirMutex(
+      dirPath,
+      () => {
+        const current = readJsonObjectOrNull(lockFile, 'CORRUPT_LOCK', path.basename(lockFile));
+        if (!current) {
+          return { updated: false };
+        }
+        current.dispatchId = dispatchId;
+        writeFileAtomic(lockFile, JSON.stringify(current));
+        return { updated: true };
+      },
+      () => ({ updated: false, busy: true }),
+      mutexTimeoutMs,
+    );
   }
 
   function release({ workflowId, stepId, workspaceRoot, platform = process.platform }) {
@@ -254,17 +318,22 @@ export function createWriteLockManager(root) {
       return { released: false };
     }
     const lockFile = holderFilePath(dirPath, workflowId, stepId);
-    return withDirMutex(dirPath, () => {
-      try {
-        fs.unlinkSync(lockFile);
-        return { released: true };
-      } catch (error) {
-        if (error?.code === 'ENOENT') {
-          return { released: false };
+    return withDirMutex(
+      dirPath,
+      () => {
+        try {
+          fs.unlinkSync(lockFile);
+          return { released: true };
+        } catch (error) {
+          if (error?.code === 'ENOENT') {
+            return { released: false };
+          }
+          throw error;
         }
-        throw error;
-      }
-    });
+      },
+      () => ({ released: false, busy: true }),
+      mutexTimeoutMs,
+    );
   }
 
   function list({ workspaceRoot, platform = process.platform }) {

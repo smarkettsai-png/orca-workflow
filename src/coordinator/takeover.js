@@ -12,8 +12,13 @@ const COORDINATOR_SCRIPT_PATH = fileURLToPath(
   new URL('../../bin/orca-workflow-coordinator.js', import.meta.url),
 );
 const READY_POLL_INTERVAL_MS = 100;
-const STOPPED_TERMINAL_STATES = new Set(['closed', 'exited', 'dead', 'missing', 'not_found', 'unknown']);
-const UNKNOWN_TERMINAL_PATTERN = /(not found|unknown|closed|does not exist|no such|missing)/i;
+const STOPPED_TERMINAL_STATES = new Set(['closed', 'exited', 'dead']);
+const NOT_FOUND_ORCA_CODES = new Set([
+  'not_found',
+  'terminal_not_found',
+  'unknown_terminal',
+  'no_such_terminal',
+]);
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -73,12 +78,13 @@ export async function checkTerminalStopped(orca, terminal) {
     }
     return { stopped: false, reason: `terminal "${terminal}" is still active (${state || 'unknown'})` };
   } catch (error) {
+    const code = typeof error?.orcaCode === 'string' ? error.orcaCode.trim().toLowerCase() : '';
     if (
       error instanceof OrcaError &&
       error.code === 'ORCA_COMMAND_FAILED' &&
-      UNKNOWN_TERMINAL_PATTERN.test(`${error.orcaCode ?? ''} ${error.message}`)
+      NOT_FOUND_ORCA_CODES.has(code)
     ) {
-      return { stopped: true, reason: `terminal "${terminal}" is unknown to Orca` };
+      return { stopped: true, reason: `terminal "${terminal}" is not found in Orca (${code})` };
     }
     return { stopped: false, reason: `could not prove terminal "${terminal}" stopped: ${error.message}` };
   }
@@ -236,11 +242,29 @@ export async function startTakeoverCoordinator({
   }
 
   const coordinatorTerminal = created.handle;
+  try {
+    store.updateOwnershipTerminal(workflowId, token, coordinatorTerminal);
+  } catch {
+    undefined;
+  }
   store.appendEvent(workflowId, {
     type: 'coordinator_terminal_created',
     ...(snapshot?.runId ? { runId: snapshot.runId } : {}),
     payload: { coordinatorTerminal, takeover: true },
   });
+
+  async function cleanupFailedTakeover() {
+    try {
+      await orca.terminalClose({ terminal: coordinatorTerminal });
+    } catch {
+      undefined;
+    }
+    try {
+      store.releaseOwnership(workflowId, token);
+    } catch {
+      undefined;
+    }
+  }
 
   const deadline = Date.now() + Math.max(0, readyTimeoutMs);
   while (true) {
@@ -267,6 +291,7 @@ export async function startTakeoverCoordinator({
         status: currentSnapshot?.status ?? 'running',
         runId: currentSnapshot?.runId ?? snapshot?.runId ?? null,
         coordinatorTerminal,
+        previousPaused: snapshot?.paused === true || snapshot?.status === 'paused',
       };
     }
 
@@ -281,6 +306,7 @@ export async function startTakeoverCoordinator({
         ),
     );
     if (takeoverFailed) {
+      await cleanupFailedTakeover();
       throw createCoordinatorError(
         'TAKEOVER_FAILED',
         EXIT_EXECUTION_FAILURE,
@@ -291,6 +317,7 @@ export async function startTakeoverCoordinator({
 
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
+      await cleanupFailedTakeover();
       throw createCoordinatorError(
         'COORDINATOR_NOT_READY',
         EXIT_EXECUTION_FAILURE,

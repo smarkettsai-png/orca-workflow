@@ -1,5 +1,6 @@
-import { affectedDownstream, submitControl } from '../../control/index.js';
+import { affectedDownstream, availableActions, submitControl } from '../../control/index.js';
 import {
+  TERMINAL_STATUSES,
   checkExistingWorkflow,
   failInvalidArgument,
   failWithError,
@@ -53,6 +54,23 @@ export async function retryCommand(args, env = process.env) {
     stepDef?.access === 'write' && Array.isArray(stepDef.paths) ? [...stepDef.paths] : [];
   const stepSnapshot = snapRes.snapshot?.steps?.[stepId] ?? null;
   const failure = stepSnapshot?.reason ?? null;
+  const allowed = availableActions(snapRes.snapshot, stepId);
+
+  if (!allowed.includes('retry')) {
+    const settled = TERMINAL_STATUSES.has(status) || status === 'unknown';
+    const code = settled ? 'ALREADY_SETTLED' : 'ACTION_NOT_AVAILABLE';
+    const message = settled
+      ? `Workflow "${workflowId}" is already settled with status "${status}"; action "retry" is not allowed on step "${stepId}".`
+      : `Action "retry" is not available for step "${stepId}" in status "${stepSnapshot?.status ?? 'pending'}" (workflow "${status}").`;
+    return failWithError(code, message, EXIT_STATE_CONFLICT, {
+      workflowId,
+      stepId,
+      status,
+      affected,
+      paths: writePaths,
+      nextAction: formatStatusCommand(workflowId),
+    });
+  }
 
   const downstreamText = affected.length > 0 ? affected.join(', ') : 'none';
   const pathsText = writePaths.length > 0 ? writePaths.join(', ') : 'none';

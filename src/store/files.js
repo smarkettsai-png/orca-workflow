@@ -109,6 +109,23 @@ export function writeExclusiveFile(filePath, content, existsErrorCode, existsMes
   syncDirIfSupported(dir);
 }
 
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function renameSyncWithRetry(sourcePath, targetPath) {
+  const maxAttempts = process.platform === 'win32' ? 6 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      if (attempt >= maxAttempts || !RETRYABLE_RENAME_CODES.has(error?.code)) {
+        throw error;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 5);
+    }
+  }
+}
+
 export function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   const tempPath = makeTempPath(filePath);
@@ -125,7 +142,7 @@ export function writeFileAtomic(filePath, content) {
     fs.closeSync(fd);
     fd = undefined;
 
-    fs.renameSync(tempPath, filePath);
+    renameSyncWithRetry(tempPath, filePath);
     renamed = true;
     syncDirIfSupported(dir);
   } finally {

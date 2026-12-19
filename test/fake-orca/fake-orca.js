@@ -57,9 +57,12 @@ function matchesRule(rule, argv) {
   if (!matchesPrefix(rule?.match, argv)) {
     return false;
   }
-  if (Array.isArray(rule?.matchContains)) {
+  if (rule?.matchContains !== undefined && rule?.matchContains !== null) {
+    if (!Array.isArray(rule.matchContains)) {
+      return false;
+    }
     for (const token of rule.matchContains) {
-      if (!argv.includes(token)) {
+      if (typeof token !== 'string' || !argv.includes(token)) {
         return false;
       }
     }
