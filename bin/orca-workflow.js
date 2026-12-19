@@ -10,12 +10,49 @@ import {
   writeDiagnostic,
   writeJson,
 } from '../src/cli/output.js';
+import { inspectCommand } from '../src/cli/commands/inspect.js';
 import { listCommand } from '../src/cli/commands/list.js';
+import { pauseCommand } from '../src/cli/commands/pause.js';
 import { resultCommand } from '../src/cli/commands/result.js';
+import { resumeCommand } from '../src/cli/commands/resume.js';
+import { retryCommand } from '../src/cli/commands/retry.js';
 import { runCommand } from '../src/cli/commands/run.js';
+import { skipCommand } from '../src/cli/commands/skip.js';
 import { statusCommand } from '../src/cli/commands/status.js';
 import { stopCommand } from '../src/cli/commands/stop.js';
 import { resolveOrcaArgv, runOrca } from '../src/orca/command.js';
+
+const SUPPORTED_COMMANDS = [
+  '--version',
+  '--help',
+  'doctor',
+  'run',
+  'list',
+  'status',
+  'result',
+  'pause',
+  'resume',
+  'retry',
+  'skip',
+  'inspect',
+  'stop',
+];
+
+const USAGE_LINES = [
+  'orca-workflow --version',
+  'orca-workflow doctor [--agent <name>] [--json]',
+  'orca-workflow run <plan.json> [--workspace <dir>] [--json]',
+  'orca-workflow list [--json]',
+  'orca-workflow status <workflowId> [--json]',
+  'orca-workflow result <workflowId> [--version <n>] [--json]',
+  'orca-workflow pause <workflowId> --yes [--json]',
+  'orca-workflow resume <workflowId> --yes [--json]',
+  'orca-workflow retry <workflowId> <stepId> --yes [--json]',
+  'orca-workflow skip <workflowId> <stepId> --yes [--json]',
+  'orca-workflow inspect <workflowId> <stepId> [--json]',
+  'orca-workflow inspect <workflowId> <stepId> (--accept | --reject <reason> | --reply <text>) --yes [--json]',
+  'orca-workflow stop <workflowId> --yes [--json]',
+];
 
 const DEFAULT_AGENT = 'antigravity';
 const AGENT_CHECK_ARGS = [
@@ -217,7 +254,7 @@ async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0) {
     const message =
-      'Missing command. Supported commands: --version, doctor, run, list, status, result, stop.';
+      `Missing command. Supported commands: ${SUPPORTED_COMMANDS.join(', ')}.`;
     writeDiagnostic(message);
     process.exitCode = writeJson(
       errorResponse('MISSING_COMMAND', message),
@@ -230,6 +267,17 @@ async function main() {
   if (command === '--version' && rest.length === 0) {
     process.stdout.write(`${readPackageVersion()}\n`);
     process.exitCode = EXIT_OK;
+    return;
+  }
+
+  if ((command === '--help' || command === '-h') && rest.length === 0) {
+    process.exitCode = writeJson(
+      okResponse({
+        commands: SUPPORTED_COMMANDS,
+        usage: USAGE_LINES,
+      }),
+      EXIT_OK,
+    );
     return;
   }
 
@@ -255,6 +303,31 @@ async function main() {
 
   if (command === 'result') {
     process.exitCode = await resultCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'pause') {
+    process.exitCode = await pauseCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'resume') {
+    process.exitCode = await resumeCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'retry') {
+    process.exitCode = await retryCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'skip') {
+    process.exitCode = await skipCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'inspect') {
+    process.exitCode = await inspectCommand(rest, process.env);
     return;
   }
 

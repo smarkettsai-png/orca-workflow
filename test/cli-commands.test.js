@@ -219,13 +219,15 @@ test('status returns snapshot and controls with and without receipts', async () 
           {
             requestId: 'req-1',
             action: 'pause',
-            outcome: 'applied',
+            stepId: null,
+            state: 'applied',
             reason: 'paused before dispatch',
           },
           {
             requestId: 'req-2',
             action: 'stop',
-            outcome: null,
+            stepId: null,
+            state: 'pending',
             reason: null,
           },
         ],
@@ -563,7 +565,21 @@ test('missing and unknown command messages work', async () => {
     const missingEnv = parseEnvelope(missing);
     assert.equal(missingEnv.ok, false);
     assert.equal(missingEnv.error.code, 'MISSING_COMMAND');
-    for (const cmd of ['--version', 'doctor', 'run', 'list', 'status', 'result', 'stop']) {
+    for (const cmd of [
+      '--version',
+      '--help',
+      'doctor',
+      'run',
+      'list',
+      'status',
+      'result',
+      'pause',
+      'resume',
+      'retry',
+      'skip',
+      'inspect',
+      'stop',
+    ]) {
       assert.match(missingEnv.error.message, new RegExp(cmd));
     }
 

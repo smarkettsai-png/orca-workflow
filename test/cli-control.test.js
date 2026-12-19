@@ -1,0 +1,537 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createStore } from '../src/store/index.js';
+import { makeTempHome, snapshotRepo } from './helpers/index.js';
+
+const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
+const CLI = 'node "' + BIN_PATH + '"';
+
+function runCli(args, { cwd, env }) {
+  return new Promise((resolve) => {
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    const child = spawn(process.execPath, [BIN_PATH, ...args], {
+      cwd,
+      env,
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+    child.once('close', (exitCode) => {
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    });
+  });
+}
+
+function parseEnvelope(res) {
+  assert.equal(res.stdout.endsWith('\n'), true);
+  assert.equal(res.stdout.trim().includes('\n'), false);
+  const body = JSON.parse(res.stdout);
+  assert.equal(body.schemaVersion, 1);
+  assert.equal(typeof body.ok, 'boolean');
+  assert.equal('data' in body, true);
+  assert.equal('error' in body, true);
+  return body;
+}
+
+function seedDagWorkflow(store, id, snapshot) {
+  store.initWorkflow(id, {
+    plan: {
+      version: 1,
+      maxParallel: 2,
+      order: ['scan', 'review-step', 'build'],
+      steps: [
+        {
+          id: 'scan',
+          agent: 'antigravity',
+          task: 'Scan repository',
+          access: 'read',
+          accept: 'report',
+          dependsOn: [],
+          paths: [],
+        },
+        {
+          id: 'review-step',
+          agent: 'antigravity',
+          task: 'Review findings',
+          access: 'read',
+          accept: 'review',
+          dependsOn: ['scan'],
+          paths: ['src/index.js'],
+        },
+        {
+          id: 'build',
+          agent: 'copilot',
+          task: 'Apply edits',
+          access: 'write',
+          accept: 'review',
+          dependsOn: ['review-step'],
+          paths: ['src/out.js'],
+        },
+      ],
+    },
+    source: { submittedBy: 'test' },
+  });
+  if (snapshot) {
+    store.appendEvent(id, { type: 'started', payload: null });
+    store.writeSnapshot(id, snapshot);
+  }
+}
+
+test('pause and resume enforce --yes, check availability, and write requests', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedDagWorkflow(store, 'wf-run', {
+      status: 'running',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      paused: false,
+      steps: {},
+    });
+
+    const pauseNoYes = await runCli(['pause', 'wf-run', '--json'], { cwd: temp.home, env: temp.env });
+    assert.equal(pauseNoYes.exitCode, 4);
+    const pauseNoYesEnv = parseEnvelope(pauseNoYes);
+    assert.equal(pauseNoYesEnv.error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(pauseNoYesEnv.data.nextAction, CLI + ' pause wf-run --yes --json');
+    assert.deepEqual(store.readControlRequests('wf-run').requests, []);
+
+    const resumeWrongState = await runCli(['resume', 'wf-run', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(resumeWrongState.exitCode, 4);
+    assert.equal(parseEnvelope(resumeWrongState).error.code, 'ACTION_NOT_AVAILABLE');
+    assert.deepEqual(store.readControlRequests('wf-run').requests, []);
+
+    const pauseOk = await runCli(['pause', 'wf-run', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(pauseOk.exitCode, 0);
+    const pauseOkEnv = parseEnvelope(pauseOk);
+    assert.equal(pauseOkEnv.data.workflowId, 'wf-run');
+    assert.equal(pauseOkEnv.data.status, 'pending');
+    assert.equal(pauseOkEnv.data.nextAction, CLI + ' status wf-run --json');
+
+    const pauseReqs = store.readControlRequests('wf-run').requests;
+    assert.equal(pauseReqs.length, 1);
+    assert.equal(pauseReqs[0].requestId, pauseOkEnv.data.requestId);
+    assert.equal(pauseReqs[0].action, 'pause');
+    assert.equal(pauseReqs[0].stepId, null);
+    assert.equal(pauseReqs[0].expectedAttempt, null);
+    assert.deepEqual(pauseReqs[0].params, {});
+
+    seedDagWorkflow(store, 'wf-paused', {
+      status: 'paused',
+      runId: 'run-2',
+      coordinatorTerminal: 'term-2',
+      paused: true,
+      steps: {},
+    });
+
+    const resumeNoYes = await runCli(['resume', 'wf-paused', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(resumeNoYes.exitCode, 4);
+    assert.equal(parseEnvelope(resumeNoYes).error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(parseEnvelope(resumeNoYes).data.nextAction, CLI + ' resume wf-paused --yes --json');
+
+    const resumeOk = await runCli(['resume', 'wf-paused', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(resumeOk.exitCode, 0);
+    const resumeOkEnv = parseEnvelope(resumeOk);
+    assert.equal(resumeOkEnv.data.status, 'pending');
+    assert.equal(resumeOkEnv.data.nextAction, CLI + ' status wf-paused --json');
+
+    const resumeReqs = store.readControlRequests('wf-paused').requests;
+    assert.equal(resumeReqs.length, 1);
+    assert.equal(resumeReqs[0].action, 'resume');
+    assert.equal(resumeReqs[0].stepId, null);
+    assert.equal(resumeReqs[0].expectedAttempt, null);
+    assert.deepEqual(resumeReqs[0].params, {});
+
+    const missingWf = await runCli(['pause', 'wf-missing', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(missingWf.exitCode, 2);
+    assert.equal(parseEnvelope(missingWf).error.code, 'WORKFLOW_NOT_FOUND');
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('skip prints downstream impact, requires --yes, and retry enforces failed state', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedDagWorkflow(store, 'wf-dag', {
+      status: 'running',
+      runId: 'run-dag',
+      coordinatorTerminal: 'term-dag',
+      steps: {
+        scan: { status: 'failed', attempt: 2, dispatchId: 'ctx-scan', taskId: 'task-scan' },
+        'review-step': { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+        build: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+      },
+    });
+
+    const skipNoYes = await runCli(['skip', 'wf-dag', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(skipNoYes.exitCode, 4);
+    assert.match(skipNoYes.stderr, /review-step, build/);
+    const skipNoYesEnv = parseEnvelope(skipNoYes);
+    assert.equal(skipNoYesEnv.error.code, 'CONFIRMATION_REQUIRED');
+    assert.deepEqual(skipNoYesEnv.data.affected, ['review-step', 'build']);
+    assert.equal(skipNoYesEnv.data.nextAction, CLI + ' skip wf-dag scan --yes --json');
+    assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
+
+    const skipOk = await runCli(['skip', 'wf-dag', 'scan', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(skipOk.exitCode, 0);
+    assert.match(skipOk.stderr, /review-step, build/);
+    const skipOkEnv = parseEnvelope(skipOk);
+    assert.equal(skipOkEnv.data.status, 'pending');
+    assert.deepEqual(skipOkEnv.data.affected, ['review-step', 'build']);
+    assert.equal(skipOkEnv.data.nextAction, CLI + ' status wf-dag --json');
+
+    const retryNoYes = await runCli(['retry', 'wf-dag', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retryNoYes.exitCode, 4);
+    assert.equal(parseEnvelope(retryNoYes).error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(parseEnvelope(retryNoYes).data.nextAction, CLI + ' retry wf-dag scan --yes --json');
+
+    const retryOk = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retryOk.exitCode, 0);
+    const retryOkEnv = parseEnvelope(retryOk);
+    assert.equal(retryOkEnv.data.status, 'pending');
+
+    const retryBadStepState = await runCli(['retry', 'wf-dag', 'build', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retryBadStepState.exitCode, 4);
+    assert.equal(parseEnvelope(retryBadStepState).error.code, 'ACTION_NOT_AVAILABLE');
+
+    const skipUnknownStep = await runCli(['skip', 'wf-dag', 'no-such-step', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(skipUnknownStep.exitCode, 2);
+    assert.equal(parseEnvelope(skipUnknownStep).error.code, 'NOT_FOUND');
+
+    const retryUnknownStep = await runCli(['retry', 'wf-dag', 'no-such-step', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retryUnknownStep.exitCode, 2);
+    assert.equal(parseEnvelope(retryUnknownStep).error.code, 'NOT_FOUND');
+
+    const { requests } = store.readControlRequests('wf-dag');
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].action, 'skip');
+    assert.equal(requests[0].stepId, 'scan');
+    assert.equal(requests[0].expectedAttempt, 2);
+    assert.deepEqual(requests[0].params, {});
+    assert.equal(requests[1].action, 'retry');
+    assert.equal(requests[1].stepId, 'scan');
+    assert.equal(requests[1].expectedAttempt, 2);
+    assert.deepEqual(requests[1].params, {});
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('inspect supports read-only commands, accept, reject, reply and preserves special text', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedDagWorkflow(store, 'wf-ins', {
+      status: 'waiting',
+      runId: 'run-ins',
+      coordinatorTerminal: 'term-ins',
+      steps: {
+        scan: {
+          status: 'waiting_human',
+          attempt: 1,
+          dispatchId: 'ctx-scan',
+          taskId: 'task-scan',
+          reason: 'Need clarification',
+        },
+        'review-step': {
+          status: 'awaiting_acceptance',
+          attempt: 3,
+          dispatchId: 'ctx-rev',
+          taskId: 'task-rev',
+          verdict: 'review_required',
+          summary: 'Ready for human review',
+          evidence: ['src/index.js:12'],
+          specFile: 'C:/tmp/review-step.md',
+        },
+      },
+    });
+
+    const viewReview = await runCli(['inspect', 'wf-ins', 'review-step', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(viewReview.exitCode, 0);
+    const viewReviewEnv = parseEnvelope(viewReview);
+    assert.equal(viewReviewEnv.data.id, 'review-step');
+    assert.equal(viewReviewEnv.data.specFile, 'C:/tmp/review-step.md');
+    assert.deepEqual(viewReviewEnv.data.availableActions, ['accept', 'reject', 'skip']);
+    assert.equal(
+      viewReviewEnv.data.commands.accept,
+      CLI + ' inspect wf-ins review-step --accept --yes --json',
+    );
+    assert.equal(
+      viewReviewEnv.data.commands.reject,
+      CLI + ' inspect wf-ins review-step --reject "<reason>" --yes --json',
+    );
+    assert.equal(
+      viewReviewEnv.data.commands.skip,
+      CLI + ' skip wf-ins review-step --yes --json',
+    );
+
+    const viewHuman = await runCli(['inspect', 'wf-ins', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(viewHuman.exitCode, 0);
+    const viewHumanEnv = parseEnvelope(viewHuman);
+    assert.deepEqual(viewHumanEnv.data.availableActions, ['reply', 'skip']);
+    assert.equal(
+      viewHumanEnv.data.commands.reply,
+      CLI + ' inspect wf-ins scan --reply "<text>" --yes --json',
+    );
+
+    const acceptNoYes = await runCli(['inspect', 'wf-ins', 'review-step', '--accept', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(acceptNoYes.exitCode, 4);
+    assert.equal(parseEnvelope(acceptNoYes).error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(
+      parseEnvelope(acceptNoYes).data.nextAction,
+      CLI + ' inspect wf-ins review-step --accept --yes --json',
+    );
+
+    const acceptOk = await runCli(['inspect', 'wf-ins', 'review-step', '--accept', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(acceptOk.exitCode, 0);
+    assert.equal(parseEnvelope(acceptOk).data.status, 'pending');
+
+    const rejectReason = '拒絕原因: 包含 "雙引號" 與 \'單引號\'\n第二行內容 100%';
+    const rejectNoYes = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--reject', rejectReason, '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(rejectNoYes.exitCode, 4);
+    assert.equal(parseEnvelope(rejectNoYes).error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(
+      parseEnvelope(rejectNoYes).data.nextAction,
+      CLI + ` inspect wf-ins review-step --reject ${JSON.stringify(rejectReason)} --yes --json`,
+    );
+
+    const rejectOk = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--reject', rejectReason, '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(rejectOk.exitCode, 0);
+
+    const replyText = '回覆內容: "允許繼續" \'ok\'\n- 第一項\n- 第二項';
+    const replyOk = await runCli(
+      ['inspect', 'wf-ins', 'scan', '--reply', replyText, '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(replyOk.exitCode, 0);
+
+    const missingRejectVal = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--reject', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(missingRejectVal.exitCode, 2);
+    assert.equal(parseEnvelope(missingRejectVal).error.code, 'INVALID_ARGUMENT');
+
+    const missingReplyVal = await runCli(
+      ['inspect', 'wf-ins', 'scan', '--reply', '   ', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(missingReplyVal.exitCode, 2);
+    assert.equal(parseEnvelope(missingReplyVal).error.code, 'INVALID_ARGUMENT');
+
+    const wrongAction = await runCli(
+      ['inspect', 'wf-ins', 'scan', '--accept', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(wrongAction.exitCode, 4);
+    assert.equal(parseEnvelope(wrongAction).error.code, 'ACTION_NOT_AVAILABLE');
+
+    const unknownStep = await runCli(['inspect', 'wf-ins', 'missing-step', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(unknownStep.exitCode, 2);
+    assert.equal(parseEnvelope(unknownStep).error.code, 'NOT_FOUND');
+
+    const { requests } = store.readControlRequests('wf-ins');
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0].action, 'accept');
+    assert.equal(requests[0].stepId, 'review-step');
+    assert.equal(requests[0].expectedAttempt, 3);
+    assert.deepEqual(requests[0].params, {});
+    assert.equal(requests[1].action, 'reject');
+    assert.equal(requests[1].stepId, 'review-step');
+    assert.equal(requests[1].expectedAttempt, 3);
+    assert.deepEqual(requests[1].params, { reason: rejectReason });
+    assert.equal(requests[2].action, 'reply');
+    assert.equal(requests[2].stepId, 'scan');
+    assert.equal(requests[2].expectedAttempt, 1);
+    assert.deepEqual(requests[2].params, { text: replyText });
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('status shows control request lifecycle from pending to applied and rejected', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedDagWorkflow(store, 'wf-life', {
+      status: 'running',
+      runId: 'run-life',
+      coordinatorTerminal: 'term-life',
+      steps: {
+        scan: { status: 'running', attempt: 1, dispatchId: 'ctx-1', taskId: 'task-1' },
+      },
+    });
+
+    const skipRes = await runCli(['skip', 'wf-life', 'scan', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(skipRes.exitCode, 0);
+    const skipReqId = parseEnvelope(skipRes).data.requestId;
+
+    const pauseRes = await runCli(['pause', 'wf-life', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(pauseRes.exitCode, 0);
+    const pauseReqId = parseEnvelope(pauseRes).data.requestId;
+
+    const pendingStatus = await runCli(['status', 'wf-life', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(pendingStatus.exitCode, 0);
+    assert.deepEqual(parseEnvelope(pendingStatus).data.controls, [
+      {
+        requestId: skipReqId,
+        action: 'skip',
+        stepId: 'scan',
+        state: 'pending',
+        reason: null,
+      },
+      {
+        requestId: pauseReqId,
+        action: 'pause',
+        stepId: null,
+        state: 'pending',
+        reason: null,
+      },
+    ]);
+
+    store.appendControlReceipt('wf-life', {
+      requestId: skipReqId,
+      action: 'skip',
+      outcome: 'rejected',
+      reason: 'stale attempt',
+    });
+    store.appendControlReceipt('wf-life', {
+      requestId: pauseReqId,
+      action: 'pause',
+      outcome: 'applied',
+      reason: null,
+    });
+
+    const settledStatus = await runCli(['status', 'wf-life', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(settledStatus.exitCode, 0);
+    assert.deepEqual(parseEnvelope(settledStatus).data.controls, [
+      {
+        requestId: skipReqId,
+        action: 'skip',
+        stepId: 'scan',
+        state: 'rejected',
+        reason: 'stale attempt',
+      },
+      {
+        requestId: pauseReqId,
+        action: 'pause',
+        stepId: null,
+        state: 'applied',
+        reason: null,
+      },
+    ]);
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('help prints supported commands and usage envelope', async () => {
+  const temp = makeTempHome();
+  try {
+    const res = await runCli(['--help'], { cwd: temp.home, env: temp.env });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stderr, '');
+    const env = parseEnvelope(res);
+    assert.equal(env.ok, true);
+    for (const cmd of ['pause', 'resume', 'retry', 'skip', 'inspect', 'stop']) {
+      assert.equal(env.data.commands.includes(cmd), true);
+    }
+    assert.equal(Array.isArray(env.data.usage), true);
+    assert.ok(env.data.usage.length >= 11);
+  } finally {
+    temp.cleanup();
+  }
+});

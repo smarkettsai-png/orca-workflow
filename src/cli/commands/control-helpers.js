@@ -1,0 +1,200 @@
+import { submitControl } from '../../control/index.js';
+import {
+  checkExistingWorkflow,
+  failInvalidArgument,
+  failWithError,
+  formatCliCommand,
+  formatStatusCommand,
+  openStore,
+  readSnapshotSafe,
+  statusFromSnapshot,
+} from '../args.js';
+import {
+  EXIT_EXECUTION_FAILURE,
+  EXIT_INPUT_ERROR,
+  EXIT_OK,
+  EXIT_STATE_CONFLICT,
+  okResponse,
+  writeJson,
+} from '../output.js';
+
+export function parseWorkflowControlArgs(command, args) {
+  let workflowId = null;
+  let yes = false;
+
+  for (const arg of args) {
+    if (arg === '--json') {
+      continue;
+    }
+    if (arg === '--yes') {
+      yes = true;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return { error: `Unknown option for ${command}: ${arg}` };
+    }
+    if (workflowId !== null) {
+      return { error: `Unexpected extra argument for ${command}: ${arg}` };
+    }
+    workflowId = arg;
+  }
+
+  if (workflowId === null || workflowId.trim().length === 0) {
+    return { error: `Command ${command} requires a <workflowId> argument.` };
+  }
+
+  return { workflowId, yes };
+}
+
+export function parseStepControlArgs(command, args) {
+  let workflowId = null;
+  let stepId = null;
+  let yes = false;
+
+  for (const arg of args) {
+    if (arg === '--json') {
+      continue;
+    }
+    if (arg === '--yes') {
+      yes = true;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return { error: `Unknown option for ${command}: ${arg}` };
+    }
+    if (workflowId === null) {
+      workflowId = arg;
+      continue;
+    }
+    if (stepId === null) {
+      stepId = arg;
+      continue;
+    }
+    return { error: `Unexpected extra argument for ${command}: ${arg}` };
+  }
+
+  if (workflowId === null || workflowId.trim().length === 0) {
+    return { error: `Command ${command} requires <workflowId> and <stepId> arguments.` };
+  }
+  if (stepId === null || stepId.trim().length === 0) {
+    return { error: `Command ${command} requires a <stepId> argument.` };
+  }
+
+  return { workflowId, stepId, yes };
+}
+
+export function formatStepConfirmCommand(command, workflowId, stepId) {
+  return formatCliCommand(`${command} ${workflowId} ${stepId} --yes --json`);
+}
+
+export function formatWorkflowConfirmCommand(command, workflowId) {
+  return formatCliCommand(`${command} ${workflowId} --yes --json`);
+}
+
+export function quoteCliArg(value) {
+  if (/^[A-Za-z0-9_.:/@-]+$/.test(value)) {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
+export function checkExistingStep(store, workflowId, stepId) {
+  let plan;
+  try {
+    plan = store.readPlan(workflowId);
+  } catch (error) {
+    const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'INTERNAL_ERROR';
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      code,
+      message,
+      exitCode: EXIT_EXECUTION_FAILURE,
+      data: { workflowId, stepId },
+    };
+  }
+
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  const found = steps.some((step) => step && typeof step === 'object' && step.id === stepId);
+  if (!found) {
+    return {
+      ok: false,
+      code: 'NOT_FOUND',
+      message: `Step "${stepId}" was not found in workflow "${workflowId}".`,
+      exitCode: EXIT_INPUT_ERROR,
+      data: { workflowId, stepId },
+    };
+  }
+
+  return { ok: true, plan };
+}
+
+export function failControlError(error, contextData = {}) {
+  const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'INTERNAL_ERROR';
+  const exitCode = Number.isInteger(error?.exitCode) ? error.exitCode : EXIT_EXECUTION_FAILURE;
+  const message = error instanceof Error ? error.message : String(error);
+  return failWithError(code, message, exitCode, contextData);
+}
+
+export async function runWorkflowControl({
+  command,
+  action,
+  args,
+  env = process.env,
+  confirmationMessage,
+  confirmCommand,
+}) {
+  const parsed = parseWorkflowControlArgs(command, args);
+  if (parsed.error) {
+    return failInvalidArgument(parsed.error);
+  }
+
+  const store = openStore(env);
+  const existing = checkExistingWorkflow(store, parsed.workflowId);
+  if (!existing.ok) {
+    return failWithError(existing.code, existing.message, existing.exitCode, existing.data);
+  }
+
+  const { workflowId } = existing;
+  const snapRes = readSnapshotSafe(store, workflowId);
+  if (!snapRes.ok) {
+    return failWithError(snapRes.code, snapRes.message, snapRes.exitCode, snapRes.data);
+  }
+
+  const status = statusFromSnapshot(snapRes.snapshot);
+  if (!parsed.yes) {
+    return failWithError(
+      'CONFIRMATION_REQUIRED',
+      confirmationMessage(workflowId),
+      EXIT_STATE_CONFLICT,
+      {
+        workflowId,
+        status,
+        nextAction: confirmCommand(workflowId),
+      },
+    );
+  }
+
+  try {
+    const submitted = submitControl({
+      store,
+      workflowId,
+      action,
+    });
+    return writeJson(
+      okResponse({
+        workflowId,
+        requestId: submitted.requestId,
+        status: 'pending',
+        nextAction: formatStatusCommand(workflowId),
+      }),
+      EXIT_OK,
+    );
+  } catch (error) {
+    return failControlError(error, {
+      workflowId,
+      status,
+      nextAction: formatStatusCommand(workflowId),
+    });
+  }
+}
