@@ -362,6 +362,8 @@ function readWorkerResult(result, runResult, command, requestedDispatch) {
 function parseWorkerShow(result, runResult, requestedDispatch) {
   const { identity, agree, values, reject } = readWorkerResult(result, runResult, 'worker-show', requestedDispatch);
   const { dispatch, worker, projection, observation, terminalResource } = result;
+  agree('ownerDispatchId', [identity.dispatchId, terminalResource?.ownerDispatchId]);
+  const terminalState = agree('terminalState', [result.terminalState, terminalResource?.releaseState]);
   if (dispatch || worker) {
     if (dispatch?.id !== identity.dispatchId || worker?.dispatchId !== identity.dispatchId ||
         !isNonEmptyString(dispatch.assigneeHandle) || worker.agentTerminalHandle !== identity.terminal ||
@@ -373,13 +375,18 @@ function parseWorkerShow(result, runResult, requestedDispatch) {
       state: agree('state', [result.state, worker.state]),
       workspace: agree('workspace', [result.workspace, worker.worktreeId]),
       liveness: agree('liveness', [result.liveness, projection?.liveness?.verdict]),
-      terminalState: agree('terminalState', [result.terminalState, terminalResource?.releaseState]),
       observation: observation?.exactWorker === true ? observation : undefined,
     };
   }
+  if (terminalState !== undefined) result.terminalState = terminalState;
   if (observation?.exactWorker === false) result.observation = { exactWorker: false };
   const owned = agree('owned', values('owned'), (value) => typeof value === 'boolean');
-  if (owned !== undefined) result.owned = owned;
+  const ownership = terminalResource?.ownershipState;
+  if (ownership !== undefined && ownership !== 'owned' && !(ownership === 'released' && terminalState === 'released')) {
+    result.owned = false;
+  } else if (owned !== undefined) {
+    result.owned = owned;
+  }
   for (const field of ['borrowed', 'retained', 'keptOpen']) {
     const flags = values(field).filter((value) => value !== undefined);
     if (flags.some((value) => typeof value !== 'boolean')) reject(field);

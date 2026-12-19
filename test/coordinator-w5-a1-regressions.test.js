@@ -1211,7 +1211,17 @@ for (const mode of ['stop', 'skip', 'wrong attempt', 'dispatched lock', 'unresol
 }
 
 for (const { ended = false, recordedTerminal = 'term_skip_writer', ...evidence } of [
-  { ended: true, liveness: 'exited', terminalState: 'released', observation: { exactWorker: false } },
+  { ended: true, liveness: 'exited', terminalState: 'released', observation: { exactWorker: false },
+    terminalResource: { ownerDispatchId: 'ctx_skip_writer', ownershipState: 'released', releaseState: 'released' } },
+  { terminalResource: { ownerDispatchId: 'ctx_other', ownershipState: 'owned' } },
+  { terminalResource: { ownerDispatchId: 'ctx_skip_writer', ownershipState: 'borrowed' } },
+  {
+    dispatch: { id: 'ctx_skip_writer', runId: 'run_skip_writer', taskId: 'task_skip_writer', assigneeHandle: 'term_skip_writer' },
+    worker: { dispatchId: 'ctx_skip_writer', agentTerminalHandle: 'term_skip_writer', owned: true },
+    terminalResource: { ownershipState: 'borrowed' },
+  },
+  { terminalResource: { ownerDispatchId: 'ctx_skip_writer', ownershipState: 'released' } },
+  { terminalResource: { releaseState: 'retained' } },
   { terminalState: 'retained' },
   { owned: false },
   { observation: { exactWorker: false } },
