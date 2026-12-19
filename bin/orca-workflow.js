@@ -10,6 +10,11 @@ import {
   writeDiagnostic,
   writeJson,
 } from '../src/cli/output.js';
+import { listCommand } from '../src/cli/commands/list.js';
+import { resultCommand } from '../src/cli/commands/result.js';
+import { runCommand } from '../src/cli/commands/run.js';
+import { statusCommand } from '../src/cli/commands/status.js';
+import { stopCommand } from '../src/cli/commands/stop.js';
 import { resolveOrcaArgv, runOrca } from '../src/orca/command.js';
 
 const DEFAULT_AGENT = 'antigravity';
@@ -211,7 +216,8 @@ async function runDoctor(args) {
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0) {
-    const message = 'Missing command. Supported commands: --version, doctor --json.';
+    const message =
+      'Missing command. Supported commands: --version, doctor, run, list, status, result, stop.';
     writeDiagnostic(message);
     process.exitCode = writeJson(
       errorResponse('MISSING_COMMAND', message),
@@ -229,6 +235,31 @@ async function main() {
 
   if (command === 'doctor') {
     process.exitCode = await runDoctor(rest);
+    return;
+  }
+
+  if (command === 'run') {
+    process.exitCode = await runCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'list') {
+    process.exitCode = await listCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'status') {
+    process.exitCode = await statusCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'result') {
+    process.exitCode = await resultCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'stop') {
+    process.exitCode = await stopCommand(rest, process.env);
     return;
   }
 
