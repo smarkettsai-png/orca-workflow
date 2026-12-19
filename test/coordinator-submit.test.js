@@ -310,3 +310,78 @@ test('terminal create succeeding without spawning coordinator throws COORDINATOR
     temp.cleanup();
   }
 });
+
+test('submitWorkflow stores host cli and origin null when origin is omitted', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_ghost_origin' } } },
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'plan.json', validReadPlan());
+
+  try {
+    let workflowId = null;
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 100,
+        }),
+      (error) => {
+        workflowId = error.details.workflowId;
+        assert.equal(error.code, 'COORDINATOR_NOT_READY');
+        return true;
+      },
+    );
+
+    const store = createStore(temp.home);
+    const source = store.readSource(workflowId);
+    assert.equal(source.host, 'cli');
+    assert.equal(source.origin, null);
+    assert.equal(typeof source.submittedAt, 'string');
+    assert.equal(typeof source.workspaceRoot, 'string');
+
+    let piWorkflowId = null;
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 100,
+          origin: {
+            host: 'pi',
+            sessionId: 'sess_123',
+            sessionFile: '/tmp/sess_123.jsonl',
+          },
+        }),
+      (error) => {
+        piWorkflowId = error.details.workflowId;
+        assert.equal(error.code, 'COORDINATOR_NOT_READY');
+        return true;
+      },
+    );
+
+    const piSource = store.readSource(piWorkflowId);
+    assert.equal(piSource.host, 'pi');
+    assert.deepEqual(piSource.origin, {
+      sessionId: 'sess_123',
+      sessionFile: '/tmp/sess_123.jsonl',
+    });
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

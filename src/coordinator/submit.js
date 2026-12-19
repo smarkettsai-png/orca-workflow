@@ -167,6 +167,7 @@ export async function submitWorkflow({
   env = process.env,
   home,
   readyTimeoutMs = 60000,
+  origin = null,
 } = {}) {
   const realWorkspaceRoot = resolveWorkspaceRoot(workspaceRoot);
   const plan = loadAndValidatePlan(planPath, realWorkspaceRoot);
@@ -211,6 +212,13 @@ export async function submitWorkflow({
 
   const id = newWorkflowId();
   const submitterTerminal = normalizeHandle(env?.ORCA_TERMINAL_HANDLE);
+  const host = origin?.host ?? 'cli';
+  const storedOrigin = origin
+    ? {
+        sessionId: origin.sessionId ?? null,
+        sessionFile: origin.sessionFile ?? null,
+      }
+    : null;
   const store = createStore(resolvedHome);
 
   store.initWorkflow(id, {
@@ -219,13 +227,14 @@ export async function submitWorkflow({
       submittedAt: new Date().toISOString(),
       workspaceRoot: realWorkspaceRoot,
       submitterTerminal,
-      host: 'cli',
+      host,
+      origin: storedOrigin,
     },
   });
   store.appendEvent(id, {
     type: 'submitted',
     payload: {
-      host: 'cli',
+      host,
       workspaceRoot: realWorkspaceRoot,
       submitterTerminal,
     },
