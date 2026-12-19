@@ -613,7 +613,7 @@ function normalizeMessage(message, keepMissingPayload) {
   const payload = decoded.payload === null ? null : { ...decoded.payload };
   for (const [camel, snake] of MESSAGE_IDENTITY_FIELDS) {
     const inner = payload === null ? { ok: true } : pickAlias(payload, camel, snake);
-    const outer = camel === 'runId' ? { ok: true } : pickAlias(message, camel, snake);
+    const outer = pickAlias(message, camel, snake);
     if (!inner.ok || !outer.ok || (inner.value !== undefined && outer.value !== undefined && inner.value !== outer.value)) {
       return malformed;
     }
