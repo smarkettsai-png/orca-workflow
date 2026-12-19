@@ -185,6 +185,15 @@ test('checkWritePaths rejects symlink escape, dangling symlink escape, and symli
     const createdSelf = tryCreateLink(workspace, selfLink, linkType);
     assert.equal(createdSelf.created, true);
 
+    const escapePaths = [
+      'src/escape-link/new-sub/file.js',
+      'src/escape-link/../safe.js',
+      'src/dangling-escape/file.js',
+      'src/self-link/..',
+      'src/self-link/../outside.js',
+    ];
+    const internalPath = 'src/internal-link/new-sub/file.js';
+
     const plan = mustValidate({
       version: 1,
       steps: [
@@ -194,21 +203,43 @@ test('checkWritePaths rejects symlink escape, dangling symlink escape, and symli
           task: 'Check links.',
           access: 'write',
           accept: 'review',
-          paths: [
-            'src/escape-link/new-sub/file.js',
-            'src/escape-link/../safe.js',
-            'src/dangling-escape/file.js',
-            'src/self-link/..',
-            'src/self-link/../outside.js',
-            'src/internal-link/new-sub/file.js',
-          ],
+          paths: [...escapePaths, internalPath],
         },
       ],
     });
 
     const diags = checkWritePaths(plan, workspace, { platform: process.platform });
-    assert.equal(diags.length, 5);
-    assert.ok(diags.every((d) => d.code === 'SYMLINK_ESCAPE'));
+    assert.equal(diags.length, escapePaths.length);
+    for (const escapePath of escapePaths) {
+      const matches = diags.filter(
+        (d) =>
+          d.code === 'SYMLINK_ESCAPE' &&
+          d.stepId === 'link-checks' &&
+          d.field === 'paths' &&
+          d.message.includes(`"${escapePath}"`),
+      );
+      assert.equal(matches.length, 1, `expected SYMLINK_ESCAPE for ${escapePath}`);
+    }
+    assert.equal(
+      diags.some((d) => d.message.includes(`"${internalPath}"`)),
+      false,
+      `did not expect diagnostic for internal link ${internalPath}`,
+    );
+
+    const internalOnlyPlan = mustValidate({
+      version: 1,
+      steps: [
+        {
+          id: 'internal-only',
+          agent: 'antigravity',
+          task: 'Write through internal link.',
+          access: 'write',
+          accept: 'review',
+          paths: [internalPath],
+        },
+      ],
+    });
+    assert.deepEqual(checkWritePaths(internalOnlyPlan, workspace, { platform: process.platform }), []);
   } finally {
     temp.cleanup();
   }
@@ -251,6 +282,59 @@ test('checkWritePaths rejects Windows junction escape and sibling-prefix paths',
     const diags = checkWritePaths(plan, workspace, { platform: 'win32' });
     assert.equal(diags.length, 2);
     assert.ok(diags.every((d) => d.code === 'SYMLINK_ESCAPE'));
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('checkWritePaths respects platform case sensitivity when real path differs only by letter case', (t) => {
+  const temp = makeTempHome();
+  try {
+    const mixedWorkspace = path.join(temp.home, 'MixedCaseWS');
+    const upperWorkspace = path.join(temp.home, 'MIXEDCASEWS');
+    fs.mkdirSync(path.join(mixedWorkspace, 'src'), { recursive: true });
+
+    if (!fs.existsSync(upperWorkspace)) {
+      t.skip('Host filesystem is case-sensitive so MIXEDCASEWS does not alias MixedCaseWS.');
+      return;
+    }
+
+    const linkPath = path.join(mixedWorkspace, 'src', 'case-alias');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    const created = tryCreateLink(upperWorkspace, linkPath, linkType);
+    if (!created.created) {
+      t.skip(`OS refused to create link (${created.reason}).`);
+      return;
+    }
+
+    const realMixed = fs.realpathSync(mixedWorkspace);
+    const realLink = fs.realpathSync(linkPath);
+    if (realMixed === realLink || realMixed.toLowerCase() !== realLink.toLowerCase()) {
+      t.skip('Host realpathSync canonicalizes letter case so no case-only difference can be observed.');
+      return;
+    }
+
+    const plan = mustValidate({
+      version: 1,
+      steps: [
+        {
+          id: 'case-check',
+          agent: 'antigravity',
+          task: 'Verify case sensitivity rules.',
+          access: 'write',
+          accept: 'review',
+          paths: ['src/case-alias/src/file.js'],
+        },
+      ],
+    });
+
+    assert.deepEqual(checkWritePaths(plan, mixedWorkspace, { platform: 'win32' }), []);
+
+    const posixDiags = checkWritePaths(plan, mixedWorkspace, { platform: 'linux' });
+    assert.equal(posixDiags.length, 1);
+    assert.equal(posixDiags[0].code, 'SYMLINK_ESCAPE');
+    assert.equal(posixDiags[0].stepId, 'case-check');
+    assert.equal(posixDiags[0].field, 'paths');
   } finally {
     temp.cleanup();
   }

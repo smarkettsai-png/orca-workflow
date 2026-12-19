@@ -456,3 +456,40 @@ test('validatePlan does not merge duplicate step dependencies into the first ste
   assert.equal(result.diagnostics.filter((d) => d.code === 'DUPLICATE_ID').length, 1);
   assert.equal(result.diagnostics.filter((d) => d.code === 'CYCLIC_DEPENDENCY').length, 0);
 });
+
+test('validatePlan reports MISSING_FIELD for every absent required step field', () => {
+  const requiredFields = ['id', 'agent', 'task', 'access', 'accept'];
+
+  const emptyStepResult = validatePlan({ version: 1, steps: [{}] });
+  assert.equal(emptyStepResult.ok, false);
+  assert.equal(emptyStepResult.plan, null);
+  const emptyMissing = emptyStepResult.diagnostics.filter((d) => d.code === 'MISSING_FIELD');
+  assert.equal(emptyMissing.length, requiredFields.length);
+  assert.deepEqual(
+    emptyMissing.map((d) => d.field),
+    requiredFields.map((key) => `steps[0].${key}`),
+  );
+  assert.ok(emptyMissing.every((d) => d.stepId === null));
+
+  const validStep = {
+    id: 'step-1',
+    agent: 'antigravity',
+    task: 'Inspect workspace.',
+    access: 'read',
+    accept: 'report',
+  };
+
+  for (const omitted of requiredFields) {
+    const partialStep = { ...validStep };
+    delete partialStep[omitted];
+
+    const result = validatePlan({ version: 1, steps: [partialStep] });
+    assert.equal(result.ok, false);
+    assert.equal(result.plan, null);
+
+    const missing = result.diagnostics.filter((d) => d.code === 'MISSING_FIELD');
+    assert.equal(missing.length, 1, `expected one MISSING_FIELD when omitting ${omitted}`);
+    assert.equal(missing[0].field, omitted === 'id' ? 'steps[0].id' : omitted);
+    assert.equal(missing[0].stepId, omitted === 'id' ? null : validStep.id);
+  }
+});
