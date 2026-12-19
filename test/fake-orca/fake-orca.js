@@ -129,8 +129,10 @@ async function main() {
     const commandText = argv[cmdIndex + 1];
     const extraEnv =
       rule.env && typeof rule.env === 'object' && !Array.isArray(rule.env) ? rule.env : {};
-    const child = spawn(commandText, {
-      shell: true,
+    const launcher =
+      "require('node:child_process').spawn(process.argv[1], { shell: true, stdio: 'ignore', windowsHide: true })" +
+      ".on('exit', (code) => process.exit(code ?? 0));";
+    const child = spawn(process.execPath, ['-e', launcher, commandText], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
