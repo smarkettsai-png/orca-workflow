@@ -564,3 +564,185 @@ test('describeStep handles full snapshot, legacy snapshot fields and missing res
     temp.cleanup();
   }
 });
+
+test('submitControl validates params.stopScope before enqueue and rejects changed seq, attempt, or dispatchId', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    store.initWorkflow('wf-stop-scope', { plan: makeDagPlan(), source: { submittedBy: 'test' } });
+    store.appendEvent('wf-stop-scope', { type: 'started', payload: null });
+    store.writeSnapshot('wf-stop-scope', {
+      status: 'running',
+      runId: 'run-s',
+      coordinatorTerminal: 'term-s',
+      paused: false,
+      lastSeq: 5,
+      steps: {
+        b: { status: 'running', attempt: 1, dispatchId: 'ctx-b1', taskId: 't-b' },
+        a: { status: 'waiting_human', attempt: 2, dispatchId: 'ctx-a2', taskId: 't-a' },
+        c: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        submitControl({
+          store,
+          workflowId: 'wf-stop-scope',
+          action: 'stop',
+          params: {
+            stopScope: {
+              lastSeq: 4,
+              active: [
+                { stepId: 'a', attempt: 2, dispatchId: 'ctx-a2' },
+                { stepId: 'b', attempt: 1, dispatchId: 'ctx-b1' },
+              ],
+            },
+          },
+        }),
+      (err) => err.code === 'STALE_STOP_SCOPE' && err.exitCode === 4,
+    );
+
+    await assert.rejects(
+      () =>
+        submitControl({
+          store,
+          workflowId: 'wf-stop-scope',
+          action: 'stop',
+          params: {
+            stopScope: {
+              lastSeq: 5,
+              active: [
+                { stepId: 'a', attempt: 1, dispatchId: 'ctx-a2' },
+                { stepId: 'b', attempt: 1, dispatchId: 'ctx-b1' },
+              ],
+            },
+          },
+        }),
+      (err) => err.code === 'STALE_STOP_SCOPE' && err.exitCode === 4,
+    );
+
+    await assert.rejects(
+      () =>
+        submitControl({
+          store,
+          workflowId: 'wf-stop-scope',
+          action: 'stop',
+          params: {
+            stopScope: {
+              lastSeq: 5,
+              active: [
+                { stepId: 'a', attempt: 2, dispatchId: 'ctx-a-old' },
+                { stepId: 'b', attempt: 1, dispatchId: 'ctx-b1' },
+              ],
+            },
+          },
+        }),
+      (err) => err.code === 'STALE_STOP_SCOPE' && err.exitCode === 4,
+    );
+
+    assert.equal(store.readControlRequests('wf-stop-scope').requests.length, 0);
+
+    const scoped = await submitControl({
+      store,
+      workflowId: 'wf-stop-scope',
+      action: 'stop',
+      params: {
+        stopScope: {
+          lastSeq: 5,
+          active: [
+            { stepId: 'a', attempt: 2, dispatchId: 'ctx-a2' },
+            { stepId: 'b', attempt: 1, dispatchId: 'ctx-b1' },
+          ],
+        },
+      },
+    });
+    assert.ok(scoped.requestId);
+    const reqs = store.readControlRequests('wf-stop-scope').requests;
+    assert.equal(reqs.length, 1);
+    assert.deepEqual(reqs[0].params, {
+      stopScope: {
+        lastSeq: 5,
+        active: [
+          { stepId: 'a', attempt: 2, dispatchId: 'ctx-a2' },
+          { stepId: 'b', attempt: 1, dispatchId: 'ctx-b1' },
+        ],
+      },
+    });
+
+    const unscoped = await submitControl({
+      store,
+      workflowId: 'wf-stop-scope',
+      action: 'stop',
+    });
+    assert.ok(unscoped.requestId);
+    assert.deepEqual(store.readControlRequests('wf-stop-scope').requests[1].params, {});
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('describeStep excludes stale historical result for awaiting_acceptance retry attempt and preserves checks, attachments, agentWait', () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    store.initWorkflow('wf-desc-retry', { plan: makeDagPlan(), source: { submittedBy: 'test' } });
+    store.appendEvent('wf-desc-retry', { type: 'started', payload: null });
+    store.writeResult('wf-desc-retry', {
+      status: 'failed',
+      steps: {
+        b: {
+          status: 'failed',
+          verdict: 'failed',
+          attempt: 1,
+          dispatchId: 'ctx-b1',
+          summary: 'OLD ATTEMPT 1 FAILURE',
+          evidence: ['old.js:1'],
+        },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot('wf-desc-retry', {
+      status: 'waiting',
+      runId: 'run-r',
+      coordinatorTerminal: 'term-r',
+      paused: false,
+      lastSeq: 4,
+      steps: {
+        b: {
+          status: 'awaiting_acceptance',
+          attempt: 2,
+          dispatchId: 'ctx-b2',
+          taskId: 'task-b',
+          summary: 'NEW ATTEMPT 2 PASSED',
+          evidence: ['new.js:2'],
+          checks: [{ name: 'unit', status: 'passed', evidence: 'ok' }],
+          attachments: [{ path: 'out.txt', status: 'present' }],
+          agentWait: { kind: 'permission', source: 'hook' },
+        },
+      },
+    });
+
+    const desc = describeStep({ store, workflowId: 'wf-desc-retry', stepId: 'b' });
+    assert.equal(desc.result, null);
+    assert.equal(desc.task, 'Read repo B');
+    assert.equal(desc.snapshot.summary, 'NEW ATTEMPT 2 PASSED');
+    assert.deepEqual(desc.snapshot.evidence, ['new.js:2']);
+    assert.deepEqual(desc.snapshot.checks, [{ name: 'unit', status: 'passed', evidence: 'ok' }]);
+    assert.deepEqual(desc.snapshot.attachments, [{ path: 'out.txt', status: 'present' }]);
+    assert.deepEqual(desc.snapshot.agentWait, { kind: 'permission', source: 'hook' });
+    const current = { attempt: 2, dispatchId: 'ctx-b2', summary: 'MATCH' };
+    for (const b of [{ attempt: 2 }, { dispatchId: 'ctx-b2' }, { ...current, dispatchId: 'ctx-b1' }, current]) {
+      const result = describeStep({
+        store: { ...store, readLatestResult: () => ({ steps: { b } }) },
+        workflowId: 'wf-desc-retry',
+        stepId: 'b',
+      }).result;
+      assert.deepEqual(result, b === current ? current : null);
+    }
+  } finally {
+    temp.cleanup();
+  }
+});

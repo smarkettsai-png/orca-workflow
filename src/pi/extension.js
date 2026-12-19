@@ -370,7 +370,7 @@ export function createOrcaWorkflowExtension({
             env,
             home: resolvedHome,
             submitControlFn,
-            onControlSubmitted({ workflowId, action, res }) {
+            onControlSubmitted({ workflowId, action, res, afterVersion }) {
               if (action !== 'retry' && action !== 'resume') {
                 return;
               }
@@ -379,8 +379,6 @@ export function createOrcaWorkflowExtension({
                 if (!matchesSession(source, sessionId)) {
                   return;
                 }
-                const latest = store.readLatestResult(workflowId);
-                const afterVersion = latest ? latest.version : null;
                 watchWorkflow(workflowId, true, {
                   afterVersion: action === 'retry' ? afterVersion : null,
                   pendingRequestId: res?.requestId ?? null,

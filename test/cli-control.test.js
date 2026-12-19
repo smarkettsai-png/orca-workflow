@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../src/store/index.js';
-import { makeTempHome, snapshotRepo } from './helpers/index.js';
+import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 
 const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
 const CLI = 'node "' + BIN_PATH + '"';
@@ -141,6 +141,7 @@ test('pause and resume enforce --yes, check availability, and write requests', a
       steps: {},
     });
 
+    store.acquireOwnership('wf-paused', { owner: `coordinator:${process.pid}@term-2`, pid: process.pid });
     const resumeNoYes = await runCli(['resume', 'wf-paused', '--json'], {
       cwd: temp.home,
       env: temp.env,
@@ -178,8 +179,19 @@ test('pause and resume enforce --yes, check availability, and write requests', a
   }
 });
 
-test('skip prints downstream impact, requires --yes, and retry returns ACTION_NOT_AVAILABLE', async () => {
+test('skip prints downstream impact and retry refreshes a stale open window before confirmation', async (t) => {
   const temp = makeTempHome();
+  const fake = makeFakeOrca([{
+    match: ['orchestration', 'worker-show'],
+    stdout: {
+      ok: true,
+      result: {
+        dispatchId: 'ctx-scan', taskId: 'task-scan', runId: 'run-dag', state: 'failed',
+        terminal: 'term-scan', workspace: 'ws-scan', terminalState: 'released', liveness: 'exited',
+      },
+    },
+  }], { env: temp.env });
+  t.after(fake.cleanup);
   const store = createStore(temp.home);
   const before = snapshotRepo();
   try {
@@ -200,7 +212,7 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
           summary: 'scan failed',
           evidence: ['log.txt:1'],
           specFile: 'C:/tmp/scan.md',
-          window: 'released',
+          window: 'open',
         },
         'review-step': {
           status: 'pending',
@@ -261,9 +273,12 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
     assert.deepEqual(skipOkEnv.data.affected, ['review-step', 'build']);
     assert.equal(skipOkEnv.data.nextAction, CLI + ' status wf-dag --json');
 
+    const inspected = await runCli(['inspect', 'wf-dag', 'scan', '--json'], { cwd: temp.home, env: fake.env });
+    assert.ok(parseEnvelope(inspected).data.availableActions.includes('retry'));
+    assert.equal(store.readSnapshot('wf-dag').steps.scan.window, 'open');
     const retryNoYes = await runCli(['retry', 'wf-dag', 'scan', '--json'], {
       cwd: temp.home,
-      env: temp.env,
+      env: fake.env,
     });
     assert.equal(retryNoYes.exitCode, 4);
     const retryNoYesEnv = parseEnvelope(retryNoYes);
@@ -275,7 +290,7 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
 
     const retryOk = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
       cwd: temp.home,
-      env: temp.env,
+      env: fake.env,
     });
     assert.equal(retryOk.exitCode, 0);
     assert.equal(parseEnvelope(retryOk).data.status, 'pending');
@@ -334,7 +349,7 @@ test('skip prints downstream impact, requires --yes, and retry returns ACTION_NO
     });
     const retrySettled = await runCli(['retry', 'wf-dag-failed', 'scan', '--yes', '--json'], {
       cwd: temp.home,
-      env: temp.env,
+      env: fake.env,
     });
     assert.equal(retrySettled.exitCode, 4);
     assert.equal(parseEnvelope(retrySettled).error.code, 'ALREADY_SETTLED');
@@ -417,7 +432,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     assert.deepEqual(viewHumanEnv.data.availableActions, ['reply', 'skip']);
     assert.equal(
       viewHumanEnv.data.commands.reply,
-      CLI + ' inspect wf-ins scan --reply "<text>" --attempt 1 --yes --json',
+      `${CLI} inspect wf-ins scan --reply "<text>" --message-id msg_q1 --attempt 1 --yes --json`,
     );
     assert.equal(
       viewHumanEnv.data.commands.skip,
@@ -573,6 +588,65 @@ test('stop, skip and pause reject unknown workflow with ALREADY_SETTLED and writ
   }
 });
 
+test('inspect includes exact --message-id in read-only reply command and confirmation nextAction', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    seedDagWorkflow(store, 'wf-reply-mid', {
+      status: 'waiting',
+      runId: 'run-mid',
+      coordinatorTerminal: 'term-mid',
+      paused: false,
+      lastSeq: 1,
+      steps: {
+        scan: {
+          status: 'waiting_human',
+          attempt: 1,
+          dispatchId: 'ctx-scan-mid',
+          taskId: 'task-scan-mid',
+          question: { messageId: 'msg_q "1"', text: 'Proceed?' },
+        },
+      },
+    });
+
+    const readRes = await runCli(['inspect', 'wf-reply-mid', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(readRes.exitCode, 0);
+    const replyCmd = parseEnvelope(readRes).data.commands.reply;
+    assert.match(replyCmd, /--message-id "msg_q \\"1\\""/);
+    assert.match(replyCmd, /--attempt 1/);
+
+    const confirmRes = await runCli(
+      ['inspect', 'wf-reply-mid', 'scan', '--reply', 'go ahead', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(confirmRes.exitCode, 4);
+    const nextAction = parseEnvelope(confirmRes).data.nextAction;
+    assert.match(nextAction, /--message-id "msg_q \\"1\\""/);
+    assert.match(nextAction, /--reply "go ahead"/);
+    assert.match(nextAction, /--attempt 1/);
+
+    const snapshot = store.readSnapshot('wf-reply-mid');
+    snapshot.steps.scan.question.messageId = 'next $(echo x) `id`';
+    store.writeSnapshot('wf-reply-mid', snapshot);
+    const stale = await runCli(
+      ['inspect', 'wf-reply-mid', 'scan', '--reply', 'go ahead', '--message-id', 'msg_q "1"', '--attempt', '1', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(stale.exitCode, 4);
+    assert.equal(store.readControlRequests('wf-reply-mid').requests.length, 0);
+    const current = await runCli(['inspect', 'wf-reply-mid', 'scan', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.ok(parseEnvelope(current).data.commands.reply.includes('--message-id \'next $(echo x) `id`\''));
+  } finally {
+    temp.cleanup();
+  }
+});
+
 test('status shows control request lifecycle from pending to applied and rejected', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
@@ -717,6 +791,12 @@ test('retry checks availableActions before CONFIRMATION_REQUIRED and resume reje
       paused: true,
       steps: {},
     });
+    const noOwner = await runCli(['resume', 'wf-unbound-dead', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(noOwner.exitCode, 4);
+    assert.equal(parseEnvelope(noOwner).error.code, 'TAKEOVER_UNAVAILABLE');
     store.acquireOwnership('wf-unbound-dead', { owner: 'coordinator:999999@term_dead', pid: 999999 });
     const unboundRes = await runCli(['resume', 'wf-unbound-dead', '--yes', '--json'], {
       cwd: temp.home,

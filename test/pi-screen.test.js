@@ -405,8 +405,14 @@ test('controller-level retry awaits submitControl, shows interim notice, tracks 
       };
     };
 
+    const getOrca = () => ({
+      workerShow: async () => ({
+        dispatchId: 'ctx_i', taskId: 't_i', runId: 'run_screen', terminalState: 'released', liveness: 'exited',
+      }),
+    });
     const controller = createWorkflowScreenController({
       store,
+      getOrca,
       sessionId: 'sess_retry_ctrl',
       submitControlFn: asyncSubmit,
       onChange() {
@@ -419,6 +425,7 @@ test('controller-level retry awaits submitControl, shows interim notice, tracks 
 
     await controller.handleKey('enter');
     await controller.handleKey('down');
+    await new Promise(setImmediate);
     await controller.handleKey('char:r');
     assert.equal(controller.getState().view, 'confirm');
     assert.equal(controller.getState().confirm.kind, 'retry');
@@ -447,6 +454,7 @@ test('controller-level retry awaits submitControl, shows interim notice, tracks 
 
     const failingController = createWorkflowScreenController({
       store,
+      getOrca,
       sessionId: 'sess_retry_ctrl',
       submitControlFn: async () => {
         throw new Error('takeover lock held');
@@ -454,6 +462,7 @@ test('controller-level retry awaits submitControl, shows interim notice, tracks 
     });
     await failingController.handleKey('enter');
     await failingController.handleKey('down');
+    await new Promise(setImmediate);
     await failingController.handleKey('char:r');
     await failingController.handleKey('char:y');
     assert.match(failingController.getState().notice ?? '', /takeover lock held/);
@@ -701,6 +710,438 @@ test('Esc closes the screen without any control request, dispose clears timer, a
   } finally {
     globalThis.setInterval = realSetInterval;
     globalThis.clearInterval = realClearInterval;
+    temp.cleanup();
+  }
+});
+
+test('scoped stop captures lastSeq and sorted active identities on first confirmation', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const workflowId = seedWorkflow(store, {
+      sessionId: 'sess_stop_scope',
+      status: 'running',
+      plan,
+      steps: {
+        review_step: { status: 'waiting_human', attempt: 2, dispatchId: 'ctx_rev', taskId: 't_rev', question: { messageId: 'm1', text: 'Q?' } },
+        prep: { status: 'running', attempt: 1, dispatchId: 'ctx_prep', taskId: 't_prep' },
+        impl: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+      },
+    });
+
+    const controller = createWorkflowScreenController({ store, sessionId: 'sess_stop_scope' });
+    await controller.handleKey('enter');
+    await controller.handleKey('char:x');
+    const capturedScope = controller.getState().confirm.stopScope;
+    assert.deepEqual(capturedScope.active, [
+      { stepId: 'prep', attempt: 1, dispatchId: 'ctx_prep' },
+      { stepId: 'review_step', attempt: 2, dispatchId: 'ctx_rev' },
+    ]);
+
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      runId: 'run_screen',
+      coordinatorTerminal: 'term_coord',
+      paused: false,
+      lastSeq: capturedScope.lastSeq + 1,
+      steps: {
+        review_step: { status: 'waiting_human', attempt: 2, dispatchId: 'ctx_rev', taskId: 't_rev', question: { messageId: 'm1', text: 'Q?' } },
+        prep: { status: 'running', attempt: 2, dispatchId: 'ctx_prep_new', taskId: 't_prep' },
+        impl: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+      },
+    });
+
+    await controller.handleKey('char:y');
+    await controller.handleKey('char:y');
+    assert.equal(store.readControlRequests(workflowId).requests.length, 0);
+    assert.match(controller.getState().notice ?? '', /stale/i);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('details view shows only current attempt evidence, checks, attachments, task, and distinguishes agentWait', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    seedWorkflow(store, {
+      sessionId: 'sess_ev',
+      status: 'waiting',
+      plan,
+      steps: {
+        prep: {
+          status: 'awaiting_acceptance',
+          attempt: 2,
+          dispatchId: 'ctx_p2',
+          taskId: 't_p',
+          summary: 'ATTEMPT 2 SUMMARY',
+          evidence: ['new-ev.js:10'],
+          checks: [{ name: 'lint', status: 'passed', evidence: '0 errors' }],
+          attachments: [{ path: 'artifact.txt', status: 'present' }],
+          agentWait: { kind: 'permission', source: 'hook' },
+        },
+        impl: {
+          status: 'running',
+          attempt: 1,
+          dispatchId: 'ctx_i1',
+          taskId: 't_i',
+          agentWait: null,
+        },
+        review_step: {
+          status: 'pending',
+          attempt: 0,
+        },
+      },
+      result: {
+        status: 'failed',
+        steps: {
+          prep: {
+            status: 'failed',
+            verdict: 'failed',
+            attempt: 1,
+            dispatchId: 'ctx_p1',
+            summary: 'STALE ATTEMPT 1 SUMMARY',
+            evidence: ['old-ev.js:1'],
+          },
+        },
+        reasons: [],
+        pendingCleanup: [],
+        deliveries: [],
+      },
+    });
+
+    const controller = createWorkflowScreenController({ store, sessionId: 'sess_ev' });
+    await controller.handleKey('enter');
+    await controller.handleKey('enter');
+    const detailsText = controller.render(160, 40).join('\n');
+    assert.match(detailsText, /Prepare context\./);
+    assert.match(detailsText, /ATTEMPT 2 SUMMARY/);
+    assert.equal(detailsText.includes('STALE ATTEMPT 1 SUMMARY'), false);
+    assert.equal(detailsText.includes('old-ev.js:1'), false);
+    assert.match(detailsText, /new-ev\.js:10/);
+    assert.match(detailsText, /lint: passed/);
+    assert.match(detailsText, /artifact\.txt/);
+    assert.match(detailsText, /WAITING.*permission/i);
+    await controller.handleKey('char:o');
+    assert.doesNotMatch(controller.render(180, 40).join('\n'), /STALE ATTEMPT 1 SUMMARY/);
+    await controller.handleKey('escape');
+
+    await controller.handleKey('escape');
+    await controller.handleKey('down');
+    await controller.handleKey('enter');
+    const implText = controller.render(160, 40).join('\n');
+    assert.match(implText, /none \(observed\)/i);
+
+    await controller.handleKey('escape');
+    await controller.handleKey('down');
+    await controller.handleKey('enter');
+    const revText = controller.render(160, 40).join('\n');
+    assert.match(revText, /unobserved/i);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('stale async workerRead and terminalSwitch responses are discarded after switching workflows', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const wfA = seedWorkflow(store, {
+      sessionId: 'sess_stale',
+      status: 'running',
+      plan,
+      steps: {
+        prep: { status: 'running', attempt: 1, dispatchId: 'ctx_a', taskId: 't_a', terminal: 'term_a', window: 'open' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+    const wfB = seedWorkflow(store, {
+      sessionId: 'sess_stale',
+      status: 'running',
+      plan,
+      steps: {
+        prep: { status: 'running', attempt: 1, dispatchId: 'ctx_b', taskId: 't_b', terminal: 'term_b', window: 'open' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+
+    const resolvers = new Map();
+    const orca = {
+      workerRead({ dispatchId }) {
+        return new Promise((resolve) => {
+          resolvers.set(dispatchId, resolve);
+        });
+      },
+      terminalSwitch({ terminal }) {
+        return new Promise((resolve) => {
+          resolvers.set(terminal, resolve);
+        });
+      },
+    };
+
+    const controller = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_stale',
+      getOrca: () => orca,
+    });
+    const rows = controller.getState().workflows;
+    const indexA = rows.findIndex((r) => r.workflowId === wfA);
+    const indexB = rows.findIndex((r) => r.workflowId === wfB);
+    while (controller.getState().listIndex !== indexA) {
+      await controller.handleKey('down');
+    }
+    await controller.handleKey('enter');
+    const readA = controller.handleKey('char:c');
+    await controller.handleKey('escape');
+    await controller.handleKey('escape');
+    while (controller.getState().listIndex !== indexB) {
+      await controller.handleKey('down');
+    }
+    await controller.handleKey('enter');
+    const readB = controller.handleKey('char:c');
+
+    resolvers.get('ctx_b')({ text: 'OUTPUT_B' });
+    await readB;
+    resolvers.get('ctx_a')({ text: 'STALE_OUTPUT_A' });
+    await readA;
+
+    const rendered = controller.render(120, 24).join('\n');
+    assert.match(rendered, /OUTPUT_B/);
+    assert.equal(rendered.includes('STALE_OUTPUT_A'), false);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('terminal control sequences including OSC, DCS, C0, and C1 are stripped from rendered output', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    seedWorkflow(store, {
+      sessionId: 'sess_osc',
+      status: 'running',
+      plan,
+      steps: {
+        prep: { status: 'running', attempt: 1, dispatchId: 'ctx_osc', taskId: 't_osc', terminal: 'term_osc', window: 'open' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+
+    const dirty = '\u001b]52;c;ZXZpbA==\u0007hello\u001bP1$q\u001b\\\u0007\u001b[31m world\u001b[0m\u009b31m!';
+    const controller = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_osc',
+      getOrca: () => ({
+        async workerRead() {
+          return { text: dirty };
+        },
+      }),
+    });
+    await controller.handleKey('enter');
+    await controller.handleKey('char:c');
+    const rendered = controller.render(120, 24).join('\n');
+    assert.match(rendered, /hello world!/);
+    assert.equal(rendered.includes('\u001b'), false);
+    assert.equal(rendered.includes('\u0007'), false);
+    assert.equal(rendered.includes('\u009b'), false);
+    assert.equal(rendered.includes('ZXZpbA=='), false);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('Pi confirms takeover for a running workflow and never enqueues after refusal', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const workflowId = seedWorkflow(store, {
+      plan: makeSamplePlan(), steps: {}, events: [{ type: 'run_bound', runId: 'run_screen' }],
+    });
+    let calls = 0;
+    const ctrl = createWorkflowScreenController({
+      store,
+      takeoverFn: async () => {
+        if (++calls === 1) throw new Error('old terminal still active');
+        return { status: 'running', previousPaused: false };
+      },
+    });
+    await ctrl.handleKey('enter');
+    await ctrl.handleKey('char:p');
+    assert.equal(ctrl.getState().confirm?.kind, 'resume-takeover');
+    assert.equal(calls, 0);
+    await ctrl.handleKey('char:y');
+    assert.match(ctrl.getState().notice, /old terminal still active/);
+    await ctrl.handleKey('char:p');
+    await ctrl.handleKey('char:y');
+    assert.equal(calls, 2);
+    assert.equal(ctrl.getState().pendingControl, null);
+    assert.equal(store.readControlRequests(workflowId).requests.length, 0);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('Pi hides retry until the released snapshot is verified and drops output on attempt change', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const prep = { status: 'failed', attempt: 1, dispatchId: 'old', window: 'released' };
+    const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep } });
+    let finish;
+    const orca = {
+      workerShow: async () => ({ dispatchId: 'old', runId: 'run_screen', liveness: 'alive' }),
+      workerRead: () => new Promise((resolve) => { finish = resolve; }),
+    };
+    const ctrl = createWorkflowScreenController({ store, getOrca: () => orca });
+    await ctrl.handleKey('enter');
+    assert.doesNotMatch(ctrl.render(200).join('\n'), /r retry/);
+    const output = ctrl.handleKey('char:c');
+    store.writeSnapshot(workflowId, { status: 'running', steps: { prep: { status: 'running', attempt: 2, dispatchId: 'new' } } });
+    ctrl.refresh();
+    finish({ text: 'old worker output' });
+    await output;
+    assert.equal(ctrl.getState().snapshot.steps.prep.dispatchId, 'new');
+    assert.doesNotMatch(ctrl.render(200).join('\n'), /old worker output/);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('Pi rechecks stale open dispatch without a new snapshot and ignores late probes', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const prep = { status: 'failed', attempt: 1, dispatchId: 'ctx_p', taskId: 't_p', window: 'open' };
+    const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep } });
+    let resolveShow;
+    const orca = { workerShow: () => new Promise((resolve) => { resolveShow = resolve; }) };
+    const ctrl = createWorkflowScreenController({ store, getOrca: () => orca });
+    await ctrl.handleKey('enter');
+    const show = { ...prep, window: undefined, runId: 'run_screen', terminalState: 'released', liveness: 'exited' };
+    resolveShow({ ...show, liveness: 'alive' });
+    await new Promise(setImmediate);
+    assert.doesNotMatch(ctrl.render(200).join('\n'), /r retry/);
+    ctrl.refresh();
+    resolveShow(show);
+    await new Promise(setImmediate);
+    assert.match(ctrl.render(200).join('\n'), /r retry/);
+    assert.equal(store.readSnapshot(workflowId).steps.prep.window, 'open');
+    ctrl.refresh();
+    const oldProbe = resolveShow;
+    store.appendEvent(workflowId, { type: 'dispatched', stepId: 'prep', attempt: 2 });
+    store.writeSnapshot(workflowId, { status: 'running', steps: { prep: { ...prep, attempt: 2, dispatchId: 'ctx_new' } } });
+    ctrl.refresh();
+    oldProbe(show);
+    await new Promise(setImmediate);
+    assert.equal(ctrl.getState().snapshot.steps.prep.dispatchId, 'ctx_new');
+    assert.doesNotMatch(ctrl.render(200).join('\n'), /r retry/);
+    ctrl.dispose();
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('disposed and navigated screens ignore late control updates but still track delivery', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep: { status: 'failed', attempt: 1 } } });
+    for (const dispose of [false, true]) {
+      let finish;
+      let tracked;
+      const ctrl = createWorkflowScreenController({
+        store,
+        submitControlFn: () => new Promise((resolve) => { finish = resolve; }),
+        onControlSubmitted: (event) => { tracked = event.workflowId; },
+      });
+      await ctrl.handleKey('enter');
+      await ctrl.handleKey('char:r');
+      const pending = ctrl.handleKey('char:y');
+      if (dispose) ctrl.dispose();
+      else await ctrl.handleKey('escape');
+      const before = ctrl.getState();
+      finish({ requestId: 'req_late' });
+      await pending;
+      assert.equal(tracked, workflowId);
+      assert.equal(ctrl.getState(), before);
+    }
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('Pi p offers takeover resume confirmation for stopped coordinator and refuses without orphan request', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const workflowId = seedWorkflow(store, {
+      sessionId: 'sess_takeover_pi',
+      status: 'paused',
+      paused: true,
+      plan,
+      steps: {
+        prep: { status: 'accepted', attempt: 1, dispatchId: 'ctx_p', taskId: 't_p' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+      events: [{ type: 'run_bound', runId: 'run_screen', payload: {} }],
+    });
+
+    let takeoverCalls = 0;
+    const controller = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_takeover_pi',
+      takeoverFn: async () => {
+        takeoverCalls += 1;
+        return { previousPaused: true, status: 'paused', runId: 'run_screen' };
+      },
+    });
+    await controller.handleKey('enter');
+    await controller.handleKey('char:p');
+    assert.equal(controller.getState().view, 'confirm');
+    assert.equal(controller.getState().confirm.kind, 'resume-takeover');
+    assert.equal(takeoverCalls, 0);
+    await controller.handleKey('char:y');
+    assert.equal(takeoverCalls, 1);
+    assert.deepEqual(store.readControlRequests(workflowId).requests.map((r) => r.action), ['resume']);
+
+    const wfNoBind = seedWorkflow(store, {
+      sessionId: 'sess_takeover_pi',
+      status: 'paused',
+      paused: true,
+      plan,
+      steps: {
+        prep: { status: 'pending', attempt: 0 },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+    store.acquireOwnership(wfNoBind, { owner: 'coordinator:999999@term_dead', pid: 999999 });
+    const refusedCtrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_takeover_pi',
+    });
+    const rows = refusedCtrl.getState().workflows;
+    const idx = rows.findIndex((r) => r.workflowId === wfNoBind);
+    while (refusedCtrl.getState().listIndex !== idx) {
+      await refusedCtrl.handleKey('down');
+    }
+    await refusedCtrl.handleKey('enter');
+    await refusedCtrl.handleKey('char:p');
+    if (refusedCtrl.getState().view === 'confirm') {
+      await refusedCtrl.handleKey('char:y');
+    }
+    assert.match(refusedCtrl.getState().notice, /no bound Run/);
+    assert.equal(store.readControlRequests(wfNoBind).requests.length, 0);
+  } finally {
     temp.cleanup();
   }
 });

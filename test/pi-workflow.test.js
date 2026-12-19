@@ -590,6 +590,7 @@ test('screen retry re-watches a settled workflow and delivers the new result ver
       env: temp.env,
       home: temp.home,
       pollMs: 30,
+      orca: { workerShow: async () => ({ dispatchId: 'ctx_1', taskId: 't_1', runId: 'run_rw', liveness: 'exited', terminalState: 'released' }) },
       submitControlFn: async (args) => {
         const requestId = 'req_rw_1';
         store.appendControlRequest(args.workflowId, {
@@ -612,9 +613,9 @@ test('screen retry re-watches a settled workflow and delivers the new result ver
     await waitFor(() => capturedComponent !== null, 1000, 'screen mounted');
     capturedComponent.handleInput('\r');
     await waitFor(
-      () => capturedComponent.render(140, 24).some((line) => line.includes('task | failed')),
+      () => capturedComponent.render(140, 24).some((line) => line.includes('r retry')),
       1000,
-      'workflow view loaded',
+      'retry available after worker check',
     );
     capturedComponent.handleInput('r');
     capturedComponent.handleInput('y');
@@ -659,6 +660,151 @@ test('screen retry re-watches a settled workflow and delivers the new result ver
     assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
     assert.match(pi.messages[0].message.content, /Retry passed\./);
 
+    capturedComponent.dispose();
+    void screenPromise;
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('retry delivers version 2 once even when version 2 exists before submitControl resolves', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi();
+  const intervals = trackIntervals();
+  let capturedComponent = null;
+  const ctx = {
+    ...createFakeCtx({ sessionId: 'sess_retry_race', cwd: temp.home }),
+    ui: {
+      setStatus() {},
+      notify() {},
+      async custom(factory) {
+        return await new Promise((resolve) => {
+          capturedComponent = factory(
+            { terminal: { rows: 24 }, requestRender() {} },
+            { fg: (_color, text) => text },
+            null,
+            (value) => resolve(value),
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_retry_race', sessionFile: null },
+      },
+    });
+    store.writeResult(workflowId, {
+      status: 'failed',
+      steps: { task: { status: 'failed', verdict: 'failed', reasons: ['err'], summary: 'First.', evidence: [] } },
+      reasons: ['err'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_retry_race',
+      state: 'intent',
+      at: new Date().toISOString(),
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_retry_race',
+      state: 'delivered',
+      at: new Date().toISOString(),
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'failed',
+      runId: 'run_race',
+      coordinatorTerminal: 'term_race',
+      lastSeq: 1,
+      steps: {
+        task: {
+          status: 'failed',
+          attempt: 1,
+          dispatchId: 'ctx_r1',
+          taskId: 't_r1',
+          reason: 'err',
+          window: 'released',
+        },
+      },
+    });
+
+    createOrcaWorkflowExtension({
+      env: temp.env,
+      home: temp.home,
+      pollMs: 30,
+      orca: { workerShow: async () => ({ dispatchId: 'ctx_r1', taskId: 't_r1', runId: 'run_race', liveness: 'exited', terminalState: 'released' }) },
+      submitControlFn: async (args) => {
+        store.writeResult(workflowId, {
+          status: 'succeeded',
+          steps: { task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Fast retry v2.', evidence: ['f.js:1'] } },
+          reasons: [],
+          pendingCleanup: [],
+          deliveries: [],
+        });
+        store.writeSnapshot(workflowId, {
+          status: 'succeeded',
+          runId: 'run_race',
+          coordinatorTerminal: 'term_race_2',
+          lastSeq: 2,
+          steps: {
+            task: { status: 'accepted', attempt: 2, dispatchId: 'ctx_r2', taskId: 't_r2', reason: null },
+          },
+        });
+        const requestId = 'req_race_1';
+        store.appendControlRequest(args.workflowId, {
+          requestId,
+          action: args.action,
+          stepId: args.stepId,
+          expectedAttempt: args.expectedAttempt,
+          snapshotSeq: 1,
+          params: args.params,
+        });
+        return { requestId, snapshotSeq: 1, expectedAttempt: args.expectedAttempt };
+      },
+    })(pi);
+
+    pi.handlers.get('session_start')({ reason: 'reload' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    const screenPromise = pi.commands.get('orca-workflow').handler('', ctx);
+    await waitFor(() => capturedComponent !== null, 1000, 'screen mounted');
+    capturedComponent.handleInput('\r');
+    await waitFor(
+      () => capturedComponent.render(140, 24).some((line) => line.includes('r retry')),
+      1000,
+      'retry available after worker check',
+    );
+    capturedComponent.handleInput('r');
+    capturedComponent.handleInput('y');
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'fast retry v2 delivered');
+    const ticksAfter = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfter + 2);
+    assert.equal(pi.messages.length, 1);
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[0].message.content, /Fast retry v2\./);
     capturedComponent.dispose();
     void screenPromise;
   } finally {

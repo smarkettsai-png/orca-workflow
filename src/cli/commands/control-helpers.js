@@ -123,6 +123,9 @@ export function quoteCliArg(value) {
   if (/^[A-Za-z0-9_.:/@-]+$/.test(value)) {
     return value;
   }
+  if (/[$`!]/.test(value)) {
+    return `'${value.replaceAll("'", "'\\''")}'`;
+  }
   return JSON.stringify(value);
 }
 

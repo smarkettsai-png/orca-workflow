@@ -205,6 +205,7 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
     }),
     { env: submitterEnv },
   );
+  const observer = makeFakeOrca([], { env: submitterEnv });
   const before = snapshotRepo();
 
   try {
@@ -222,13 +223,13 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
     const workflowId = runBody.data.workflowId;
     const statusData = await pollStatusUntil(workflowId, 'succeeded', {
       cwd: workspace,
-      env: fake.env,
+      env: observer.env,
     });
     assert.equal(statusData.status, 'succeeded');
 
     const resultRes = await runCli(['result', workflowId, '--json'], {
       cwd: workspace,
-      env: fake.env,
+      env: observer.env,
     });
     assert.equal(resultRes.exitCode, 0);
     const resultBody = parseEnvelope(resultRes);
@@ -260,8 +261,9 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
       'orchestration check',
       'terminal close',
     ]);
-    assert.ok(callNames.includes('orchestration worker-show'));
-    const closeCall = calls.find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'close');
+    assert.ok(observer.readCalls().some((call) => call.argv[1] === 'worker-show'));
+    assert.equal(callNames.at(-1), 'terminal close');
+    const closeCall = calls[calls.length - 1];
     assert.deepEqual(closeCall.argv, [
       'terminal',
       'close',
@@ -274,6 +276,7 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
     ]);
     assert.deepEqual(snapshotRepo(), before);
   } finally {
+    observer.cleanup();
     fake.cleanup();
     temp.cleanup();
   }

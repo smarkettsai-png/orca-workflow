@@ -2,15 +2,21 @@ import { formatCliCommand, statusFromSnapshot } from '../cli/args.js';
 import {
   affectedDownstream,
   availableActions,
+  computeStopScope,
   controlOutcome,
   describeStep,
+  executeResume,
+  planResumeAction,
+  refreshStepForControl,
+  resultMatchesCurrentAttempt,
   submitControl,
 } from '../control/index.js';
 import { summarizeSnapshot } from './format.js';
 
 const DEFAULT_OUTPUT_MAX_BYTES = 4096;
 const ESC_CODE = 27;
-const ANSI_PATTERN = /\u001b\[[0-9;]*[A-Za-z]/g;
+const CONTROL_STRING = new RegExp('(?:\\x1b[PX\\]^_]|[\\x90\\x98\\x9d-\\x9f])[\\s\\S]*?(?:\\x07|\\x1b\\\\|\\x9c|$)', 'g');
+const CSI_PATTERN = new RegExp('(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]', 'g');
 const MISSING = '-';
 const TERMINAL_BLOCKING_STATUSES = new Set(['failed', 'skipped', 'cancelled']);
 
@@ -61,7 +67,23 @@ function charDisplayWidth(codePoint) {
 }
 
 function stripAnsi(text) {
-  return String(text ?? '').replace(ANSI_PATTERN, '');
+  return String(text ?? '')
+    .replace(CONTROL_STRING, '')
+    .replace(CSI_PATTERN, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, ' ')
+    .replace(/[^\P{Cc}\n]/gu, '');
+}
+
+function formatAgentWait(step) {
+  if (isPlainObject(step?.agentWait)) {
+    const label = step.agentWait.kind ?? step.agentWait.reason ?? step.agentWait.source ?? 'native prompt';
+    return `WAITING (${stripAnsi(label)}) — open the worker tab to respond`;
+  }
+  if (step && Object.hasOwn(step, 'agentWait') && step.agentWait === null) {
+    return 'none (observed)';
+  }
+  return 'unobserved';
 }
 
 export function visibleWidth(text) {
@@ -431,17 +453,11 @@ function buildSkipConfirm(state, stepEntry) {
 }
 
 function buildStopScope(state) {
-  const activeIds = state.steps
-    .filter((entry) =>
-      entry.status === 'dispatching' ||
-      entry.status === 'running' ||
-      entry.status === 'waiting_human' ||
-      entry.status === 'awaiting_acceptance',
-    )
-    .map((entry) => entry.id);
+  const scope = computeStopScope(state.snapshot);
   return {
     workflowId: state.workflowId,
-    activeIds,
+    stopScope: scope,
+    activeIds: scope.active.map((entry) => entry.stepId),
     allCount: state.steps.length,
   };
 }
@@ -598,7 +614,26 @@ export function handleScreenKey(state, key) {
               action: 'stop',
               stepId: null,
               expectedAttempt: null,
-              params: {},
+              params: confirm.stopScope ? { stopScope: confirm.stopScope } : {},
+            },
+          ],
+        };
+      }
+      if (confirm.kind === 'resume-takeover') {
+        return {
+          state: {
+            ...state,
+            view: state.previousView ?? 'workflow',
+            confirm: null,
+            notice: null,
+          },
+          effects: [
+            {
+              type: 'submitControl',
+              action: 'resume',
+              expectedMode: 'takeover',
+              stepId: null,
+              workflowId: state.workflowId,
             },
           ],
         };
@@ -787,6 +822,32 @@ export function handleScreenKey(state, key) {
       };
     }
     if (key === 'char:p') {
+      if (state.resumePlan?.mode === 'takeover' || state.resumePlan?.mode === 'refuse') {
+        if (state.resumePlan.mode === 'refuse') {
+          return {
+            state: {
+              ...state,
+              notice: state.resumePlan.message,
+            },
+            effects: [],
+          };
+        }
+        return {
+          state: {
+            ...state,
+            view: 'confirm',
+            previousView: 'workflow',
+            confirm: {
+              kind: 'resume-takeover',
+              workflowId: state.workflowId,
+              status: state.resumePlan.status,
+              wasPaused: state.resumePlan.wasPaused,
+            },
+            scrollOffset: 0,
+          },
+          effects: [],
+        };
+      }
       if (wfActions.includes('pause')) {
         return {
           state,
@@ -1048,8 +1109,9 @@ function buildWorkflowBody(state) {
     const stalled = formatStalled(snap);
     const reason = deriveBlockReason(entry, state.plan, state.snapshot);
     const questionTag = snap?.question && isNonEmptyString(snap.question.text) ? ' | [QUESTION]' : '';
+    const waitTag = isPlainObject(snap?.agentWait) ? ` | [${formatAgentWait(snap)}]` : '';
     lines.push(
-      `${cursor}${entry.id} | ${entry.status} | agent:${entry.agent} | att:${attempt} | elapsed:${elapsed} | act:${activity} | stalled:${stalled} | block:${reason}${questionTag}`,
+      `${cursor}${entry.id} | ${entry.status} | agent:${entry.agent} | att:${attempt} | elapsed:${elapsed} | act:${activity} | stalled:${stalled} | block:${reason}${questionTag}${waitTag}`,
     );
   }
   return lines;
@@ -1063,10 +1125,13 @@ function buildDetailsBody(state) {
   const desc = state.details;
   const snap = desc?.snapshot ?? stepEntry.snapshot ?? {};
   const result = desc?.result ?? null;
+  const taskText = desc?.task ?? stepEntry.def?.task;
   const lines = [
     `Step: ${stepEntry.id} | Status: ${isNonEmptyString(snap?.status) ? snap.status : stepEntry.status}`,
+    `Task: ${isNonEmptyString(taskText) ? taskText : MISSING}`,
     `Agent: ${desc?.agent ?? stepEntry.agent} | Access: ${desc?.access ?? stepEntry.def?.access ?? MISSING} | Accept: ${desc?.accept ?? stepEntry.def?.accept ?? MISSING}`,
-    `Attempt: ${formatAttempt(snap)} | Dispatch: ${snap?.dispatchId ?? MISSING} | Task: ${snap?.taskId ?? MISSING} | Window: ${formatWindow(snap)}`,
+    `Attempt: ${formatAttempt(snap)} | Dispatch: ${snap?.dispatchId ?? MISSING} | TaskId: ${snap?.taskId ?? MISSING} | Window: ${formatWindow(snap)}`,
+    `Agent wait: ${formatAgentWait(snap)}`,
     `Started: ${formatTimestamp(snap?.startedAt)} | Ended: ${formatTimestamp(snap?.endedAt)} | Last activity: ${formatTimestamp(snap?.lastActivityAt)} | Stalled: ${formatStalled(snap)}`,
     `Spec file: ${desc?.specFile ?? snap?.specFile ?? MISSING}`,
     `Depends on: ${Array.isArray(desc?.dependsOn) && desc.dependsOn.length > 0 ? desc.dependsOn.join(', ') : MISSING}`,
@@ -1094,13 +1159,13 @@ function buildDetailsBody(state) {
     lines.push(`Previous attempts: ${MISSING}`);
   }
 
-  const summaryText = result?.summary ?? snap?.summary;
+  const summaryText = snap?.summary ?? result?.summary;
   lines.push(`Summary: ${isNonEmptyString(summaryText) ? summaryText : MISSING}`);
 
-  const evidence = Array.isArray(result?.evidence) && result.evidence.length > 0
-    ? result.evidence
-    : Array.isArray(snap?.evidence) && snap.evidence.length > 0
-      ? snap.evidence
+  const evidence = Array.isArray(snap?.evidence) && snap.evidence.length > 0
+    ? snap.evidence
+    : Array.isArray(result?.evidence) && result.evidence.length > 0
+      ? result.evidence
       : [];
   if (evidence.length > 0) {
     lines.push('Evidence:');
@@ -1111,10 +1176,10 @@ function buildDetailsBody(state) {
     lines.push(`Evidence: ${MISSING}`);
   }
 
-  const checks = Array.isArray(result?.checks) && result.checks.length > 0
-    ? result.checks
-    : Array.isArray(snap?.checks) && snap.checks.length > 0
-      ? snap.checks
+  const checks = Array.isArray(snap?.checks) && snap.checks.length > 0
+    ? snap.checks
+    : Array.isArray(result?.checks) && result.checks.length > 0
+      ? result.checks
       : [];
   if (checks.length > 0) {
     lines.push('Checks:');
@@ -1125,6 +1190,20 @@ function buildDetailsBody(state) {
     }
   } else {
     lines.push(`Checks: ${MISSING}`);
+  }
+
+  const attachments = Array.isArray(snap?.attachments) && snap.attachments.length > 0
+    ? snap.attachments
+    : Array.isArray(result?.attachments) && result.attachments.length > 0
+      ? result.attachments
+      : [];
+  if (attachments.length > 0) {
+    lines.push('Attachments:');
+    for (const att of attachments) {
+      lines.push(`  - ${typeof att === 'string' ? att : JSON.stringify(att)}`);
+    }
+  } else {
+    lines.push(`Attachments: ${MISSING}`);
   }
 
   lines.push('Timeline:');
@@ -1154,7 +1233,7 @@ function buildOutputBody(state) {
     lines.push('(empty output)');
     return lines;
   }
-  for (const line of state.outputText.split(/\r?\n/)) {
+  for (const line of stripAnsi(state.outputText).split('\n')) {
     lines.push(line);
   }
   return lines;
@@ -1205,6 +1284,14 @@ function buildConfirmBody(state) {
       'Press y to STOP now, n or Esc to cancel.',
     ];
   }
+  if (confirm.kind === 'resume-takeover') {
+    return [
+      `Resume workflow via takeover: ${confirm.workflowId}`,
+      `Previous status: ${confirm.status ?? MISSING}${confirm.wasPaused ? ' (paused)' : ''}`,
+      'The previous coordinator is stopped; confirming will start a takeover coordinator.',
+      'Press y to start takeover, n or Esc to cancel.',
+    ];
+  }
   return [];
 }
 
@@ -1217,7 +1304,9 @@ function buildKeyHints(state) {
     const wfActions = getCurrentWorkflowActions(state);
     const stepActions = getCurrentStepActions(state, stepEntry);
     const parts = ['Up/Down move', 'Enter details', 'c output', 'o focus'];
-    if (wfActions.includes('pause')) {
+    if (state.resumePlan?.mode === 'takeover') {
+      parts.push('p resume (takeover)');
+    } else if (wfActions.includes('pause')) {
       parts.push('p pause');
     } else if (wfActions.includes('resume')) {
       parts.push('p resume');
@@ -1390,9 +1479,10 @@ export function parseTerminalKey(data, keybindings = null) {
   return null;
 }
 
-function formatSavedResultLines(result, workflowId) {
+function formatSavedResultLines({ latestResult: result, workflowId, snapshot }) {
   const lines = [];
-  if (result === null) {
+  if (!result || !Object.entries(result.steps ?? {}).every(([id, entry]) =>
+    resultMatchesCurrentAttempt(entry, snapshot?.steps?.[id]))) {
     lines.push(`Saved result: ${MISSING}`);
     lines.push(`Query: ${formatCliCommand(`result ${workflowId} --json`)}`);
     return lines;
@@ -1419,6 +1509,7 @@ export function createWorkflowScreenController({
   submitControlFn = submitControl,
   onControlSubmitted = null,
   onChange = () => {},
+  takeoverFn,
   onClose = () => {},
   now = () => Date.now(),
 } = {}) {
@@ -1430,6 +1521,34 @@ export function createWorkflowScreenController({
   let closed = false;
   let lastSnapshotKey = null;
   let lastDetailsKey = null;
+  let viewVersion = 0;
+  let operation = 0;
+  let probing = null;
+
+  function selectedIdentity(snapshot = state.snapshot) {
+    const id = getSelectedStepEntry(state)?.id;
+    const step = snapshot?.steps?.[id];
+    return JSON.stringify([state.workflowId, id, step?.attempt, step?.dispatchId]);
+  }
+
+  async function refreshRetry() {
+    if (closed || (state.view !== 'workflow' && state.view !== 'details')) return;
+    const step = getSelectedStepEntry(state);
+    if (step?.status !== 'failed' || !step.snapshot?.dispatchId) return;
+    const snapshot = state.snapshot;
+    if (probing === snapshot) return;
+    probing = snapshot;
+    const version = viewVersion;
+    const refreshed = await refreshStepForControl(snapshot, step.id, { env, orca: safeRead(getOrca) });
+    if (probing === snapshot) probing = null;
+    if (closed || version !== viewVersion || snapshot !== state.snapshot) return;
+    const updated = refreshed.steps[step.id];
+    if (updated.window === step.snapshot.window && updated.ended === step.snapshot.ended &&
+        updated.liveness === step.snapshot.liveness) return;
+    state = { ...state, snapshot: refreshed, steps: orderSteps(state.plan, refreshed) };
+    if (state.view === 'details') refreshDetailsData(state.workflowId, step.id, { force: true });
+    emit();
+  }
 
   function emit() {
     if (!closed) {
@@ -1468,12 +1587,19 @@ export function createWorkflowScreenController({
     const snapshot = safeRead(() => store.readSnapshot(workflowId), null);
     const seq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : null;
     const key = seq === null ? null : `${workflowId}:${seq}`;
-    if (!force && state.workflowId === workflowId && key !== null && key === lastSnapshotKey) {
-      const pendingChanged = refreshPendingControl();
-      return { changed: false, pendingChanged };
+    const resumePlan = planResumeAction({ store, workflowId, snapshot });
+    if (!force && state.workflowId === workflowId && key !== null && key === lastSnapshotKey &&
+        selectedIdentity(snapshot) === selectedIdentity()) {
+      const changed = state.resumePlan?.mode !== resumePlan.mode;
+      if (changed) state = { ...state, resumePlan };
+      return { changed, pendingChanged: refreshPendingControl() };
     }
+    const previousIdentity = selectedIdentity();
     const plan = safeRead(() => store.readPlan(workflowId), null);
     const latestResult = safeRead(() => store.readLatestResult(workflowId), null);
+    for (const [id, step] of Object.entries(snapshot?.steps ?? {})) {
+      if (step?.status === 'failed' && step.dispatchId) snapshot.steps[id] = { ...step, ended: false };
+    }
     const steps = orderSteps(plan, snapshot);
     const shownAttemptByStep = state.workflowId === workflowId ? { ...state.shownAttemptByStep } : {};
     if (state.view === 'workflow' || state.view === 'list' || state.workflowId !== workflowId) {
@@ -1491,11 +1617,26 @@ export function createWorkflowScreenController({
       plan,
       snapshot,
       latestResult,
+      resumePlan,
       steps,
       stepIndex: steps.length === 0 ? 0 : Math.min(state.stepIndex, steps.length - 1),
       shownAttemptByStep,
       nowMs: now(),
     };
+    if (previousIdentity !== selectedIdentity()) {
+      lastDetailsKey = null;
+      viewVersion++;
+      if (state.view === 'output' || state.view === 'focus') {
+        state = {
+          ...state,
+          view: state.previousView ?? 'workflow',
+          outputText: null,
+          outputError: null,
+          focusInfo: null,
+          notice: 'Attempt changed. Open the current worker again.',
+        };
+      }
+    }
     const pendingChanged = refreshPendingControl();
     return { changed: true, pendingChanged };
   }
@@ -1506,7 +1647,7 @@ export function createWorkflowScreenController({
     if (!force && key !== null && key === lastDetailsKey) {
       return false;
     }
-    const details = safeRead(() => describeStep({ store, workflowId, stepId }), null);
+    const details = safeRead(() => describeStep({ store, workflowId, stepId, snapshot: state.snapshot }), null);
     const eventsResult = safeRead(() => store.readEvents(workflowId), { events: [] });
     const events = Array.isArray(eventsResult?.events)
       ? eventsResult.events.filter((evt) => evt?.stepId === stepId)
@@ -1549,6 +1690,9 @@ export function createWorkflowScreenController({
       emit();
       return;
     }
+    const version = viewVersion;
+    const ticket = ++operation;
+    const current = () => !closed && version === viewVersion && ticket === operation;
     if (effect.type === 'submitControl') {
       const currentStatus = statusFromSnapshot(state.snapshot);
       const isSettledRetry =
@@ -1560,38 +1704,41 @@ export function createWorkflowScreenController({
       };
       emit();
       try {
-        const res = await submitControlFn({
-          store,
+        const args = { store, workflowId: effect.workflowId, env, home };
+        const afterVersion = effect.action === 'retry' ? store.readLatestResult(effect.workflowId)?.version ?? 0 : null;
+        const res = effect.action === 'resume'
+          ? await executeResume({ ...args, expectedMode: effect.expectedMode ?? 'control', takeoverFn, submitControlFn })
+          : await submitControlFn({
+              ...args,
+              action: effect.action,
+              stepId: effect.stepId,
+              expectedAttempt: effect.stepId === null ? undefined : effect.expectedAttempt,
+              params: effect.params ?? {},
+              orca: effect.action === 'retry' ? safeRead(getOrca) : null,
+            });
+        onControlSubmitted?.({
           workflowId: effect.workflowId,
           action: effect.action,
           stepId: effect.stepId,
-          expectedAttempt: effect.stepId === null ? undefined : effect.expectedAttempt,
-          params: effect.params ?? {},
-          env,
-          home,
+          afterVersion,
+          res,
         });
+        if (!current()) return;
         state = {
           ...state,
-          pendingControl: {
+          pendingControl: res.requestId ? {
             requestId: res.requestId,
             action: effect.action,
             stepId: effect.stepId,
             expectedAttempt: res.expectedAttempt,
             state: 'sent',
             reason: null,
-          },
-          notice: null,
+          } : null,
+          notice: res.requestId ? null : 'Coordinator resumed.',
         };
         refreshPendingControl();
-        if (typeof onControlSubmitted === 'function') {
-          onControlSubmitted({
-            workflowId: effect.workflowId,
-            action: effect.action,
-            stepId: effect.stepId,
-            res,
-          });
-        }
       } catch (error) {
+        if (!current()) return;
         const message = error instanceof Error ? error.message : String(error);
         state = {
           ...state,
@@ -1636,6 +1783,7 @@ export function createWorkflowScreenController({
       }
       try {
         const res = await orca.workerRead({ dispatchId, maxBytes: DEFAULT_OUTPUT_MAX_BYTES });
+        if (!current()) return;
         state = {
           ...state,
           outputTabName: tabName,
@@ -1643,6 +1791,7 @@ export function createWorkflowScreenController({
           outputError: null,
         };
       } catch (error) {
+        if (!current()) return;
         const message = error instanceof Error ? error.message : String(error);
         state = {
           ...state,
@@ -1657,21 +1806,9 @@ export function createWorkflowScreenController({
     if (effect.type === 'terminalSwitch') {
       const step = effect.stepEntry?.snapshot ?? null;
       const stepId = effect.stepEntry?.id ?? MISSING;
-      const terminal = isNonEmptyString(step?.terminal)
-        ? step.terminal
-        : isNonEmptyString(state.details?.snapshot?.terminal) && state.details?.id === stepId
-          ? state.details.snapshot.terminal
-          : null;
-      const effectiveStep = terminal && !isNonEmptyString(step?.terminal)
-        ? { ...(step ?? {}), terminal }
-        : step;
-      const tabName = formatTabName({
-        workflowId: effect.workflowId,
-        stepId,
-        step: effectiveStep,
-      });
-      if (effectiveStep?.window === 'recycled') {
-        const result = safeRead(() => store.readLatestResult(effect.workflowId), null);
+      const terminal = step?.terminal;
+      const tabName = formatTabName({ workflowId: effect.workflowId, stepId, step });
+      if (step?.window === 'recycled') {
         state = {
           ...state,
           focusInfo: {
@@ -1679,7 +1816,7 @@ export function createWorkflowScreenController({
             tabName,
             lines: [
               `Window recycled for tab: ${tabName}`,
-              ...formatSavedResultLines(result, effect.workflowId),
+              ...formatSavedResultLines(state),
             ],
           },
         };
@@ -1694,18 +1831,17 @@ export function createWorkflowScreenController({
         const reason = !isNonEmptyString(terminal)
           ? 'Terminal handle is not available for this step.'
           : 'terminalSwitch is unavailable in this Orca client.';
-        const result = safeRead(() => store.readLatestResult(effect.workflowId), null);
         state = {
           ...state,
           focusInfo: {
             switched: false,
             tabName,
             lines: [
-              `${reason}`,
+              reason,
               `Tab: ${tabName}`,
               `Alternatives: press c for recent output, or check saved result below.`,
               cliFallback,
-              ...formatSavedResultLines(result, effect.workflowId),
+              ...formatSavedResultLines(state),
             ],
           },
         };
@@ -1714,6 +1850,7 @@ export function createWorkflowScreenController({
       }
       try {
         await orca.terminalSwitch({ terminal });
+        if (!current()) return;
         state = {
           ...state,
           focusInfo: {
@@ -1723,8 +1860,8 @@ export function createWorkflowScreenController({
           },
         };
       } catch (error) {
+        if (!current()) return;
         const message = error instanceof Error ? error.message : String(error);
-        const result = safeRead(() => store.readLatestResult(effect.workflowId), null);
         state = {
           ...state,
           focusInfo: {
@@ -1735,7 +1872,7 @@ export function createWorkflowScreenController({
               `Tab: ${tabName}`,
               `Alternatives: press c for recent output, or check saved result below.`,
               cliFallback,
-              ...formatSavedResultLines(result, effect.workflowId),
+              ...formatSavedResultLines(state),
             ],
           },
         };
@@ -1752,12 +1889,20 @@ export function createWorkflowScreenController({
       return renderScreenLines(state, { width, height });
     },
     async handleKey(key) {
+      if (closed) return;
+      if (key === 'char:p' && state.view === 'workflow') refreshWorkflowData(state.workflowId);
       const next = handleScreenKey(state, key);
+      const navigated = next.state.view !== state.view || next.state.stepIndex !== state.stepIndex;
+      if (navigated) {
+        viewVersion++;
+        probing = null;
+      }
       state = next.state;
       emit();
       for (const effect of next.effects) {
         await runEffect(effect);
       }
+      if (navigated) void refreshRetry();
     },
     refresh() {
       if (closed) {
@@ -1783,6 +1928,7 @@ export function createWorkflowScreenController({
           }
         }
         shouldEmit = changed || pendingChanged || detailsChanged;
+        void refreshRetry();
       }
       if (shouldEmit) {
         emit();
