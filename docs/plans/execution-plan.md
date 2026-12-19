@@ -116,7 +116,7 @@ Pi 使用者希望把一組工作交給指定的 CLI 工作者，繼續使用原
 
 ## Further Notes
 
-**既有證據與查證方式**。本機已知版本為 Orca 1.4.313、AGY 1.6.1、Node.js 24.19.0、Pi 1.10.0。已驗證 `orca orchestration worker-start --environment local --worktree current --agent antigravity --spec-file <path> --json` 可派工，協調者經 `orca orchestration check` 收到 `worker_done`。這條命令僅記錄既有探測，正式派工須另核對專屬 Run 與終端。SPEC §8.1 L305–312 的 Windows 單步探測顯示獨立終端 `agentIdentity=null`、主 Run 未變、Node 結束碼 0、工作者約兩分鐘後回收。原生提示恢復來自另一次 Pi 協調者實驗，另有 `identity_unproven` 造成視窗保留。以上均不計入產品驗收。
+**既有證據與查證方式**。本機基準探測版本為 Orca 1.4.313、AGY 1.6.1、Node.js 24.19.0、Pi 1.10.0。後續 Windows 隔離重試使用 Orca 1.4.314，該版本差異只代表重測環境更新，不改變 Phase 1 或 Phase 3 的正式驗收判定。已驗證 `orca orchestration worker-start --environment local --worktree current --agent antigravity --spec-file <path> --json` 可派工，協調者經 `orca orchestration check` 收到 `worker_done`。這條命令僅記錄既有探測，正式派工須另核對專屬 Run 與終端。SPEC §8.1 L305–312 的 Windows 單步探測顯示獨立終端 `agentIdentity=null`、主 Run 未變、Node 結束碼 0、工作者約兩分鐘後回收。原生提示恢復來自另一次 Pi 協調者實驗，另有 `identity_unproven` 造成視窗保留。以上均不計入產品驗收。
 
 Phase 1 執行 `orca skills get orchestration` 查閱協調規則，執行 `orca orchestration worker-start --help`、`orca orchestration check --help`、`orca orchestration worker-release --help` 核對派工、收件及釋放參數，再用 `orca agent installed --environment local --worktree current --json` 與 `orca agent hooks status --environment local --json` 查當前工作區可用代理及 Hook。Claude Code 入口依 [Claude Code 官方 Skill 文件](https://code.claude.com/docs/en/skills) 核對工具與權限（SPEC §10 L350–364）。
 

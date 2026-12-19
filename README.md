@@ -4,7 +4,7 @@
 
 - 不需安裝任何 npm 套件，只要 Node.js。
 - 主要工作者是 AGY（`antigravity`）；Copilot CLI（`copilot`）為實驗性支援。
-- 主要宿主是 Pi，有完整支援；Claude Code 可使用共用 Skill 和 CLI，正式驗收仍列在 Phase 4。
+- 主要宿主是 Pi，整合功能已實作；正式雙平台 P01–P11 驗收完成前，不宣稱完整平台支援。Claude Code 可使用共用 Skill 和 CLI，正式驗收仍列在 Phase 4。
 
 ## 能做到什麼
 
