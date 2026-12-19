@@ -150,6 +150,44 @@ async function waitFor(predicate, timeoutMs, description) {
   throw new Error(`Timed out waiting for: ${description}`);
 }
 
+function trackIntervals() {
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const entries = [];
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const entry = { count: 0 };
+    const wrapped = () => {
+      fn();
+      entry.count += 1;
+    };
+    const handle = realSetInterval(wrapped, ms, ...args);
+    entry.handle = handle;
+    entries.push(entry);
+    return handle;
+  };
+  globalThis.clearInterval = (handle) => realClearInterval(handle);
+  return {
+    async waitTicks(index, minTicks, timeoutMs = 5000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const entry = entries[index];
+        if (entry && entry.count >= minTicks) {
+          return;
+        }
+        await sleep(10);
+      }
+      throw new Error(`Timed out waiting for ${minTicks} poll ticks on timer ${index}`);
+    },
+    currentCount(index) {
+      return entries[index]?.count ?? 0;
+    },
+    restore() {
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
+    },
+  };
+}
+
 function seedSettledWorkflow(store, { sessionId, status = 'succeeded' }) {
   const workflowId = newWorkflowId();
   store.initWorkflow(workflowId, {
@@ -236,6 +274,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     cwd: workspace,
   });
 
+  const intervals = trackIntervals();
   try {
     createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 50 })(pi1);
     pi1.handlers.get('session_start')({ reason: 'startup' }, ctx1);
@@ -263,8 +302,23 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
       sessionFile: '/tmp/sess_happy.jsonl',
     });
 
+    const statusKey = `orca-workflow:${workflowId}`;
     await waitFor(() => pi1.messages.length === 1, 20000, 'single followUp delivery');
-    await sleep(150);
+    await waitFor(
+      () => store.readDeliveryReceipts(workflowId).receipts.length === 2,
+      5000,
+      'delivery receipts persisted',
+    );
+    await waitFor(
+      () => {
+        const list = ctx1.statuses.filter((entry) => entry.key === statusKey);
+        return list.length > 0 && list[list.length - 1].text === undefined;
+      },
+      5000,
+      'status cleared',
+    );
+    const ticksAfterDelivery = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterDelivery + 2);
 
     assert.equal(pi1.messages.length, 1);
     const delivered = pi1.messages[0];
@@ -280,7 +334,6 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
       new RegExp(`Full result: ${CLI.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} result ${workflowId} --json$`),
     );
 
-    const statusKey = `orca-workflow:${workflowId}`;
     const updates = ctx1.statuses.filter((entry) => entry.key === statusKey);
     assert.ok(updates.some((entry) => typeof entry.text === 'string' && entry.text.includes('完成')));
     assert.equal(updates[updates.length - 1].text, undefined);
@@ -300,7 +353,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
 
     createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 50 })(pi2);
     pi2.handlers.get('session_start')({ reason: 'reload' }, ctx2);
-    await sleep(180);
+    await intervals.waitTicks(1, 3);
     pi2.handlers.get('session_shutdown')({}, ctx2);
 
     assert.equal(pi2.messages.length, 0);
@@ -309,6 +362,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
   } finally {
     pi1.handlers.get('session_shutdown')?.({}, ctx1);
     pi2.handlers.get('session_shutdown')?.({}, ctx2);
+    intervals.restore();
     fake.cleanup();
     temp.cleanup();
   }
@@ -324,6 +378,7 @@ test('intent receipt without delivered does not send and notifies once with retr
     cwd: temp.home,
   });
 
+  const intervals = trackIntervals();
   try {
     const workflowId = seedSettledWorkflow(store, { sessionId: 'sess_unconfirmed' });
     store.appendDeliveryReceipt(workflowId, {
@@ -336,7 +391,9 @@ test('intent receipt without delivered does not send and notifies once with retr
 
     createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 40 })(pi);
     pi.handlers.get('session_start')({ reason: 'resume' }, ctx);
-    await sleep(180);
+    await waitFor(() => ctx.notices.length === 1, 5000, 'unconfirmed delivery notice');
+    const ticks = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticks + 2);
 
     assert.equal(pi.messages.length, 0);
     assert.equal(ctx.notices.length, 1);
@@ -347,6 +404,7 @@ test('intent receipt without delivered does not send and notifies once with retr
     );
   } finally {
     pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     temp.cleanup();
   }
 });
@@ -361,12 +419,15 @@ test('workflow already settled at session_start and never delivered does not sen
     cwd: temp.home,
   });
 
+  const intervals = trackIntervals();
   try {
     const workflowId = seedSettledWorkflow(store, { sessionId: 'sess_missed', status: 'failed' });
 
     createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 40 })(pi);
     pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
-    await sleep(180);
+    await waitFor(() => ctx.notices.length === 1, 5000, 'settled notice on startup');
+    const ticks = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticks + 2);
 
     assert.equal(pi.messages.length, 0);
     assert.equal(ctx.notices.length, 1);
@@ -378,6 +439,7 @@ test('workflow already settled at session_start and never delivered does not sen
     assert.deepEqual(store.readDeliveryReceipts(workflowId).receipts, []);
   } finally {
     pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     temp.cleanup();
   }
 });
@@ -392,6 +454,7 @@ test('workflow from another session produces no setStatus and no send', async ()
     cwd: temp.home,
   });
 
+  const intervals = trackIntervals();
   try {
     const workflowId = newWorkflowId();
     store.initWorkflow(workflowId, {
@@ -415,13 +478,14 @@ test('workflow from another session produces no setStatus and no send', async ()
 
     createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 40 })(pi);
     pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
-    await sleep(180);
+    await intervals.waitTicks(0, 3);
 
     assert.equal(ctx.statuses.length, 0);
     assert.equal(pi.messages.length, 0);
     assert.equal(ctx.notices.length, 0);
   } finally {
     pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     temp.cleanup();
   }
 });

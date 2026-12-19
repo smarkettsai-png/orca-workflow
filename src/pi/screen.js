@@ -521,7 +521,12 @@ export function handleScreenKey(state, key) {
           effects: [],
         };
       }
-      const params = input.action === 'reject' ? { reason: trimmed } : { text: trimmed };
+      const params =
+        input.action === 'reject'
+          ? { reason: trimmed }
+          : isNonEmptyString(input.messageId)
+            ? { messageId: input.messageId, text: trimmed }
+            : { text: trimmed };
       return {
         state: {
           ...state,
@@ -923,6 +928,11 @@ export function handleScreenKey(state, key) {
       };
     }
     if (key === 'char:q' && stepActions.includes('reply')) {
+      const shownMessageId = isNonEmptyString(state.details?.snapshot?.question?.messageId)
+        ? state.details.snapshot.question.messageId
+        : isNonEmptyString(stepEntry.snapshot?.question?.messageId)
+          ? stepEntry.snapshot.question.messageId
+          : null;
       return {
         state: {
           ...state,
@@ -932,6 +942,7 @@ export function handleScreenKey(state, key) {
             action: 'reply',
             stepId: stepEntry.id,
             expectedAttempt: shownAttempt,
+            messageId: shownMessageId,
             prompt: `Reply to ${stepEntry.id}: `,
             value: '',
             error: null,
@@ -1403,6 +1414,10 @@ export function createWorkflowScreenController({
   store,
   sessionId = null,
   getOrca = () => null,
+  env = process.env,
+  home = undefined,
+  submitControlFn = submitControl,
+  onControlSubmitted = null,
   onChange = () => {},
   onClose = () => {},
   now = () => Date.now(),
@@ -1413,6 +1428,8 @@ export function createWorkflowScreenController({
     nowMs: now(),
   });
   let closed = false;
+  let lastSnapshotKey = null;
+  let lastDetailsKey = null;
 
   function emit() {
     if (!closed) {
@@ -1422,7 +1439,7 @@ export function createWorkflowScreenController({
 
   function refreshPendingControl() {
     if (!state.pendingControl || !state.workflowId || state.pendingControl.state !== 'sent') {
-      return;
+      return false;
     }
     try {
       const outcome = controlOutcome({
@@ -1439,19 +1456,27 @@ export function createWorkflowScreenController({
             reason: outcome.reason ?? null,
           },
         };
+        return true;
       }
     } catch {
-      return;
+      return false;
     }
+    return false;
   }
 
-  function refreshWorkflowData(workflowId) {
-    const plan = safeRead(() => store.readPlan(workflowId), null);
+  function refreshWorkflowData(workflowId, { force = false } = {}) {
     const snapshot = safeRead(() => store.readSnapshot(workflowId), null);
+    const seq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : null;
+    const key = seq === null ? null : `${workflowId}:${seq}`;
+    if (!force && state.workflowId === workflowId && key !== null && key === lastSnapshotKey) {
+      const pendingChanged = refreshPendingControl();
+      return { changed: false, pendingChanged };
+    }
+    const plan = safeRead(() => store.readPlan(workflowId), null);
     const latestResult = safeRead(() => store.readLatestResult(workflowId), null);
     const steps = orderSteps(plan, snapshot);
-    const shownAttemptByStep = { ...state.shownAttemptByStep };
-    if (state.view === 'workflow' || state.view === 'list') {
+    const shownAttemptByStep = state.workflowId === workflowId ? { ...state.shownAttemptByStep } : {};
+    if (state.view === 'workflow' || state.view === 'list' || state.workflowId !== workflowId) {
       for (const entry of steps) {
         const attempt = entry.snapshot?.attempt;
         if (typeof attempt === 'number' && Number.isInteger(attempt) && attempt >= 0) {
@@ -1459,6 +1484,7 @@ export function createWorkflowScreenController({
         }
       }
     }
+    lastSnapshotKey = key;
     state = {
       ...state,
       workflowId,
@@ -1470,21 +1496,29 @@ export function createWorkflowScreenController({
       shownAttemptByStep,
       nowMs: now(),
     };
-    refreshPendingControl();
+    const pendingChanged = refreshPendingControl();
+    return { changed: true, pendingChanged };
   }
 
-  function refreshDetailsData(workflowId, stepId) {
+  function refreshDetailsData(workflowId, stepId, { force = false } = {}) {
+    const seq = typeof state.snapshot?.lastSeq === 'number' ? state.snapshot.lastSeq : null;
+    const key = seq === null ? null : `${workflowId}:${stepId}:${seq}`;
+    if (!force && key !== null && key === lastDetailsKey) {
+      return false;
+    }
     const details = safeRead(() => describeStep({ store, workflowId, stepId }), null);
     const eventsResult = safeRead(() => store.readEvents(workflowId), { events: [] });
     const events = Array.isArray(eventsResult?.events)
       ? eventsResult.events.filter((evt) => evt?.stepId === stepId)
       : [];
+    lastDetailsKey = key;
     state = {
       ...state,
       details,
       events,
       nowMs: now(),
     };
+    return true;
   }
 
   async function runEffect(effect) {
@@ -1505,25 +1539,36 @@ export function createWorkflowScreenController({
       return;
     }
     if (effect.type === 'loadWorkflow') {
-      refreshWorkflowData(effect.workflowId);
+      refreshWorkflowData(effect.workflowId, { force: true });
       emit();
       return;
     }
     if (effect.type === 'loadDetails') {
-      refreshWorkflowData(effect.workflowId);
-      refreshDetailsData(effect.workflowId, effect.stepId);
+      refreshWorkflowData(effect.workflowId, { force: true });
+      refreshDetailsData(effect.workflowId, effect.stepId, { force: true });
       emit();
       return;
     }
     if (effect.type === 'submitControl') {
+      const currentStatus = statusFromSnapshot(state.snapshot);
+      const isSettledRetry =
+        effect.action === 'retry' &&
+        (currentStatus === 'succeeded' || currentStatus === 'failed' || currentStatus === 'cancelled');
+      state = {
+        ...state,
+        notice: isSettledRetry ? 'retry: starting coordinator...' : `${effect.action}: sending request...`,
+      };
+      emit();
       try {
-        const res = submitControl({
+        const res = await submitControlFn({
           store,
           workflowId: effect.workflowId,
           action: effect.action,
           stepId: effect.stepId,
           expectedAttempt: effect.stepId === null ? undefined : effect.expectedAttempt,
           params: effect.params ?? {},
+          env,
+          home,
         });
         state = {
           ...state,
@@ -1538,6 +1583,14 @@ export function createWorkflowScreenController({
           notice: null,
         };
         refreshPendingControl();
+        if (typeof onControlSubmitted === 'function') {
+          onControlSubmitted({
+            workflowId: effect.workflowId,
+            action: effect.action,
+            stepId: effect.stepId,
+            res,
+          });
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         state = {
@@ -1545,7 +1598,7 @@ export function createWorkflowScreenController({
           notice: `${effect.action} rejected: ${message}`,
         };
       }
-      refreshWorkflowData(effect.workflowId);
+      refreshWorkflowData(effect.workflowId, { force: true });
       emit();
       return;
     }
@@ -1604,12 +1657,20 @@ export function createWorkflowScreenController({
     if (effect.type === 'terminalSwitch') {
       const step = effect.stepEntry?.snapshot ?? null;
       const stepId = effect.stepEntry?.id ?? MISSING;
+      const terminal = isNonEmptyString(step?.terminal)
+        ? step.terminal
+        : isNonEmptyString(state.details?.snapshot?.terminal) && state.details?.id === stepId
+          ? state.details.snapshot.terminal
+          : null;
+      const effectiveStep = terminal && !isNonEmptyString(step?.terminal)
+        ? { ...(step ?? {}), terminal }
+        : step;
       const tabName = formatTabName({
         workflowId: effect.workflowId,
         stepId,
-        step,
+        step: effectiveStep,
       });
-      if (step?.window === 'recycled') {
+      if (effectiveStep?.window === 'recycled') {
         const result = safeRead(() => store.readLatestResult(effect.workflowId), null);
         state = {
           ...state,
@@ -1625,7 +1686,6 @@ export function createWorkflowScreenController({
         emit();
         return;
       }
-      const terminal = step?.terminal;
       const cliFallback = isNonEmptyString(terminal)
         ? `CLI: orca terminal switch --terminal ${terminal}`
         : `CLI: ${formatCliCommand(`inspect ${effect.workflowId} ${stepId} --json`)}`;
@@ -1703,24 +1763,30 @@ export function createWorkflowScreenController({
       if (closed) {
         return;
       }
-      state = { ...state, nowMs: now() };
+      let shouldEmit = false;
       if (state.view === 'list') {
         const workflows = loadListRows(store, sessionId);
         state = {
           ...state,
           workflows,
           listIndex: workflows.length === 0 ? 0 : Math.min(state.listIndex, workflows.length - 1),
+          nowMs: now(),
         };
+        shouldEmit = true;
       } else if (state.workflowId) {
-        refreshWorkflowData(state.workflowId);
-        if (state.view === 'details') {
+        const { changed, pendingChanged } = refreshWorkflowData(state.workflowId);
+        let detailsChanged = false;
+        if (state.view === 'details' && changed) {
           const stepEntry = getSelectedStepEntry(state);
           if (stepEntry) {
-            refreshDetailsData(state.workflowId, stepEntry.id);
+            detailsChanged = refreshDetailsData(state.workflowId, stepEntry.id);
           }
         }
+        shouldEmit = changed || pendingChanged || detailsChanged;
       }
-      emit();
+      if (shouldEmit) {
+        emit();
+      }
     },
     dispose() {
       closed = true;
@@ -1733,6 +1799,10 @@ export async function openWorkflowScreen({
   store,
   sessionId = null,
   getOrca = () => null,
+  env = process.env,
+  home = undefined,
+  submitControlFn = submitControl,
+  onControlSubmitted = null,
   refreshMs = 500,
 }) {
   if (ctx?.mode !== 'tui' || typeof ctx?.ui?.custom !== 'function') {
@@ -1745,30 +1815,45 @@ export async function openWorkflowScreen({
 
   await ctx.ui.custom((tui, _theme, keybindings, done) => {
     let focused = true;
+    let finished = false;
     let refreshTimer = null;
 
-    function finish() {
+    function finish(invokeDone) {
+      if (finished) {
+        return;
+      }
+      finished = true;
       focused = false;
       if (refreshTimer !== null) {
         clearInterval(refreshTimer);
         refreshTimer = null;
       }
       controller.dispose();
-      done(undefined);
+      if (invokeDone) {
+        done(undefined);
+      }
     }
 
     const controller = createWorkflowScreenController({
       store,
       sessionId,
       getOrca,
+      env,
+      home,
+      submitControlFn,
+      onControlSubmitted,
       onChange() {
         tui?.requestRender?.();
       },
-      onClose: finish,
+      onClose() {
+        finish(true);
+      },
     });
 
     refreshTimer = setInterval(() => {
-      controller.refresh();
+      if (!finished) {
+        controller.refresh();
+      }
     }, refreshMs);
     if (typeof refreshTimer.unref === 'function') {
       refreshTimer.unref();
@@ -1794,6 +1879,9 @@ export async function openWorkflowScreen({
         }
       },
       invalidate() {},
+      dispose() {
+        finish(false);
+      },
     };
   });
 }
