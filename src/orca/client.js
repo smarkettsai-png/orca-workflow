@@ -498,6 +498,9 @@ export function createOrcaClient(options = {}) {
       if (worktree === 'new-child' && name === null) {
         throw invalidArg('name is required when worktree is "new-child".');
       }
+      if (worktree === 'current' && name !== null) {
+        throw invalidArg('name applies only when worktree is "new-child".');
+      }
       const run = validateOptionalIdentifier(params.run, 'run');
       if (params.keepOpen !== undefined && typeof params.keepOpen !== 'boolean') {
         throw invalidArg('keepOpen must be a boolean.');

@@ -294,7 +294,6 @@ export async function runCoordinator({
     const specContent = buildWorkSpec(step, [], { workflowId, attempt });
     writeFileAtomic(specPath, specContent);
 
-    const workerName = `${workflowId}-${step.id}`;
     stepStatus = 'dispatching';
     store.appendEvent(workflowId, {
       type: 'dispatch_intent',
@@ -302,7 +301,7 @@ export async function runCoordinator({
       stepId: step.id,
       attempt,
       agent: step.agent,
-      payload: { specFile: specPath, name: workerName },
+      payload: { specFile: specPath },
     });
 
     let started;
@@ -312,7 +311,6 @@ export async function runCoordinator({
         agent: step.agent,
         specFile: specPath,
         run: runId,
-        name: workerName,
       });
     } catch (error) {
       stepReason = error.message;

@@ -863,6 +863,16 @@ test('client validates arguments before spawning Orca', async () => {
     await assert.rejects(
       () =>
         client.workerStart({
+          agent: 'antigravity',
+          specFile: 'spec.md',
+          worktree: 'current',
+          name: 'step-a',
+        }),
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () =>
+        client.workerStart({
           agent: '-bad-agent',
           specFile: 'spec.md',
           worktree: 'current',

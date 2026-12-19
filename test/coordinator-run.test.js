@@ -245,6 +245,8 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
     const startArgv = calls[4];
     const checkArgv = calls[5];
     assert.equal(getArgValue(startArgv, '--run'), 'run_coord_1');
+    assert.equal(getArgValue(startArgv, '--worktree'), 'current');
+    assert.equal(startArgv.includes('--name'), false);
     const specFile = getArgValue(startArgv, '--spec-file');
     assert.ok(specFile && fs.existsSync(specFile));
     assert.match(fs.readFileSync(specFile, 'utf8'), /Read README and summarize\./);
