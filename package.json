@@ -10,5 +10,10 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/orca-workflow.js"
+    ]
   }
 }
