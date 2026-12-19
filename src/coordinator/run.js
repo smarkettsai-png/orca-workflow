@@ -2,17 +2,28 @@ import path from 'node:path';
 import { validateReport } from '../accept/index.js';
 import { OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
-import { buildWorkSpec } from '../scheduler/index.js';
+import { checkWritePaths, findWriteConflicts } from '../plan/index.js';
+import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
 import { createStore } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
+const CONTROL_POLL_INTERVAL_MS = 50;
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 const CLOSED_TERMINAL_ACTION = 'closed_agent_terminal';
+const ACTIVE_STEP_STATUSES = new Set(['dispatching', 'running', 'waiting_human']);
+const SKIP_DIRECT_STATUSES = new Set(['pending', 'awaiting_acceptance', 'failed']);
+const UNSUPPORTED_YET_ACTIONS = new Set(['retry', 'reply']);
 
 function normalizeHandle(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 function parseReport(body) {
@@ -39,8 +50,29 @@ function parseReport(body) {
   }
 }
 
-function buildPendingCleanup(dispatchId, hint) {
-  return [{ dispatchId, hint }];
+function buildCleanupEntry(dispatchId) {
+  if (dispatchId) {
+    return {
+      dispatchId,
+      hint: `orca orchestration worker-show --dispatch ${dispatchId} --json`,
+    };
+  }
+  return {
+    dispatchId: null,
+    hint: 'orca orchestration worker-list --json',
+  };
+}
+
+function buildConflictMap(plan) {
+  const map = new Map();
+  for (const step of plan.steps) {
+    map.set(step.id, new Set());
+  }
+  for (const conflict of findWriteConflicts(plan)) {
+    map.get(conflict.a).add(conflict.b);
+    map.get(conflict.b).add(conflict.a);
+  }
+  return map;
 }
 
 export async function runCoordinator({
@@ -61,15 +93,33 @@ export async function runCoordinator({
       throw new Error(`Workflow "${workflowId}" has no valid plan.`);
     }
     const source = store.readSource(workflowId);
-    const step = plan.steps[0];
+    const stepById = new Map();
+    const stepStates = new Map();
+    const conflictMap = buildConflictMap(plan);
+    const accepted = {};
+    const dispatchToStepId = new Map();
+
+    for (const step of plan.steps) {
+      stepById.set(step.id, step);
+      stepStates.set(step.id, {
+        status: 'pending',
+        attempt: 0,
+        dispatchId: null,
+        taskId: null,
+        reason: null,
+        reasons: [],
+        verdict: null,
+        summary: null,
+        evidence: [],
+        specFile: null,
+        attachments: undefined,
+      });
+    }
 
     let runId = null;
-    let attempt = 0;
-    let dispatchId = null;
-    let taskId = null;
-    let stepStatus = 'pending';
-    let stepReason = null;
     let workflowStatus = 'starting';
+    let paused = false;
+    let orca = null;
     const seenMessageIds = new Set();
     const handledRequestIds = new Set();
     let consecutiveCheckErrors = 0;
@@ -88,312 +138,691 @@ export async function runCoordinator({
       );
     }
 
-    function snapshotFor(status) {
+    function writeReceipt(req, outcome, reason = null) {
+      if (handledRequestIds.has(req.requestId)) {
+        return;
+      }
+      handledRequestIds.add(req.requestId);
+      store.appendControlReceipt(workflowId, {
+        requestId: req.requestId,
+        action: req.action,
+        outcome,
+        reason,
+      });
+    }
+
+    function schedulerState() {
+      const steps = {};
+      for (const [id, st] of stepStates) {
+        steps[id] = {
+          status: st.status,
+          attempt: st.attempt,
+        };
+      }
+      return { steps };
+    }
+
+    function blockedMapFromSchedule(schedule) {
+      const map = new Map();
+      for (const entry of schedule.blocked) {
+        map.set(entry.stepId, entry.reason);
+      }
+      return map;
+    }
+
+    function snapshotFor(status, blockedMap = new Map()) {
+      const steps = {};
+      for (const [id, st] of stepStates) {
+        steps[id] = {
+          status: st.status,
+          attempt: st.attempt,
+          dispatchId: st.dispatchId,
+          taskId: st.taskId,
+          reason: st.status === 'pending' && blockedMap.has(id) ? blockedMap.get(id) : st.reason,
+          verdict: st.verdict,
+          summary: st.summary,
+          evidence: [...st.evidence],
+          specFile: st.specFile,
+        };
+      }
       return {
         status,
         runId,
         coordinatorTerminal: handle,
-        steps: {
-          [step.id]: {
-            status: stepStatus,
-            attempt,
-            dispatchId,
-            taskId,
-            reason: stepReason,
-          },
-        },
+        paused,
+        steps,
       };
     }
 
-    function settle({
-      status,
-      verdict = null,
-      stepReasons = [],
-      summary = null,
-      evidence = [],
-      reasons = [],
-      pendingCleanup = [],
-    }) {
+    function writeNonTerminalSnapshot(status, blockedMap) {
       workflowStatus = status;
+      const effectiveBlocked =
+        blockedMap ?? blockedMapFromSchedule(nextDispatchable(plan, schedulerState(), plan.maxParallel));
+      store.writeSnapshot(workflowId, snapshotFor(status, effectiveBlocked));
+    }
+
+    function buildFailureReasons(blockedMap) {
+      const reasons = [];
+      for (const [id, st] of stepStates) {
+        if (st.status === 'failed') {
+          if (st.reasons.length > 0) {
+            reasons.push(`Step "${id}" failed: ${st.reasons.join('; ')}`);
+          } else if (st.reason) {
+            reasons.push(`Step "${id}" failed: ${st.reason}`);
+          } else {
+            reasons.push(`Step "${id}" failed.`);
+          }
+        } else if (st.status === 'skipped') {
+          reasons.push(st.reason ? `Step "${id}" skipped: ${st.reason}` : `Step "${id}" skipped.`);
+        } else if (st.status === 'cancelled') {
+          reasons.push(
+            st.reason ? `Step "${id}" cancelled: ${st.reason}` : `Step "${id}" cancelled.`,
+          );
+        } else if (st.status === 'pending' && blockedMap.has(id)) {
+          reasons.push(`Step "${id}" blocked: ${blockedMap.get(id)}`);
+        }
+      }
+      return reasons;
+    }
+
+    function settle({ status, reasons = null, pendingCleanup = [] }) {
+      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      const blockedMap = blockedMapFromSchedule(schedule);
+      workflowStatus = status;
+
+      const resultSteps = {};
+      for (const [id, st] of stepStates) {
+        const stepReasons =
+          st.status === 'pending' && blockedMap.has(id) ? [blockedMap.get(id)] : [...st.reasons];
+        resultSteps[id] = {
+          status: st.status,
+          attempt: st.attempt,
+          dispatchId: st.dispatchId,
+          taskId: st.taskId,
+          verdict: st.verdict,
+          reasons: stepReasons,
+          summary: st.summary,
+          evidence: [...st.evidence],
+        };
+      }
+
+      let finalReasons = reasons;
+      if (finalReasons === null) {
+        finalReasons = status === 'failed' ? buildFailureReasons(blockedMap) : [];
+      }
+
       const result = store.writeResult(workflowId, {
         status,
-        steps: {
-          [step.id]: {
-            status: stepStatus,
-            attempt,
-            dispatchId,
-            taskId,
-            verdict,
-            reasons: stepReasons,
-            summary,
-            evidence,
-          },
-        },
-        reasons,
+        steps: resultSteps,
+        reasons: finalReasons,
         pendingCleanup,
         deliveries: [],
       });
 
       const settledEvent = {
         type: 'settled',
-        stepId: step.id,
-        attempt,
         payload: {
           status,
-          reasons,
+          reasons: finalReasons,
           pendingCleanup,
         },
       };
       if (runId !== null) {
         settledEvent.runId = runId;
       }
-      if (taskId !== null) {
-        settledEvent.taskId = taskId;
-      }
-      if (dispatchId !== null) {
-        settledEvent.dispatchId = dispatchId;
+      if (plan.steps.length === 1) {
+        const onlyId = plan.steps[0].id;
+        const only = stepStates.get(onlyId);
+        settledEvent.stepId = onlyId;
+        settledEvent.attempt = only.attempt;
+        if (only.taskId !== null) {
+          settledEvent.taskId = only.taskId;
+        }
+        if (only.dispatchId !== null) {
+          settledEvent.dispatchId = only.dispatchId;
+        }
       }
       store.appendEvent(workflowId, settledEvent);
-      store.writeSnapshot(workflowId, snapshotFor(status));
+      store.writeSnapshot(workflowId, snapshotFor(status, blockedMap));
       return { workflowId, status, runId, result };
     }
 
-    function answerUnsupported(req) {
-      handledRequestIds.add(req.requestId);
-      store.appendControlReceipt(workflowId, {
-        requestId: req.requestId,
-        action: req.action,
-        outcome: 'rejected',
-        reason: `Unsupported action "${req.action}".`,
-      });
+    function failAllAndSettle(reason) {
+      for (const st of stepStates.values()) {
+        st.status = 'failed';
+        st.reason = reason;
+        st.reasons = [reason];
+      }
+      return settle({ status: 'failed', reasons: [reason] });
     }
 
-    function cancelQueuedStops(pendingRequests, reason) {
-      let stopped = false;
-      for (const req of pendingRequests) {
-        if (req.action === 'stop') {
-          handledRequestIds.add(req.requestId);
-          store.appendControlReceipt(workflowId, {
-            requestId: req.requestId,
-            action: req.action,
-            outcome: 'applied',
-            reason: null,
-          });
-          stopped = true;
-        } else {
-          answerUnsupported(req);
+    function hasActiveWriteConflict(stepId) {
+      const peers = conflictMap.get(stepId);
+      if (!peers) {
+        return false;
+      }
+      for (const peerId of peers) {
+        if (ACTIVE_STEP_STATUSES.has(stepStates.get(peerId).status)) {
+          return true;
         }
       }
-      if (stopped) {
-        stepStatus = 'cancelled';
-        stepReason = reason;
-        return settle({
-          status: 'cancelled',
-          reasons: [reason],
-        });
+      return false;
+    }
+
+    function activeSteps() {
+      const result = [];
+      for (const [id, st] of stepStates) {
+        if (ACTIVE_STEP_STATUSES.has(st.status)) {
+          result.push([id, st]);
+        }
       }
-      return null;
+      return result;
     }
 
-    if (!handle) {
-      stepStatus = 'failed';
-      stepReason = 'Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.';
-      return settle({
-        status: 'failed',
-        stepReasons: [stepReason],
-        reasons: [stepReason],
-      });
+    function collectActivePendingCleanup(excludeStepId = null) {
+      const entries = [];
+      for (const [id, st] of activeSteps()) {
+        if (id === excludeStepId) {
+          continue;
+        }
+        entries.push(buildCleanupEntry(st.dispatchId));
+      }
+      return entries;
     }
 
-    if (source?.submitterTerminal && handle === source.submitterTerminal) {
-      stepStatus = 'failed';
-      stepReason = 'Coordinator terminal handle matches submitter terminal handle.';
-      return settle({
-        status: 'failed',
-        stepReasons: [stepReason],
-        reasons: [stepReason],
-      });
+    function evaluateWorkflow() {
+      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      const blockedMap = blockedMapFromSchedule(schedule);
+
+      let allAccepted = true;
+      let hasRunningOrDispatching = false;
+      let hasHumanWait = false;
+      let hasUnblockedPending = false;
+
+      for (const [id, st] of stepStates) {
+        if (st.status !== 'accepted') {
+          allAccepted = false;
+        }
+        if (st.status === 'dispatching' || st.status === 'running') {
+          hasRunningOrDispatching = true;
+        } else if (st.status === 'waiting_human' || st.status === 'awaiting_acceptance') {
+          hasHumanWait = true;
+        } else if (st.status === 'pending' && !blockedMap.has(id)) {
+          hasUnblockedPending = true;
+        }
+      }
+
+      if (allAccepted) {
+        return { settleStatus: 'succeeded', status: 'succeeded', schedule, blockedMap };
+      }
+
+      if (!hasRunningOrDispatching && !hasHumanWait && !hasUnblockedPending) {
+        return { settleStatus: 'failed', status: 'failed', schedule, blockedMap };
+      }
+
+      if (paused) {
+        return { settleStatus: null, status: 'paused', schedule, blockedMap };
+      }
+
+      const hasDispatchableNow = schedule.ready.some((id) => !hasActiveWriteConflict(id));
+      if (!hasRunningOrDispatching && !hasDispatchableNow && hasHumanWait) {
+        return { settleStatus: null, status: 'waiting', schedule, blockedMap };
+      }
+
+      if (!hasRunningOrDispatching && !hasHumanWait && !hasDispatchableNow) {
+        return { settleStatus: 'failed', status: 'failed', schedule, blockedMap };
+      }
+
+      return { settleStatus: null, status: 'running', schedule, blockedMap };
     }
 
-    const preBindCancel = cancelQueuedStops(readUnhandledRequests(), 'Stopped before run binding.');
-    if (preBindCancel !== null) {
-      return preBindCancel;
+    function validateStepAction(req) {
+      if (typeof req.stepId !== 'string' || !stepStates.has(req.stepId)) {
+        writeReceipt(req, 'rejected', `Unknown step "${req.stepId ?? ''}".`);
+        return null;
+      }
+      const st = stepStates.get(req.stepId);
+      if (req.expectedAttempt !== st.attempt) {
+        writeReceipt(req, 'rejected', 'stale attempt');
+        return null;
+      }
+      return st;
     }
 
-    let orca;
-    try {
-      const argv = resolveOrcaArgv(env);
-      orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
-    } catch (error) {
-      stepStatus = 'failed';
-      stepReason = error.message;
-      return settle({
-        status: 'failed',
-        stepReasons: [stepReason],
-        reasons: [stepReason],
-      });
+    function settleRemainingAfterStop(remainingRequests, reason) {
+      for (const extra of remainingRequests) {
+        if (extra.action === 'stop') {
+          writeReceipt(extra, 'applied', reason);
+        } else {
+          writeReceipt(extra, 'rejected', 'workflow stopped');
+        }
+      }
     }
 
-    let createdRun;
-    try {
-      createdRun = await orca.runCreate({ objective: `orca-workflow ${workflowId}` });
-    } catch (error) {
-      stepStatus = 'failed';
-      stepReason = error.message;
-      return settle({
-        status: 'failed',
-        stepReasons: [stepReason],
-        reasons: [stepReason],
-      });
-    }
-    runId = createdRun.runId;
+    async function handleStop(req, remainingRequests, stopReason) {
+      const active = activeSteps();
+      if (active.length === 0) {
+        for (const st of stepStates.values()) {
+          if (st.status === 'pending') {
+            st.status = 'cancelled';
+            st.reason = stopReason;
+            st.reasons = [stopReason];
+          }
+        }
+        writeReceipt(req, 'applied', null);
+        settleRemainingAfterStop(remainingRequests, null);
+        return settle({ status: 'cancelled', reasons: [stopReason] });
+      }
 
-    let currentRun;
-    try {
-      currentRun = await orca.runCurrent();
-    } catch (error) {
-      stepStatus = 'failed';
-      stepReason = error.message;
-      return settle({
-        status: 'failed',
-        stepReasons: [stepReason],
-        reasons: [stepReason],
-      });
-    }
+      workflowStatus = 'stopping';
+      store.writeSnapshot(workflowId, snapshotFor(workflowStatus));
 
-    if (currentRun.runId !== runId) {
-      const mismatch = `binding mismatch: expected ${runId}, got ${currentRun.runId}`;
-      stepStatus = 'failed';
-      stepReason = mismatch;
-      return settle({
-        status: 'failed',
-        stepReasons: [mismatch],
-        reasons: [mismatch],
-      });
-    }
+      const pendingCleanup = [];
+      const stopErrors = [];
 
-    store.appendEvent(workflowId, {
-      type: 'run_bound',
-      runId,
-      payload: { runId, coordinatorTerminal: handle },
-    });
-    workflowStatus = 'running';
-    store.writeSnapshot(workflowId, snapshotFor(workflowStatus));
+      for (const [, st] of active) {
+        if (!st.dispatchId || orca === null) {
+          st.reason = 'stop not proven';
+          st.reasons = ['stop not proven'];
+          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+          continue;
+        }
+        try {
+          const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+          if (stopResult.processAction === CLOSED_TERMINAL_ACTION) {
+            st.status = 'cancelled';
+            st.reason = stopReason;
+            st.reasons = [stopReason];
+          } else {
+            st.reason = 'stop not proven';
+            st.reasons = ['stop not proven'];
+            pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+          }
+        } catch (error) {
+          st.reason = 'stop not proven';
+          st.reasons = ['stop not proven', error.message];
+          stopErrors.push(error.message);
+          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+        }
+      }
 
-    const preDispatchCancel = cancelQueuedStops(
-      readUnhandledRequests(),
-      'Stopped before worker dispatch.',
-    );
-    if (preDispatchCancel !== null) {
-      return preDispatchCancel;
-    }
+      if (pendingCleanup.length === 0) {
+        for (const st of stepStates.values()) {
+          if (st.status === 'pending') {
+            st.status = 'cancelled';
+            st.reason = stopReason;
+            st.reasons = [stopReason];
+          }
+        }
+        writeReceipt(req, 'applied', null);
+        settleRemainingAfterStop(remainingRequests, null);
+        return settle({ status: 'cancelled', reasons: [stopReason] });
+      }
 
-    attempt = 1;
-    const specPath = path.join(resolvedHome, 'specs', workflowId, `${step.id}-${attempt}.md`);
-    ensureDir(path.dirname(specPath));
-    const specContent = buildWorkSpec(step, [], { workflowId, attempt });
-    writeFileAtomic(specPath, specContent);
-
-    stepStatus = 'dispatching';
-    store.appendEvent(workflowId, {
-      type: 'dispatch_intent',
-      runId,
-      stepId: step.id,
-      attempt,
-      agent: step.agent,
-      payload: { specFile: specPath },
-    });
-
-    let started;
-    try {
-      started = await orca.workerStart({
-        worktree: 'current',
-        agent: step.agent,
-        specFile: specPath,
-        run: runId,
-      });
-    } catch (error) {
-      stepReason = error.message;
-      store.appendEvent(workflowId, {
-        type: 'dispatch_failed',
-        runId,
-        stepId: step.id,
-        attempt,
-        agent: step.agent,
-        payload: { message: error.message, code: error.code ?? null },
-      });
+      writeReceipt(req, 'applied', 'stop not proven');
+      settleRemainingAfterStop(remainingRequests, 'stop not proven');
       return settle({
         status: 'unknown',
-        stepReasons: [error.message],
-        reasons: [error.message],
-        pendingCleanup: buildPendingCleanup(null, 'orca orchestration worker-list --json'),
+        reasons: ['stop not proven', ...stopErrors],
+        pendingCleanup,
       });
     }
 
-    dispatchId = started.dispatchId;
-    taskId = started.taskId;
-    stepStatus = 'running';
-    stepReason = null;
-    store.appendEvent(workflowId, {
-      type: 'dispatched',
-      runId,
-      stepId: step.id,
-      attempt,
-      taskId,
-      dispatchId,
-      agent: started.agent ?? step.agent,
-      payload: {
-        dispatchId,
-        taskId,
-        terminal: started.terminal ?? null,
-        workspace: started.workspace ?? null,
-        agent: started.agent ?? step.agent,
-      },
-    });
-    store.writeSnapshot(workflowId, snapshotFor(workflowStatus));
+    async function handleControlRequests(stopReason = 'Stopped by user request.') {
+      const pendingRequests = readUnhandledRequests();
+      let changed = false;
 
-    while (true) {
-      let messages;
-      try {
-        messages = await orca.check({
-          run: runId,
-          terminal: handle,
-          wait: true,
-          timeoutMs: checkTimeoutMs,
-        });
-        consecutiveCheckErrors = 0;
-      } catch (error) {
-        if (!(error instanceof OrcaError)) {
-          throw error;
+      for (let i = 0; i < pendingRequests.length; i += 1) {
+        const req = pendingRequests[i];
+
+        if (req.action === 'stop') {
+          const settled = await handleStop(req, pendingRequests.slice(i + 1), stopReason);
+          return { settled, changed: true };
         }
-        consecutiveCheckErrors += 1;
+
+        if (UNSUPPORTED_YET_ACTIONS.has(req.action)) {
+          writeReceipt(req, 'rejected', 'not supported yet');
+          continue;
+        }
+
+        if (req.action === 'pause') {
+          paused = true;
+          changed = true;
+          writeReceipt(req, 'applied', null);
+          if (workflowStatus !== 'starting') {
+            writeNonTerminalSnapshot('paused');
+          }
+          continue;
+        }
+
+        if (req.action === 'resume') {
+          if (!paused) {
+            writeReceipt(req, 'rejected', 'workflow is not paused');
+            continue;
+          }
+          paused = false;
+          changed = true;
+          store.appendEvent(workflowId, {
+            type: 'resumed',
+            ...(runId !== null ? { runId } : {}),
+            requestId: req.requestId,
+            payload: {},
+          });
+          writeReceipt(req, 'applied', null);
+          continue;
+        }
+
+        if (req.action === 'accept') {
+          const st = validateStepAction(req);
+          if (!st) {
+            continue;
+          }
+          if (st.status !== 'awaiting_acceptance') {
+            writeReceipt(
+              req,
+              'rejected',
+              `Cannot accept step "${req.stepId}" in status "${st.status}".`,
+            );
+            continue;
+          }
+          st.status = 'accepted';
+          st.reason = null;
+          st.reasons = [];
+          const acceptedEntry = {
+            summary: st.summary,
+            evidence: [...st.evidence],
+          };
+          if (st.attachments !== undefined) {
+            acceptedEntry.attachments = st.attachments;
+          }
+          accepted[req.stepId] = acceptedEntry;
+          store.appendEvent(workflowId, {
+            type: 'step_accepted',
+            ...(runId !== null ? { runId } : {}),
+            stepId: req.stepId,
+            attempt: st.attempt,
+            requestId: req.requestId,
+            ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+            ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+            payload: { verdict: st.verdict },
+          });
+          writeReceipt(req, 'applied', null);
+          changed = true;
+          continue;
+        }
+
+        if (req.action === 'reject') {
+          const st = validateStepAction(req);
+          if (!st) {
+            continue;
+          }
+          if (st.status !== 'awaiting_acceptance') {
+            writeReceipt(
+              req,
+              'rejected',
+              `Cannot reject step "${req.stepId}" in status "${st.status}".`,
+            );
+            continue;
+          }
+          const reason = typeof req.params?.reason === 'string' ? req.params.reason.trim() : '';
+          if (reason.length === 0) {
+            writeReceipt(req, 'rejected', 'reject requires params.reason');
+            continue;
+          }
+          st.status = 'failed';
+          st.reason = reason;
+          st.reasons = [reason];
+          store.appendEvent(workflowId, {
+            type: 'step_rejected',
+            ...(runId !== null ? { runId } : {}),
+            stepId: req.stepId,
+            attempt: st.attempt,
+            requestId: req.requestId,
+            ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+            ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+            payload: { reason },
+          });
+          writeReceipt(req, 'applied', null);
+          changed = true;
+          continue;
+        }
+
+        if (req.action === 'skip') {
+          const st = validateStepAction(req);
+          if (!st) {
+            continue;
+          }
+          if (SKIP_DIRECT_STATUSES.has(st.status)) {
+            const skipReason = 'Skipped by user request.';
+            st.status = 'skipped';
+            st.reason = skipReason;
+            st.reasons = [skipReason];
+            store.appendEvent(workflowId, {
+              type: 'step_skipped',
+              ...(runId !== null ? { runId } : {}),
+              stepId: req.stepId,
+              attempt: st.attempt,
+              requestId: req.requestId,
+              payload: { reason: skipReason },
+            });
+            writeReceipt(req, 'applied', null);
+            changed = true;
+            continue;
+          }
+          if (ACTIVE_STEP_STATUSES.has(st.status)) {
+            if (!st.dispatchId || orca === null) {
+              store.appendEvent(workflowId, {
+                type: 'step_skip_rejected',
+                ...(runId !== null ? { runId } : {}),
+                stepId: req.stepId,
+                attempt: st.attempt,
+                requestId: req.requestId,
+                payload: { reason: 'stop not proven' },
+              });
+              writeReceipt(req, 'rejected', 'stop not proven');
+              continue;
+            }
+            let stopResult;
+            try {
+              stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+            } catch (error) {
+              store.appendEvent(workflowId, {
+                type: 'step_skip_rejected',
+                ...(runId !== null ? { runId } : {}),
+                stepId: req.stepId,
+                attempt: st.attempt,
+                requestId: req.requestId,
+                taskId: st.taskId ?? undefined,
+                dispatchId: st.dispatchId,
+                payload: { reason: 'stop not proven', message: error.message },
+              });
+              writeReceipt(req, 'rejected', 'stop not proven');
+              continue;
+            }
+            if (stopResult.processAction === CLOSED_TERMINAL_ACTION) {
+              const skipReason = 'Skipped by user request.';
+              st.status = 'skipped';
+              st.reason = skipReason;
+              st.reasons = [skipReason];
+              store.appendEvent(workflowId, {
+                type: 'step_skipped',
+                ...(runId !== null ? { runId } : {}),
+                stepId: req.stepId,
+                attempt: st.attempt,
+                requestId: req.requestId,
+                ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+                dispatchId: st.dispatchId,
+                payload: { reason: skipReason },
+              });
+              writeReceipt(req, 'applied', null);
+              changed = true;
+              continue;
+            }
+            store.appendEvent(workflowId, {
+              type: 'step_skip_rejected',
+              ...(runId !== null ? { runId } : {}),
+              stepId: req.stepId,
+              attempt: st.attempt,
+              requestId: req.requestId,
+              ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+              dispatchId: st.dispatchId,
+              payload: { reason: 'stop not proven', processAction: stopResult.processAction },
+            });
+            writeReceipt(req, 'rejected', 'stop not proven');
+            continue;
+          }
+          writeReceipt(
+            req,
+            'rejected',
+            `Cannot skip step "${req.stepId}" in status "${st.status}".`,
+          );
+          continue;
+        }
+
+        writeReceipt(req, 'rejected', `Unsupported action "${req.action}".`);
+      }
+
+      return { settled: null, changed };
+    }
+
+    async function dispatchReadySteps() {
+      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      let changed = false;
+
+      for (const stepId of schedule.ready) {
+        const step = stepById.get(stepId);
+        const st = stepStates.get(stepId);
+
+        if (step.access === 'write') {
+          if (hasActiveWriteConflict(stepId)) {
+            continue;
+          }
+          const pathDiagnostics = checkWritePaths({ steps: [step] }, source?.workspaceRoot);
+          if (pathDiagnostics.length > 0) {
+            const reasons = pathDiagnostics.map((entry) => entry.message);
+            st.status = 'failed';
+            st.reasons = reasons;
+            st.reason = reasons.join('; ');
+            store.appendEvent(workflowId, {
+              type: 'write_path_check_failed',
+              runId,
+              stepId,
+              attempt: st.attempt,
+              payload: { diagnostics: pathDiagnostics, reason: st.reason },
+            });
+            changed = true;
+            continue;
+          }
+        }
+
+        const upstream = buildUpstreamInput(plan, stepId, accepted);
+        if (!upstream.ok) {
+          const reasons = upstream.missing.map((entry) => entry.reason);
+          st.status = 'failed';
+          st.reasons = reasons;
+          st.reason = reasons.join('; ');
+          store.appendEvent(workflowId, {
+            type: 'step_blocked',
+            runId,
+            stepId,
+            attempt: st.attempt,
+            payload: { missing: upstream.missing, reason: st.reason },
+          });
+          changed = true;
+          continue;
+        }
+
+        st.attempt += 1;
+        const specPath = path.join(resolvedHome, 'specs', workflowId, `${step.id}-${st.attempt}.md`);
+        ensureDir(path.dirname(specPath));
+        const specContent = buildWorkSpec(step, upstream, { workflowId, attempt: st.attempt });
+        writeFileAtomic(specPath, specContent);
+        st.specFile = specPath;
+
+        st.status = 'dispatching';
+        st.dispatchId = null;
+        st.taskId = null;
+        st.reason = null;
+        st.reasons = [];
+        st.verdict = null;
+        st.summary = null;
+        st.evidence = [];
+        st.attachments = undefined;
+
         store.appendEvent(workflowId, {
-          type: 'check_error',
+          type: 'dispatch_intent',
           runId,
           stepId: step.id,
-          attempt,
-          taskId,
-          dispatchId,
+          attempt: st.attempt,
+          agent: step.agent,
+          payload: { specFile: specPath },
+        });
+
+        let started;
+        try {
+          started = await orca.workerStart({
+            worktree: 'current',
+            agent: step.agent,
+            specFile: specPath,
+            run: runId,
+          });
+        } catch (error) {
+          st.reason = error.message;
+          st.reasons = [error.message];
+          store.appendEvent(workflowId, {
+            type: 'dispatch_failed',
+            runId,
+            stepId: step.id,
+            attempt: st.attempt,
+            agent: step.agent,
+            payload: { message: error.message, code: error.code ?? null },
+          });
+          const pendingCleanup = [
+            buildCleanupEntry(null),
+            ...collectActivePendingCleanup(step.id),
+          ];
+          return {
+            settled: settle({
+              status: 'unknown',
+              reasons: [error.message],
+              pendingCleanup,
+            }),
+            changed: true,
+          };
+        }
+
+        st.dispatchId = started.dispatchId;
+        st.taskId = started.taskId;
+        st.status = 'running';
+        st.reason = null;
+        st.reasons = [];
+        dispatchToStepId.set(started.dispatchId, step.id);
+
+        store.appendEvent(workflowId, {
+          type: 'dispatched',
+          runId,
+          stepId: step.id,
+          attempt: st.attempt,
+          taskId: started.taskId,
+          dispatchId: started.dispatchId,
+          agent: started.agent ?? step.agent,
           payload: {
-            message: error.message,
-            code: error.code,
-            count: consecutiveCheckErrors,
+            dispatchId: started.dispatchId,
+            taskId: started.taskId,
+            terminal: started.terminal ?? null,
+            workspace: started.workspace ?? null,
+            agent: started.agent ?? step.agent,
           },
         });
-        if (consecutiveCheckErrors >= MAX_CONSECUTIVE_CHECK_ERRORS) {
-          stepReason = error.message;
-          return settle({
-            status: 'unknown',
-            stepReasons: [error.message],
-            reasons: [error.message],
-            pendingCleanup: buildPendingCleanup(
-              dispatchId,
-              `orca orchestration worker-show --dispatch ${dispatchId} --json`,
-            ),
-          });
-        }
-        messages = [];
+        writeNonTerminalSnapshot(paused ? 'paused' : 'running');
+        changed = true;
       }
+
+      return { settled: null, changed };
+    }
+
+    function handleMessages(messages) {
+      let changed = false;
 
       for (const message of messages) {
         if (message?.malformed === true) {
@@ -426,14 +855,15 @@ export async function runCoordinator({
         }
         store.appendEvent(workflowId, msgEvent);
 
-        if (msgDispatchId !== dispatchId) {
+        const routedStepId =
+          typeof msgDispatchId === 'string' ? dispatchToStepId.get(msgDispatchId) : undefined;
+        if (!routedStepId) {
           const ignoredEvent = {
             type: 'message_ignored',
             runId,
             messageId: message.id,
             payload: {
               reason: 'dispatchId mismatch',
-              expectedDispatchId: dispatchId,
               actualDispatchId: msgDispatchId ?? null,
             },
           };
@@ -444,12 +874,31 @@ export async function runCoordinator({
           continue;
         }
 
+        const step = stepById.get(routedStepId);
+        const st = stepStates.get(routedStepId);
+        if (
+          msgDispatchId !== st.dispatchId ||
+          (st.status !== 'running' && st.status !== 'waiting_human')
+        ) {
+          store.appendEvent(workflowId, {
+            type: 'message_ignored',
+            runId,
+            messageId: message.id,
+            dispatchId: msgDispatchId,
+            payload: {
+              reason: 'step not active',
+              stepId: routedStepId,
+              status: st.status,
+            },
+          });
+          continue;
+        }
+
         if (message.type === 'question' || message.type === 'escalation') {
-          stepStatus = 'waiting_human';
-          workflowStatus = 'waiting';
-          store.writeSnapshot(workflowId, snapshotFor(workflowStatus));
+          st.status = 'waiting_human';
+          changed = true;
           process.stdout.write(
-            `Workflow ${workflowId} step ${step.id} is waiting (${message.type}). Open the worker tab for dispatch ${dispatchId}.\n`,
+            `Workflow ${workflowId} step ${step.id} is waiting (${message.type}). Open the worker tab for dispatch ${st.dispatchId}.\n`,
           );
           continue;
         }
@@ -457,98 +906,216 @@ export async function runCoordinator({
         if (message.type === 'worker_done') {
           const receipt = { type: message.type, ...(message.payload ?? {}) };
           const report = parseReport(message.body);
-          const validation = validateReport(step, receipt, report, { dispatchId });
+          const validation = validateReport(step, receipt, report, { dispatchId: st.dispatchId });
           const summary = typeof report?.summary === 'string' ? report.summary : null;
           const evidence = Array.isArray(report?.evidence) ? report.evidence : [];
 
+          st.verdict = validation.verdict;
+          st.summary = summary;
+          st.evidence = evidence;
+          st.reasons = validation.reasons;
+          st.attachments = report?.attachments;
+
           if (validation.verdict === 'passed') {
-            stepStatus = 'accepted';
-            stepReason = null;
-            return settle({
-              status: 'succeeded',
-              verdict: validation.verdict,
+            st.status = 'accepted';
+            st.reason = null;
+            const acceptedEntry = {
               summary,
-              evidence,
+              evidence: [...evidence],
+            };
+            if (report?.attachments !== undefined) {
+              acceptedEntry.attachments = report.attachments;
+            }
+            accepted[step.id] = acceptedEntry;
+            store.appendEvent(workflowId, {
+              type: 'step_accepted',
+              runId,
+              stepId: step.id,
+              attempt: st.attempt,
+              taskId: st.taskId ?? undefined,
+              dispatchId: st.dispatchId,
+              messageId: message.id,
+              payload: { verdict: validation.verdict },
+            });
+          } else if (validation.verdict === 'needs_review') {
+            st.status = 'awaiting_acceptance';
+            st.reason = null;
+            store.appendEvent(workflowId, {
+              type: 'step_awaiting_acceptance',
+              runId,
+              stepId: step.id,
+              attempt: st.attempt,
+              taskId: st.taskId ?? undefined,
+              dispatchId: st.dispatchId,
+              messageId: message.id,
+              payload: { verdict: validation.verdict },
+            });
+          } else {
+            st.status = 'failed';
+            st.reason = validation.reasons.join('; ');
+            store.appendEvent(workflowId, {
+              type: 'step_failed',
+              runId,
+              stepId: step.id,
+              attempt: st.attempt,
+              taskId: st.taskId ?? undefined,
+              dispatchId: st.dispatchId,
+              messageId: message.id,
+              payload: { verdict: validation.verdict, reasons: validation.reasons },
             });
           }
-
-          stepStatus = 'failed';
-          stepReason = validation.reasons.join('; ');
-          return settle({
-            status: 'failed',
-            verdict: validation.verdict,
-            stepReasons: validation.reasons,
-            summary,
-            evidence,
-            reasons: validation.reasons,
-          });
+          changed = true;
         }
       }
 
-      const pendingRequests = readUnhandledRequests();
-      for (const req of pendingRequests) {
-        if (req.action !== 'stop') {
-          answerUnsupported(req);
-          continue;
+      return changed;
+    }
+
+    if (!handle) {
+      return failAllAndSettle('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
+    }
+
+    if (source?.submitterTerminal && handle === source.submitterTerminal) {
+      return failAllAndSettle('Coordinator terminal handle matches submitter terminal handle.');
+    }
+
+    const preBindControl = await handleControlRequests('Stopped before run binding.');
+    if (preBindControl.settled !== null) {
+      return preBindControl.settled;
+    }
+
+    try {
+      const argv = resolveOrcaArgv(env);
+      orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
+    } catch (error) {
+      return failAllAndSettle(error.message);
+    }
+
+    let createdRun;
+    try {
+      createdRun = await orca.runCreate({ objective: `orca-workflow ${workflowId}` });
+    } catch (error) {
+      return failAllAndSettle(error.message);
+    }
+    runId = createdRun.runId;
+
+    let currentRun;
+    try {
+      currentRun = await orca.runCurrent();
+    } catch (error) {
+      return failAllAndSettle(error.message);
+    }
+
+    if (currentRun.runId !== runId) {
+      return failAllAndSettle(`binding mismatch: expected ${runId}, got ${currentRun.runId}`);
+    }
+
+    store.appendEvent(workflowId, {
+      type: 'run_bound',
+      runId,
+      payload: { runId, coordinatorTerminal: handle },
+    });
+    const initialEval = evaluateWorkflow();
+    writeNonTerminalSnapshot(initialEval.status, initialEval.blockedMap);
+
+    let lastWrittenStatus = initialEval.status;
+
+    while (true) {
+      const stopReason =
+        dispatchToStepId.size === 0
+          ? 'Stopped before worker dispatch.'
+          : 'Stopped by user request.';
+      const controlResult = await handleControlRequests(stopReason);
+      if (controlResult.settled !== null) {
+        return controlResult.settled;
+      }
+
+      let stateChanged = controlResult.changed;
+
+      if (!paused) {
+        const dispatchResult = await dispatchReadySteps();
+        if (dispatchResult.settled !== null) {
+          return dispatchResult.settled;
         }
+        if (dispatchResult.changed) {
+          stateChanged = true;
+        }
+      }
 
-        handledRequestIds.add(req.requestId);
-        workflowStatus = 'stopping';
-        store.writeSnapshot(workflowId, snapshotFor(workflowStatus));
+      const evaluation = evaluateWorkflow();
+      if (evaluation.settleStatus !== null) {
+        return settle({ status: evaluation.settleStatus });
+      }
+      if (stateChanged || evaluation.status !== lastWrittenStatus) {
+        writeNonTerminalSnapshot(evaluation.status, evaluation.blockedMap);
+        lastWrittenStatus = evaluation.status;
+      }
 
-        let stopResult;
-        try {
-          stopResult = await orca.workerStop({ dispatch: dispatchId });
-        } catch (error) {
-          stepReason = 'stop not proven';
-          store.appendControlReceipt(workflowId, {
-            requestId: req.requestId,
-            action: req.action,
-            outcome: 'applied',
-            reason: 'stop not proven',
-          });
+      if (activeSteps().length === 0) {
+        await sleep(CONTROL_POLL_INTERVAL_MS);
+        continue;
+      }
+
+      let messages;
+      try {
+        messages = await orca.check({
+          run: runId,
+          terminal: handle,
+          wait: true,
+          timeoutMs: checkTimeoutMs,
+        });
+        consecutiveCheckErrors = 0;
+      } catch (error) {
+        if (!(error instanceof OrcaError)) {
+          throw error;
+        }
+        consecutiveCheckErrors += 1;
+        const active = activeSteps();
+        const firstActive = active.length > 0 ? active[0] : null;
+        const errEvent = {
+          type: 'check_error',
+          runId,
+          payload: {
+            message: error.message,
+            code: error.code,
+            count: consecutiveCheckErrors,
+          },
+        };
+        if (firstActive) {
+          errEvent.stepId = firstActive[0];
+          errEvent.attempt = firstActive[1].attempt;
+          if (firstActive[1].taskId !== null) {
+            errEvent.taskId = firstActive[1].taskId;
+          }
+          if (firstActive[1].dispatchId !== null) {
+            errEvent.dispatchId = firstActive[1].dispatchId;
+          }
+        }
+        store.appendEvent(workflowId, errEvent);
+        if (consecutiveCheckErrors >= MAX_CONSECUTIVE_CHECK_ERRORS) {
+          for (const [, st] of active) {
+            st.reason = error.message;
+            st.reasons = [error.message];
+          }
+          const pendingCleanup =
+            active.length > 0 ? collectActivePendingCleanup() : [buildCleanupEntry(null)];
           return settle({
             status: 'unknown',
-            stepReasons: ['stop not proven', error.message],
-            reasons: ['stop not proven', error.message],
-            pendingCleanup: buildPendingCleanup(
-              dispatchId,
-              `orca orchestration worker-show --dispatch ${dispatchId} --json`,
-            ),
+            reasons: [error.message],
+            pendingCleanup,
           });
         }
+        messages = [];
+      }
 
-        if (stopResult.processAction === CLOSED_TERMINAL_ACTION) {
-          stepStatus = 'cancelled';
-          stepReason = 'Stopped by user request.';
-          store.appendControlReceipt(workflowId, {
-            requestId: req.requestId,
-            action: req.action,
-            outcome: 'applied',
-            reason: null,
-          });
-          return settle({
-            status: 'cancelled',
-            reasons: ['Stopped by user request.'],
-          });
+      const msgChanged = handleMessages(messages);
+      if (msgChanged) {
+        const postMsgEval = evaluateWorkflow();
+        if (postMsgEval.settleStatus !== null) {
+          return settle({ status: postMsgEval.settleStatus });
         }
-
-        stepReason = 'stop not proven';
-        store.appendControlReceipt(workflowId, {
-          requestId: req.requestId,
-          action: req.action,
-          outcome: 'applied',
-          reason: 'stop not proven',
-        });
-        return settle({
-          status: 'unknown',
-          stepReasons: ['stop not proven'],
-          reasons: ['stop not proven'],
-          pendingCleanup: buildPendingCleanup(
-            dispatchId,
-            `orca orchestration worker-show --dispatch ${dispatchId} --json`,
-          ),
-        });
+        writeNonTerminalSnapshot(postMsgEval.status, postMsgEval.blockedMap);
+        lastWrittenStatus = postMsgEval.status;
       }
     }
   } finally {

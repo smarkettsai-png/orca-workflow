@@ -134,27 +134,7 @@ function loadAndValidatePlan(planPath, realWorkspaceRoot) {
     );
   }
 
-  const plan = validated.plan;
-  if (plan.steps.length !== 1) {
-    throw createCoordinatorError(
-      'PHASE_UNSUPPORTED',
-      EXIT_INPUT_ERROR,
-      `Phase 2 only supports single-step workflows (got ${plan.steps.length} steps).`,
-      { stepCount: plan.steps.length },
-    );
-  }
-
-  const step = plan.steps[0];
-  if (step.access !== 'read' || step.accept !== 'report') {
-    throw createCoordinatorError(
-      'PHASE_UNSUPPORTED',
-      EXIT_INPUT_ERROR,
-      `Phase 2 only supports read-only steps with accept "report" (got access="${step.access}", accept="${step.accept}").`,
-      { stepId: step.id, access: step.access, accept: step.accept },
-    );
-  }
-
-  return plan;
+  return validated.plan;
 }
 
 function normalizeHandle(value) {
@@ -171,7 +151,6 @@ export async function submitWorkflow({
 } = {}) {
   const realWorkspaceRoot = resolveWorkspaceRoot(workspaceRoot);
   const plan = loadAndValidatePlan(planPath, realWorkspaceRoot);
-  const step = plan.steps[0];
   const resolvedHome = path.resolve(home ?? resolveHome(env));
 
   let orca;
@@ -201,13 +180,16 @@ export async function submitWorkflow({
     );
   }
 
-  if (!agents.some((entry) => entry.id === step.agent)) {
-    throw createCoordinatorError(
-      'AGENT_NOT_INSTALLED',
-      EXIT_ENV_MISSING,
-      `Agent "${step.agent}" is not installed in Orca.`,
-      { agent: step.agent },
-    );
+  const installedIds = new Set(agents.map((entry) => entry.id));
+  for (const agent of new Set(plan.steps.map((step) => step.agent))) {
+    if (!installedIds.has(agent)) {
+      throw createCoordinatorError(
+        'AGENT_NOT_INSTALLED',
+        EXIT_ENV_MISSING,
+        `Agent "${agent}" is not installed in Orca.`,
+        { agent },
+      );
+    }
   }
 
   const id = newWorkflowId();
@@ -220,6 +202,21 @@ export async function submitWorkflow({
       }
     : null;
   const store = createStore(resolvedHome);
+
+  const initialSteps = {};
+  for (const step of plan.steps) {
+    initialSteps[step.id] = {
+      status: 'pending',
+      attempt: 0,
+      dispatchId: null,
+      taskId: null,
+      reason: null,
+      verdict: null,
+      summary: null,
+      evidence: [],
+      specFile: null,
+    };
+  }
 
   store.initWorkflow(id, {
     plan,
@@ -243,15 +240,8 @@ export async function submitWorkflow({
     status: 'starting',
     runId: null,
     coordinatorTerminal: null,
-    steps: {
-      [step.id]: {
-        status: 'pending',
-        attempt: 0,
-        dispatchId: null,
-        taskId: null,
-        reason: null,
-      },
-    },
+    paused: false,
+    steps: initialSteps,
   });
 
   const command = buildCoordinatorCommand({
