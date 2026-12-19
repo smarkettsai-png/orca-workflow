@@ -131,10 +131,14 @@ test('client exposes only verified methods and omits unverified commands', () =>
       'send',
       'workerShow',
       'workerRelease',
+      'runCreate',
+      'runCurrent',
+      'terminalCreate',
+      'workerStop',
     ]) {
       assert.equal(typeof client[expected], 'function');
     }
-    for (const unverified of ['stop', 'takeover', 'history', 'focus', 'runCreate', 'run-create']) {
+    for (const unverified of ['stop', 'takeover', 'history', 'focus', 'run-create']) {
       assert.equal(client[unverified], undefined);
     }
   } finally {
@@ -924,6 +928,228 @@ test('client validates arguments before spawning Orca', async () => {
     await assert.rejects(() => client.workerRelease({ dispatch: '-ctx_1' }), isInvalidArg);
 
     assert.equal(fake.readCalls().length, 0);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('runCreate, runCurrent, terminalCreate, and workerStop send exact argv and validate outputs', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      {
+        match: ['orchestration', 'run-create'],
+        stdout: { ok: true, result: { runId: 'run_created_1', objective: 'orca-workflow wf1' } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'run-create'],
+        stdout: { ok: true, result: { objective: 'missing-id' } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-current'],
+        stdout: { ok: true, result: { runId: 'run_created_1', objective: 'orca-workflow wf1' } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'run-current'],
+        stdout: { ok: true, result: { runId: '' } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_coord_1' } } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_coord_2' } } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: {} } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-stop'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_stop_1',
+            state: 'stopped',
+            processAction: 'closed_agent_terminal',
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-stop'],
+        stdout: {
+          ok: true,
+          result: { dispatchId: 'ctx_stop_bad', state: 'stopped' },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-stop'],
+        stdout: {
+          ok: false,
+          error: { code: 'stop_unknown', message: 'Could not prove worker stopped.' },
+        },
+        exitCode: 1,
+      },
+    ],
+    { env: temp.env },
+  );
+  const before = snapshotRepo();
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+
+    const isInvalidArg = (error) =>
+      error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT;
+    const isInvalidOutput = (error) =>
+      error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_OUTPUT;
+
+    await assert.rejects(() => client.runCreate({}), isInvalidArg);
+    await assert.rejects(() => client.terminalCreate({ worktree: 'path:/tmp', title: 't' }), isInvalidArg);
+    await assert.rejects(
+      () => client.terminalCreate({ worktree: 'path:/tmp', title: 't', command: 'echo hi', shell: '' }),
+      isInvalidArg,
+    );
+    await assert.rejects(() => client.workerStop({}), isInvalidArg);
+    await assert.rejects(() => client.workerStop({ dispatch: '-bad' }), isInvalidArg);
+    assert.equal(fake.readCalls().length, 0);
+
+    const created = await client.runCreate({ objective: 'orca-workflow wf1' });
+    assert.deepEqual(created, { runId: 'run_created_1' });
+
+    await assert.rejects(
+      () => client.runCreate({ objective: 'orca-workflow wf2' }),
+      (error) => isInvalidOutput(error) && error.result?.objective === 'missing-id',
+    );
+
+    const current = await client.runCurrent();
+    assert.deepEqual(current, { runId: 'run_created_1' });
+
+    await assert.rejects(() => client.runCurrent(), isInvalidOutput);
+
+    const termNoShell = await client.terminalCreate({
+      worktree: 'path:/abs/dir',
+      title: 'orca-workflow wf1',
+      command: "'node' 'coord.js' wf1 --home '/h'; exit",
+    });
+    assert.deepEqual(termNoShell, { handle: 'term_coord_1' });
+
+    const termWithShell = await client.terminalCreate({
+      worktree: 'path:C:\\abs\\dir',
+      title: 'orca-workflow wf1',
+      command: '"node" "coord.js" wf1 --home "C:\\h" & exit',
+      shell: 'cmd.exe',
+    });
+    assert.deepEqual(termWithShell, { handle: 'term_coord_2' });
+
+    await assert.rejects(
+      () =>
+        client.terminalCreate({
+          worktree: 'path:/abs/dir',
+          title: 'orca-workflow wf1',
+          command: 'exit',
+        }),
+      (error) => isInvalidOutput(error) && typeof error.result?.terminal === 'object',
+    );
+
+    const stopped = await client.workerStop({ dispatch: 'ctx_stop_1' });
+    assert.deepEqual(stopped, {
+      dispatchId: 'ctx_stop_1',
+      state: 'stopped',
+      processAction: 'closed_agent_terminal',
+    });
+
+    await assert.rejects(
+      () => client.workerStop({ dispatch: 'ctx_stop_bad' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_stop_bad',
+    );
+
+    await assert.rejects(
+      () => client.workerStop({ dispatch: 'ctx_stop_unknown' }),
+      (error) => {
+        assert.ok(error instanceof OrcaError);
+        assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
+        assert.equal(error.orcaCode, 'stop_unknown');
+        assert.equal(error.exitCode, 1);
+        return true;
+      },
+    );
+
+    const calls = fake.readCalls();
+    assert.deepEqual(
+      calls.map((c) => c.argv),
+      [
+        ['orchestration', 'run-create', '--environment', 'local', '--objective', 'orca-workflow wf1', '--json'],
+        ['orchestration', 'run-create', '--environment', 'local', '--objective', 'orca-workflow wf2', '--json'],
+        ['orchestration', 'run-current', '--environment', 'local', '--json'],
+        ['orchestration', 'run-current', '--environment', 'local', '--json'],
+        [
+          'terminal',
+          'create',
+          '--environment',
+          'local',
+          '--worktree',
+          'path:/abs/dir',
+          '--title',
+          'orca-workflow wf1',
+          '--command',
+          "'node' 'coord.js' wf1 --home '/h'; exit",
+          '--json',
+        ],
+        [
+          'terminal',
+          'create',
+          '--environment',
+          'local',
+          '--worktree',
+          'path:C:\\abs\\dir',
+          '--title',
+          'orca-workflow wf1',
+          '--command',
+          '"node" "coord.js" wf1 --home "C:\\h" & exit',
+          '--shell',
+          'cmd.exe',
+          '--json',
+        ],
+        [
+          'terminal',
+          'create',
+          '--environment',
+          'local',
+          '--worktree',
+          'path:/abs/dir',
+          '--title',
+          'orca-workflow wf1',
+          '--command',
+          'exit',
+          '--json',
+        ],
+        ['orchestration', 'worker-stop', '--environment', 'local', '--dispatch', 'ctx_stop_1', '--json'],
+        ['orchestration', 'worker-stop', '--environment', 'local', '--dispatch', 'ctx_stop_bad', '--json'],
+        ['orchestration', 'worker-stop', '--environment', 'local', '--dispatch', 'ctx_stop_unknown', '--json'],
+      ],
+    );
+    assert.deepEqual(snapshotRepo(), before);
   } finally {
     fake.cleanup();
     temp.cleanup();

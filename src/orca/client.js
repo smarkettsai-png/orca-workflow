@@ -25,6 +25,7 @@ const WORKER_START_STRING_FIELDS = [
 ];
 const SEND_REQUIRED_FIELDS = ['delivery', 'dispatchId'];
 const WORKER_RELEASE_STRING_FIELDS = ['dispatchId', 'state', 'processAction', 'archive'];
+const WORKER_STOP_STRING_FIELDS = ['dispatchId', 'state', 'processAction'];
 const WORKER_SHOW_REQUIRED_FIELDS = [
   'dispatchId',
   'taskId',
@@ -353,6 +354,53 @@ function parseWorkerShow(result, runResult) {
   return { ...result };
 }
 
+function parseRunCreate(result, runResult) {
+  if (!isNonEmptyString(result.runId)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for run-create: missing string field "runId".',
+      runResult,
+      result,
+    );
+  }
+  return { runId: result.runId };
+}
+
+function parseRunCurrent(result, runResult) {
+  if (!isNonEmptyString(result.runId)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for run-current: missing string field "runId".',
+      runResult,
+    );
+  }
+  return { runId: result.runId };
+}
+
+function parseTerminalCreate(result, runResult) {
+  if (!isPlainObject(result.terminal) || !isNonEmptyString(result.terminal.handle)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for terminal create: missing string field "terminal.handle".',
+      runResult,
+      result,
+    );
+  }
+  return { handle: result.terminal.handle };
+}
+
+function parseWorkerStop(result, runResult) {
+  assertNonEmptyStringFields(
+    result,
+    WORKER_STOP_STRING_FIELDS,
+    'worker-stop',
+    runResult,
+    result,
+  );
+  return {
+    dispatchId: result.dispatchId,
+    state: result.state,
+    processAction: result.processAction,
+  };
+}
+
 function parseWorkerRelease(result, runResult) {
   assertNonEmptyStringFields(
     result,
@@ -586,6 +634,90 @@ export function createOrcaClient(options = {}) {
       ]);
       const result = parseJsonResult(res, 'worker-release');
       return parseWorkerRelease(result, res);
+    },
+
+    async runCreate(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('runCreate params must be an object.');
+      }
+      const objective = requireNonEmptyString(params.objective, 'objective');
+
+      const res = await exec([
+        'orchestration',
+        'run-create',
+        '--environment',
+        'local',
+        '--objective',
+        objective,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'run-create');
+      return parseRunCreate(result, res);
+    },
+
+    async runCurrent() {
+      const res = await exec([
+        'orchestration',
+        'run-current',
+        '--environment',
+        'local',
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'run-current');
+      return parseRunCurrent(result, res);
+    },
+
+    async terminalCreate(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('terminalCreate params must be an object.');
+      }
+      const worktree = requireNonEmptyString(params.worktree, 'worktree');
+      const title = requireNonEmptyString(params.title, 'title');
+      const command = requireNonEmptyString(params.command, 'command');
+      let shell = null;
+      if (params.shell !== undefined && params.shell !== null) {
+        shell = requireNonEmptyString(params.shell, 'shell');
+      }
+
+      const args = [
+        'terminal',
+        'create',
+        '--environment',
+        'local',
+        '--worktree',
+        worktree,
+        '--title',
+        title,
+        '--command',
+        command,
+      ];
+      if (shell !== null) {
+        args.push('--shell', shell);
+      }
+      args.push('--json');
+
+      const res = await exec(args);
+      const result = parseJsonResult(res, 'terminal create');
+      return parseTerminalCreate(result, res);
+    },
+
+    async workerStop(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('workerStop params must be an object.');
+      }
+      const dispatch = requireIdentifier(params.dispatch, 'dispatch');
+
+      const res = await exec([
+        'orchestration',
+        'worker-stop',
+        '--environment',
+        'local',
+        '--dispatch',
+        dispatch,
+        '--json',
+      ]);
+      const result = parseJsonResult(res, 'worker-stop');
+      return parseWorkerStop(result, res);
     },
   };
 }
