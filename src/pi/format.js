@@ -2,9 +2,67 @@ import { formatCliCommand } from '../cli/args.js';
 
 const DONE_STATUSES = new Set(['accepted', 'skipped']);
 const RUNNING_STATUSES = new Set(['dispatching', 'running', 'awaiting_acceptance']);
+const ACTIVE_STATUSES = new Set(['dispatching', 'running']);
 
 function formatEntry(entry) {
   return typeof entry === 'string' ? entry : JSON.stringify(entry);
+}
+
+export function summarizeSnapshot(snapshot) {
+  const entries =
+    snapshot && typeof snapshot.steps === 'object' && snapshot.steps !== null
+      ? Object.entries(snapshot.steps)
+      : [];
+  let accepted = 0;
+  let skipped = 0;
+  let running = 0;
+  let waitingHuman = 0;
+  let awaitingAcceptance = 0;
+  let failed = 0;
+  const pendingHumanItems = [];
+
+  for (const [stepId, step] of entries) {
+    const status = step?.status;
+    if (status === 'accepted') {
+      accepted += 1;
+    } else if (status === 'skipped') {
+      skipped += 1;
+    } else if (ACTIVE_STATUSES.has(status)) {
+      running += 1;
+    } else if (status === 'waiting_human') {
+      waitingHuman += 1;
+      const kind = step?.question && typeof step.question === 'object' ? 'question' : 'waiting';
+      pendingHumanItems.push({ stepId, status, kind });
+    } else if (status === 'awaiting_acceptance') {
+      awaitingAcceptance += 1;
+      pendingHumanItems.push({ stepId, status, kind: 'review' });
+    } else if (status === 'failed') {
+      failed += 1;
+    }
+  }
+
+  return {
+    total: entries.length,
+    accepted,
+    skipped,
+    done: accepted + skipped,
+    running,
+    waitingHuman,
+    awaitingAcceptance,
+    pendingHuman: waitingHuman + awaitingAcceptance,
+    failed,
+    pendingHumanItems,
+  };
+}
+
+export function formatWorkflowStatusLine(workflowId, snapshot) {
+  const base = formatProgress(snapshot);
+  const summary = summarizeSnapshot(snapshot);
+  if (summary.pendingHumanItems.length === 0) {
+    return `orca-workflow ${workflowId}: ${base}`;
+  }
+  const items = summary.pendingHumanItems.map((item) => `${item.stepId}(${item.kind})`);
+  return `orca-workflow ${workflowId}: ${base} · 待處理: ${items.join(', ')}`;
 }
 
 export function formatProgress(snapshot) {

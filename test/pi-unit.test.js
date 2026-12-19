@@ -227,12 +227,16 @@ test('deliverResult handles none, delivered, already, unconfirmed, and send fail
   }
 });
 
-test('extensions/orca-workflow.js default export registers OrcaAgent on a fake pi', () => {
+test('extensions/orca-workflow.js default export registers OrcaAgent and OrcaWorkflow on a fake pi', () => {
   const registeredTools = [];
+  const registeredCommands = [];
   const handlers = new Map();
   const fakePi = {
     registerTool(tool) {
       registeredTools.push(tool);
+    },
+    registerCommand(name, options) {
+      registeredCommands.push({ name, options });
     },
     on(event, handler) {
       handlers.set(event, handler);
@@ -242,11 +246,19 @@ test('extensions/orca-workflow.js default export registers OrcaAgent on a fake p
 
   assert.equal(typeof defaultExtension, 'function');
   defaultExtension(fakePi);
-  assert.equal(registeredTools.length, 1);
-  assert.equal(registeredTools[0].name, 'OrcaAgent');
-  assert.equal(registeredTools[0].parameters.type, 'object');
-  assert.equal(registeredTools[0].parameters.additionalProperties, false);
-  assert.deepEqual(registeredTools[0].parameters.required, ['agent', 'task']);
+  assert.equal(registeredTools.length, 2);
+  const agentTool = registeredTools.find((tool) => tool.name === 'OrcaAgent');
+  const workflowTool = registeredTools.find((tool) => tool.name === 'OrcaWorkflow');
+  assert.ok(agentTool);
+  assert.ok(workflowTool);
+  assert.equal(agentTool.parameters.type, 'object');
+  assert.equal(agentTool.parameters.additionalProperties, false);
+  assert.deepEqual(agentTool.parameters.required, ['agent', 'task']);
+  assert.equal(workflowTool.parameters.type, 'object');
+  assert.equal(workflowTool.parameters.additionalProperties, false);
+  assert.deepEqual(workflowTool.parameters.required, ['plan']);
+  assert.equal(registeredCommands.length, 1);
+  assert.equal(registeredCommands[0].name, 'orca-workflow');
   assert.equal(typeof handlers.get('session_start'), 'function');
   assert.equal(typeof handlers.get('session_shutdown'), 'function');
 });

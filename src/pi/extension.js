@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { formatCliCommand, formatStatusCommand } from '../cli/args.js';
 import { submitWorkflow } from '../coordinator/index.js';
+import { createOrcaClient } from '../orca/client.js';
 import { resolveHome } from '../state/home.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 import { createStore } from '../store/index.js';
 import { deliverResult, getDeliveryState } from './delivery.js';
-import { formatProgress } from './format.js';
+import { formatWorkflowStatusLine } from './format.js';
 import { buildAgentPlan } from './plan.js';
+import { openWorkflowScreen } from './screen.js';
 
 const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
@@ -31,6 +33,22 @@ const ORCA_AGENT_PARAMETERS = {
   additionalProperties: false,
 };
 
+const ORCA_WORKFLOW_PARAMETERS = {
+  type: 'object',
+  properties: {
+    plan: {
+      type: 'object',
+      description: 'Multi-step workflow plan object (SPEC 4.1 shape: version 1, steps, optional maxParallel).',
+    },
+    workspace: {
+      type: 'string',
+      description: 'Optional absolute workspace directory path.',
+    },
+  },
+  required: ['plan'],
+  additionalProperties: false,
+};
+
 function statusKeyFor(workflowId) {
   return `orca-workflow:${workflowId}`;
 }
@@ -48,13 +66,34 @@ function matchesSession(source, sessionId) {
   );
 }
 
+function formatToolError(error) {
+  if (error && typeof error.code === 'string' && error.code.length > 0) {
+    return new Error(`${error.code}: ${error.message}`, { cause: error });
+  }
+  return error;
+}
+
 export function createOrcaWorkflowExtension({
   env = process.env,
   home,
   pollMs = 1000,
+  orca = null,
 } = {}) {
   const resolvedHome = path.resolve(home ?? resolveHome(env));
   const store = createStore(resolvedHome);
+  let cachedOrca = orca;
+
+  function getOrcaClient() {
+    if (cachedOrca !== null) {
+      return cachedOrca;
+    }
+    try {
+      cachedOrca = createOrcaClient({ env });
+      return cachedOrca;
+    } catch {
+      return null;
+    }
+  }
 
   return function orcaWorkflowExtension(pi) {
     let activeCtx = null;
@@ -82,6 +121,45 @@ export function createOrcaWorkflowExtension({
         lastSeq: null,
         notified: false,
       });
+    }
+
+    async function submitAndWatch({ plan, workspace, ctx }) {
+      const submissionsDir = path.join(resolvedHome, 'submissions');
+      ensureDir(submissionsDir);
+      const planPath = path.join(submissionsDir, `${crypto.randomUUID()}.json`);
+      const serialized = plan === undefined ? 'null' : JSON.stringify(plan, null, 2);
+      writeFileAtomic(planPath, serialized);
+
+      const sessionId = ctx.sessionManager.getSessionId();
+      const sessionFile = ctx.sessionManager.getSessionFile() ?? null;
+      const submitted = await submitWorkflow({
+        planPath,
+        workspaceRoot: workspace ?? ctx.cwd,
+        env,
+        home: resolvedHome,
+        origin: {
+          host: 'pi',
+          sessionId,
+          sessionFile,
+        },
+      });
+
+      const isSettled =
+        SETTLED_STATUSES.has(submitted.status) &&
+        store.readLatestResult(submitted.workflowId) !== null;
+      watchWorkflow(submitted.workflowId, !isSettled);
+
+      let stepCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
+      try {
+        const storedPlan = store.readPlan(submitted.workflowId);
+        if (Array.isArray(storedPlan?.steps)) {
+          stepCount = storedPlan.steps.length;
+        }
+      } catch {
+        stepCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
+      }
+
+      return { submitted, stepCount };
     }
 
     function tick() {
@@ -113,7 +191,7 @@ export function createOrcaWorkflowExtension({
               entry.lastSeq = snapshot.lastSeq;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
-                `orca-workflow ${workflowId}: ${formatProgress(snapshot)}`,
+                formatWorkflowStatusLine(workflowId, snapshot),
               );
             }
             continue;
@@ -124,7 +202,7 @@ export function createOrcaWorkflowExtension({
               entry.lastSeq = snapshot.lastSeq;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
-                `orca-workflow ${workflowId}: ${formatProgress(snapshot)}`,
+                formatWorkflowStatusLine(workflowId, snapshot),
               );
             }
             const outcome = deliverResult({
@@ -174,29 +252,11 @@ export function createOrcaWorkflowExtension({
             agent: params?.agent,
             task: params?.task,
           });
-          const submissionsDir = path.join(resolvedHome, 'submissions');
-          ensureDir(submissionsDir);
-          const planPath = path.join(submissionsDir, `${crypto.randomUUID()}.json`);
-          writeFileAtomic(planPath, JSON.stringify(plan, null, 2));
-
-          const sessionId = ctx.sessionManager.getSessionId();
-          const sessionFile = ctx.sessionManager.getSessionFile() ?? null;
-          const submitted = await submitWorkflow({
-            planPath,
-            workspaceRoot: params?.workspace ?? ctx.cwd,
-            env,
-            home: resolvedHome,
-            origin: {
-              host: 'pi',
-              sessionId,
-              sessionFile,
-            },
+          const { submitted } = await submitAndWatch({
+            plan,
+            workspace: params?.workspace,
+            ctx,
           });
-
-          const isSettled =
-            SETTLED_STATUSES.has(submitted.status) &&
-            store.readLatestResult(submitted.workflowId) !== null;
-          watchWorkflow(submitted.workflowId, !isSettled);
 
           return {
             content: [
@@ -217,13 +277,65 @@ export function createOrcaWorkflowExtension({
             },
           };
         } catch (error) {
-          if (error && typeof error.code === 'string' && error.code.length > 0) {
-            throw new Error(`${error.code}: ${error.message}`, { cause: error });
-          }
-          throw error;
+          throw formatToolError(error);
         }
       },
     });
+
+    pi.registerTool({
+      name: 'OrcaWorkflow',
+      label: 'OrcaWorkflow',
+      description:
+        'Submit a multi-step workflow plan (SPEC 4.1 shape) via orca-workflow. Write steps require non-empty paths and accept "review". The tool returns at once and the result arrives later as a follow-up message; never poll.',
+      parameters: ORCA_WORKFLOW_PARAMETERS,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        try {
+          const { submitted, stepCount } = await submitAndWatch({
+            plan: params?.plan,
+            workspace: params?.workspace,
+            ctx,
+          });
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: [
+                  `Workflow ${submitted.workflowId} submitted (${submitted.status}, ${stepCount} step(s)).`,
+                  'The result arrives as a follow-up message when it settles; never poll.',
+                  `Status: ${formatStatusCommand(submitted.workflowId)}`,
+                  `Result: ${formatCliCommand(`result ${submitted.workflowId} --json`)}`,
+                ].join('\n'),
+              },
+            ],
+            details: {
+              workflowId: submitted.workflowId,
+              status: submitted.status,
+              stepCount,
+              runId: submitted.runId,
+              coordinatorTerminal: submitted.coordinatorTerminal,
+            },
+          };
+        } catch (error) {
+          throw formatToolError(error);
+        }
+      },
+    });
+
+    if (typeof pi.registerCommand === 'function') {
+      pi.registerCommand('orca-workflow', {
+        description: 'Open the orca-workflow management screen.',
+        handler: async (_args, ctx) => {
+          const sessionId = ctx?.sessionManager?.getSessionId?.() ?? activeSessionId;
+          await openWorkflowScreen({
+            ctx,
+            store,
+            sessionId,
+            getOrca: getOrcaClient,
+          });
+        },
+      });
+    }
 
     pi.on('session_start', (event, ctx) => {
       stopTimer();
