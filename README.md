@@ -29,16 +29,16 @@
 
 ### 開發進度
 
-首版的完整範圍寫在 [SPEC.md](SPEC.md)，實作順序見 [docs/plans/execution-plan.md](docs/plans/execution-plan.md)。目前完成到 Phase 2。
+首版的完整範圍寫在 [SPEC.md](SPEC.md)，實作順序見 [docs/plans/execution-plan.md](docs/plans/execution-plan.md)。W0–W5 的主要程式實作已完成，正式平台驗收仍在進行。
 
 | 階段 | 內容 | 狀態 |
 | --- | --- | --- |
-| Phase 1 | 平台可行性 | Windows 完成；Linux 待驗 |
-| Phase 2 | 單步唯讀流程、7 個 CLI 指令、`OrcaAgent`、結果送回 Pi | 完成 |
-| Phase 3 | 多步驟與平行、依賴與彙整、寫入工作與人工審查（`review`）、`pause`／`resume`／`retry`／`skip`／`inspect`、`OrcaWorkflow` 工具、`/orca-workflow` 管理畫面、人工等待、復原 | 未完成 |
-| Phase 4 | Claude Code 專用 Skill、Copilot CLI 契約測試 | 未完成 |
+| Phase 1 | 平台可行性 | Windows 探針完成；Linux 待驗 |
+| Phase 2 | 單步唯讀流程、7 個 CLI 指令、`OrcaAgent`、結果送回 Pi | 實作完成；正式雙平台案例待驗 |
+| Phase 3 | 多步驟與平行、依賴與彙整、寫入工作與人工審查（`review`）、`pause`／`resume`／`retry`／`skip`／`inspect`、`OrcaWorkflow` 工具、`/orca-workflow` 管理畫面、人工等待、復原 | 實作完成；P01–P11 雙平台矩陣待驗 |
+| Phase 4 | Claude Code 專用 Skill、Copilot CLI 契約測試 | 待驗 |
 
-在 Phase 3 完成前，計畫檔只接受 1 個唯讀步驟，其他設定在送出前就會被拒絕。
+目前計畫支援多步驟、寫入與控制操作。正式驗收狀態見 [P01–P11 實機驗收矩陣](docs/acceptance/p01-p11.md)。
 
 不論哪個階段，驗收都只檢查回報格式，不判斷內容對錯。
 
