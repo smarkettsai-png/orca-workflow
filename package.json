@@ -1,0 +1,14 @@
+{
+  "name": "orca-workflow",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "orca-workflow": "bin/orca-workflow.js"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

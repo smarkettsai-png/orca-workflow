@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+
+function appendCallLog(logPath, entry) {
+  if (!logPath) {
+    return;
+  }
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+}
+
+function formatStreamOutput(value) {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  return JSON.stringify(value);
+}
+
+function readConsumedIndices(statePath) {
+  try {
+    const raw = fs.readFileSync(statePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return new Set();
+    }
+    throw error;
+  }
+}
+
+function writeConsumedIndices(statePath, consumed) {
+  const tmpPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify([...consumed]), 'utf8');
+  fs.renameSync(tmpPath, statePath);
+}
+
+function matchesPrefix(match, argv) {
+  if (match === undefined || match === null) {
+    return true;
+  }
+  if (!Array.isArray(match)) {
+    return false;
+  }
+  if (match.length > argv.length) {
+    return false;
+  }
+  return match.every((expected, index) => argv[index] === expected);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const scenarioPath = process.env.ORCA_FAKE_SCENARIO;
+  const logPath = process.env.ORCA_FAKE_LOG;
+
+  appendCallLog(logPath, {
+    argv,
+    cwd: process.cwd(),
+    time: new Date().toISOString(),
+  });
+
+  if (!scenarioPath) {
+    process.stderr.write('fake-orca: ORCA_FAKE_SCENARIO is not set.\n');
+    process.exitCode = 64;
+    return;
+  }
+
+  let rules;
+  try {
+    const raw = fs.readFileSync(scenarioPath, 'utf8');
+    rules = JSON.parse(raw);
+  } catch (error) {
+    process.stderr.write(
+      `fake-orca: failed to read scenario file "${scenarioPath}": ${error.message}\n`,
+    );
+    process.exitCode = 64;
+    return;
+  }
+
+  if (!Array.isArray(rules)) {
+    process.stderr.write('fake-orca: scenario file must contain a JSON array of rules.\n');
+    process.exitCode = 64;
+    return;
+  }
+
+  const statePath = `${scenarioPath}.consumed.json`;
+  const consumed = readConsumedIndices(statePath);
+
+  const matchedIndex = rules.findIndex(
+    (rule, index) => !consumed.has(index) && matchesPrefix(rule?.match, argv),
+  );
+
+  if (matchedIndex === -1) {
+    process.stderr.write(
+      `fake-orca: no matching rule for argv ${JSON.stringify(argv)}\n`,
+    );
+    process.exitCode = 64;
+    return;
+  }
+
+  const rule = rules[matchedIndex];
+  if (rule.once) {
+    consumed.add(matchedIndex);
+    writeConsumedIndices(statePath, consumed);
+  }
+
+  if (typeof rule.delayMs === 'number' && rule.delayMs > 0) {
+    await sleep(rule.delayMs);
+  }
+
+  const stdoutText = formatStreamOutput(rule.stdout);
+  const stderrText = formatStreamOutput(rule.stderr);
+
+  if (stdoutText.length > 0) {
+    process.stdout.write(stdoutText);
+  }
+  if (stderrText.length > 0) {
+    process.stderr.write(stderrText);
+  }
+
+  process.exitCode = typeof rule.exitCode === 'number' ? rule.exitCode : 0;
+}
+
+main().catch((error) => {
+  process.stderr.write(`fake-orca: unexpected error: ${error.message}\n`);
+  process.exitCode = 64;
+});
