@@ -435,6 +435,7 @@ function buildRetryConfirm(state, stepEntry) {
     kind: 'retry',
     stepId: stepEntry.id,
     expectedAttempt: getShownAttempt(state, stepEntry),
+    expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
     oldFailure,
     downstream,
     writePaths,
@@ -447,6 +448,7 @@ function buildSkipConfirm(state, stepEntry) {
     kind: 'skip',
     stepId: stepEntry.id,
     expectedAttempt: getShownAttempt(state, stepEntry),
+    expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
     downstream,
     stepStatus: stepEntry.status,
   };
@@ -557,6 +559,7 @@ export function handleScreenKey(state, key) {
             action: input.action,
             stepId: input.stepId,
             expectedAttempt: input.expectedAttempt,
+            expectedDispatchId: input.expectedDispatchId,
             params,
           },
         ],
@@ -653,6 +656,7 @@ export function handleScreenKey(state, key) {
               action: confirm.kind,
               stepId: confirm.stepId,
               expectedAttempt: confirm.expectedAttempt,
+              expectedDispatchId: confirm.expectedDispatchId,
               params: {},
             },
           ],
@@ -965,6 +969,7 @@ export function handleScreenKey(state, key) {
             action: 'accept',
             stepId: stepEntry.id,
             expectedAttempt: shownAttempt,
+            expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
             params: {},
           },
         ],
@@ -980,6 +985,7 @@ export function handleScreenKey(state, key) {
             action: 'reject',
             stepId: stepEntry.id,
             expectedAttempt: shownAttempt,
+            expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
             prompt: `Reject reason for ${stepEntry.id}: `,
             value: '',
             error: null,
@@ -1003,6 +1009,7 @@ export function handleScreenKey(state, key) {
             action: 'reply',
             stepId: stepEntry.id,
             expectedAttempt: shownAttempt,
+            expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
             messageId: shownMessageId,
             prompt: `Reply to ${stepEntry.id}: `,
             value: '',
@@ -1520,7 +1527,6 @@ export function createWorkflowScreenController({
   });
   let closed = false;
   let lastSnapshotKey = null;
-  let lastDetailsKey = null;
   let viewVersion = 0;
   let operation = 0;
   let probing = null;
@@ -1546,7 +1552,7 @@ export function createWorkflowScreenController({
     if (updated.window === step.snapshot.window && updated.ended === step.snapshot.ended &&
         updated.liveness === step.snapshot.liveness) return;
     state = { ...state, snapshot: refreshed, steps: orderSteps(state.plan, refreshed) };
-    if (state.view === 'details') refreshDetailsData(state.workflowId, step.id, { force: true });
+    if (state.view === 'details') refreshDetailsData(state.workflowId, step.id);
     emit();
   }
 
@@ -1601,13 +1607,11 @@ export function createWorkflowScreenController({
       if (step?.status === 'failed' && step.dispatchId) snapshot.steps[id] = { ...step, ended: false };
     }
     const steps = orderSteps(plan, snapshot);
-    const shownAttemptByStep = state.workflowId === workflowId ? { ...state.shownAttemptByStep } : {};
-    if (state.view === 'workflow' || state.view === 'list' || state.workflowId !== workflowId) {
-      for (const entry of steps) {
-        const attempt = entry.snapshot?.attempt;
-        if (typeof attempt === 'number' && Number.isInteger(attempt) && attempt >= 0) {
-          shownAttemptByStep[entry.id] = attempt;
-        }
+    const shownAttemptByStep = {};
+    for (const entry of steps) {
+      const attempt = entry.snapshot?.attempt;
+      if (typeof attempt === 'number' && Number.isInteger(attempt) && attempt >= 0) {
+        shownAttemptByStep[entry.id] = attempt;
       }
     }
     lastSnapshotKey = key;
@@ -1624,7 +1628,6 @@ export function createWorkflowScreenController({
       nowMs: now(),
     };
     if (previousIdentity !== selectedIdentity()) {
-      lastDetailsKey = null;
       viewVersion++;
       if (state.view === 'output' || state.view === 'focus') {
         state = {
@@ -1637,29 +1640,24 @@ export function createWorkflowScreenController({
         };
       }
     }
+    const selected = getSelectedStepEntry(state);
+    if (state.view === 'details' && selected) refreshDetailsData(workflowId, selected.id);
     const pendingChanged = refreshPendingControl();
     return { changed: true, pendingChanged };
   }
 
-  function refreshDetailsData(workflowId, stepId, { force = false } = {}) {
-    const seq = typeof state.snapshot?.lastSeq === 'number' ? state.snapshot.lastSeq : null;
-    const key = seq === null ? null : `${workflowId}:${stepId}:${seq}`;
-    if (!force && key !== null && key === lastDetailsKey) {
-      return false;
-    }
+  function refreshDetailsData(workflowId, stepId) {
     const details = safeRead(() => describeStep({ store, workflowId, stepId, snapshot: state.snapshot }), null);
     const eventsResult = safeRead(() => store.readEvents(workflowId), { events: [] });
     const events = Array.isArray(eventsResult?.events)
       ? eventsResult.events.filter((evt) => evt?.stepId === stepId)
       : [];
-    lastDetailsKey = key;
     state = {
       ...state,
       details,
       events,
       nowMs: now(),
     };
-    return true;
   }
 
   async function runEffect(effect) {
@@ -1679,14 +1677,8 @@ export function createWorkflowScreenController({
       emit();
       return;
     }
-    if (effect.type === 'loadWorkflow') {
+    if (effect.type === 'loadWorkflow' || effect.type === 'loadDetails') {
       refreshWorkflowData(effect.workflowId, { force: true });
-      emit();
-      return;
-    }
-    if (effect.type === 'loadDetails') {
-      refreshWorkflowData(effect.workflowId, { force: true });
-      refreshDetailsData(effect.workflowId, effect.stepId, { force: true });
       emit();
       return;
     }
@@ -1704,6 +1696,17 @@ export function createWorkflowScreenController({
       };
       emit();
       try {
+        if (effect.stepId !== null) {
+          const step = store.readSnapshot(effect.workflowId)?.steps?.[effect.stepId];
+          if ((step?.attempt ?? 0) !== effect.expectedAttempt ||
+              (effect.expectedDispatchId !== undefined && (step?.dispatchId ?? null) !== effect.expectedDispatchId)) {
+            throw new Error('Attempt changed. Review the current step and try again.');
+          }
+          if (effect.action === 'reply' &&
+              (!isNonEmptyString(effect.params?.messageId) || effect.params.messageId !== step?.question?.messageId)) {
+            throw new Error('Question changed. Open the current question and try again.');
+          }
+        }
         const args = { store, workflowId: effect.workflowId, env, home };
         const afterVersion = effect.action === 'retry' ? store.readLatestResult(effect.workflowId)?.version ?? 0 : null;
         const res = effect.action === 'resume'
@@ -1898,6 +1901,10 @@ export function createWorkflowScreenController({
         probing = null;
       }
       state = next.state;
+      if (navigated && state.view === 'details' && state.details) {
+        const selected = getSelectedStepEntry(state);
+        if (selected) refreshDetailsData(state.workflowId, selected.id);
+      }
       emit();
       for (const effect of next.effects) {
         await runEffect(effect);
@@ -1920,14 +1927,7 @@ export function createWorkflowScreenController({
         shouldEmit = true;
       } else if (state.workflowId) {
         const { changed, pendingChanged } = refreshWorkflowData(state.workflowId);
-        let detailsChanged = false;
-        if (state.view === 'details' && changed) {
-          const stepEntry = getSelectedStepEntry(state);
-          if (stepEntry) {
-            detailsChanged = refreshDetailsData(state.workflowId, stepEntry.id);
-          }
-        }
-        shouldEmit = changed || pendingChanged || detailsChanged;
+        shouldEmit = changed || pendingChanged;
         void refreshRetry();
       }
       if (shouldEmit) {

@@ -208,6 +208,7 @@ test('retry confirm renders old failure, affected downstream, and write paths, a
       kind: 'retry',
       stepId: 'impl',
       expectedAttempt: 3,
+      expectedDispatchId: 'ctx-impl',
       oldFailure: 'unit tests failed',
       downstream: ['review_step'],
       writePaths: ['src/app.js'],
@@ -227,6 +228,7 @@ test('retry confirm renders old failure, affected downstream, and write paths, a
       action: 'retry',
       stepId: 'impl',
       expectedAttempt: 3,
+      expectedDispatchId: 'ctx-impl',
       params: {},
     },
   ]);
@@ -273,11 +275,14 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
     });
 
     await controller.handleKey('char:a');
+    assert.deepEqual(store.readControlRequests(workflowId).requests, []);
+    assert.match(controller.getState().notice, /Attempt changed/i);
+    await controller.handleKey('char:a');
     let reqs = store.readControlRequests(workflowId).requests;
     assert.equal(reqs.length, 1);
     assert.equal(reqs[0].action, 'accept');
     assert.equal(reqs[0].stepId, 'prep');
-    assert.equal(reqs[0].expectedAttempt, 2);
+    assert.equal(reqs[0].expectedAttempt, 5);
     assert.ok(controller.render(120, 30).some((line) => line.includes('request sent')));
 
     store.appendControlReceipt(workflowId, {
@@ -298,7 +303,7 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
     reqs = store.readControlRequests(workflowId).requests;
     assert.equal(reqs.length, 2);
     assert.equal(reqs[1].action, 'reject');
-    assert.equal(reqs[1].expectedAttempt, 2);
+    assert.equal(reqs[1].expectedAttempt, 5);
     assert.deepEqual(reqs[1].params, { reason: 'needs fix' });
 
     store.appendControlReceipt(workflowId, {
@@ -1045,6 +1050,64 @@ test('Pi rechecks stale open dispatch without a new snapshot and ignores late pr
     ctrl.dispose();
   } finally {
     temp.cleanup();
+  }
+});
+
+test('open Pi details submit the attempt whose evidence is displayed after an external retry', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const step = { status: 'awaiting_acceptance', attempt: 1, dispatchId: 'ctx-prep-1', evidence: ['first-proof'] };
+  const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep: step } });
+  const ctrl = createWorkflowScreenController({ store });
+  t.after(() => ctrl.dispose());
+  await ctrl.handleKey('enter');
+  await ctrl.handleKey('enter');
+  const previous = store.readSnapshot(workflowId);
+  store.writeSnapshot(workflowId, {
+    ...previous,
+    steps: { prep: { ...step, attempt: 2, dispatchId: 'ctx-prep-2', evidence: ['second-proof'] } },
+  });
+  ctrl.refresh();
+  assert.match(ctrl.render(200).join('\n'), /second-proof/);
+  assert.doesNotMatch(ctrl.render(200).join('\n'), /first-proof/);
+  await ctrl.handleKey('char:a');
+  assert.deepEqual(store.readControlRequests(workflowId).requests.map(({ expectedAttempt }) => expectedAttempt), [2]);
+});
+
+test('Pi rejects an open skip confirmation or reply input for an attempt superseded externally', async (t) => {
+  for (const [label, key, modal, finish, nextAttempt] of [
+    ['skip after retry', 'char:s', 'confirm', 'char:y', 2],
+    ['reply after retry', 'char:q', 'input', 'enter', 2],
+    ['skip after dispatch replacement', 'char:s', 'confirm', 'char:y', 1],
+  ]) {
+    await t.test(label, async (sub) => {
+      const temp = makeTempHome();
+      sub.after(temp.cleanup);
+      const store = createStore(temp.home);
+      const step = {
+        status: 'waiting_human', attempt: 1, dispatchId: 'ctx-prep-1', question: { messageId: 'msg-old', text: 'Old question' },
+      };
+      const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep: step } });
+      const ctrl = createWorkflowScreenController({ store });
+      sub.after(() => ctrl.dispose());
+      await ctrl.handleKey('enter');
+      await ctrl.handleKey('enter');
+      await ctrl.handleKey(key);
+      assert.equal(ctrl.getState().view, modal);
+      if (modal === 'input') await ctrl.handleKey('char:old answer');
+      const previous = store.readSnapshot(workflowId);
+      store.writeSnapshot(workflowId, {
+        ...previous,
+        steps: { prep: { ...step, attempt: nextAttempt, dispatchId: 'ctx-prep-2', question: { messageId: 'msg-new', text: 'New question' } } },
+      });
+      if (modal === 'confirm') ctrl.refresh();
+      assert.equal(ctrl.getState()[modal].expectedAttempt, 1);
+      await ctrl.handleKey(finish);
+      assert.match(ctrl.getState().notice, /Attempt changed/i);
+      assert.deepEqual(store.readControlRequests(workflowId).requests, []);
+      assert.match(ctrl.render(200).join('\n'), /New question/);
+    });
   }
 });
 

@@ -1,5 +1,4 @@
 import { describeStep, refreshStepForControl, submitControl } from '../../control/index.js';
-import { checkOwnershipLive } from '../../coordinator/takeover.js';
 import {
   deriveWindowState,
   isBorrowedOrUnownedWorker,
@@ -23,6 +22,7 @@ import { EXIT_OK, EXIT_STATE_CONFLICT, okResponse, writeJson } from '../output.j
 import {
   checkExistingStep,
   failControlError,
+  failStaleAttempt,
   parseNonNegativeIntValue,
   quoteCliArg,
 } from './control-helpers.js';
@@ -160,8 +160,8 @@ function parseInspectArgs(args) {
   if (yes && action === null) {
     return { error: 'Flag --yes requires one of --accept, --reject, --reply, --keep-open or --release.' };
   }
-  if (attempt !== null && (action === null || action === 'keep-open' || action === 'release')) {
-    return { error: 'Flag --attempt requires one of --accept, --reject or --reply.' };
+  if (attempt !== null && action === null) {
+    return { error: 'Flag --attempt requires one of --accept, --reject, --reply, --keep-open or --release.' };
   }
   if (messageId !== null) {
     if (action !== 'reply') {
@@ -174,28 +174,30 @@ function parseInspectArgs(args) {
 }
 
 function formatInspectConfirmCommand(workflowId, stepId, action, params, attempt = null) {
+  const target = `${quoteCliArg(workflowId)} ${quoteCliArg(stepId)}`;
   const attemptFlag = attempt === null ? '' : ` --attempt ${attempt}`;
   if (action === 'accept') {
-    return formatCliCommand(`inspect ${workflowId} ${stepId} --accept${attemptFlag} --yes --json`);
+    return formatCliCommand(`inspect ${target} --accept${attemptFlag} --yes --json`);
   }
   if (action === 'reject') {
     return formatCliCommand(
-      `inspect ${workflowId} ${stepId} --reject ${quoteCliArg(params.reason)}${attemptFlag} --yes --json`,
+      `inspect ${target} --reject ${quoteCliArg(params.reason)}${attemptFlag} --yes --json`,
     );
   }
   if (action === 'keep-open') {
-    return formatCliCommand(`inspect ${workflowId} ${stepId} --keep-open --yes --json`);
+    return formatCliCommand(`inspect ${target} --keep-open${attemptFlag} --yes --json`);
   }
   if (action === 'release') {
-    return formatCliCommand(`inspect ${workflowId} ${stepId} --release --yes --json`);
+    return formatCliCommand(`inspect ${target} --release${attemptFlag} --yes --json`);
   }
   const msgFlag = params.messageId ? ` --message-id ${quoteCliArg(params.messageId)}` : '';
   return formatCliCommand(
-    `inspect ${workflowId} ${stepId} --reply ${quoteCliArg(params.text)}${msgFlag}${attemptFlag} --yes --json`,
+    `inspect ${target} --reply ${quoteCliArg(params.text)}${msgFlag}${attemptFlag} --yes --json`,
   );
 }
 
 function buildFollowUpCommands(workflowId, stepId, actions, attempt, messageId = null) {
+  const target = `${quoteCliArg(workflowId)} ${quoteCliArg(stepId)}`;
   const commands = {};
   const attemptFlag = ` --attempt ${attempt}`;
   const messageFlag =
@@ -205,176 +207,92 @@ function buildFollowUpCommands(workflowId, stepId, actions, attempt, messageId =
   for (const action of actions) {
     if (action === 'accept') {
       commands.accept = formatCliCommand(
-        `inspect ${workflowId} ${stepId} --accept${attemptFlag} --yes --json`,
+        `inspect ${target} --accept${attemptFlag} --yes --json`,
       );
     } else if (action === 'reject') {
       commands.reject = formatCliCommand(
-        `inspect ${workflowId} ${stepId} --reject "<reason>"${attemptFlag} --yes --json`,
+        `inspect ${target} --reject "<reason>"${attemptFlag} --yes --json`,
       );
     } else if (action === 'reply') {
       commands.reply = formatCliCommand(
-        `inspect ${workflowId} ${stepId} --reply "<text>"${messageFlag}${attemptFlag} --yes --json`,
+        `inspect ${target} --reply "<text>"${messageFlag}${attemptFlag} --yes --json`,
       );
     } else if (action === 'skip') {
-      commands.skip = formatCliCommand(`skip ${workflowId} ${stepId}${attemptFlag} --yes --json`);
+      commands.skip = formatCliCommand(`skip ${target}${attemptFlag} --yes --json`);
     } else if (action === 'retry') {
-      commands.retry = formatCliCommand(`retry ${workflowId} ${stepId}${attemptFlag} --yes --json`);
+      commands.retry = formatCliCommand(`retry ${target}${attemptFlag} --yes --json`);
     }
   }
   return commands;
 }
 
-function verifyDispatchIdentity(show, { dispatchId, taskId, runId }) {
-  return (
-    show.dispatchId === dispatchId &&
-    (taskId === null || show.taskId === taskId) &&
-    (runId === null || show.runId === runId)
-  );
+function verifyDispatchIdentity(show, snapshot, step) {
+  return Object.entries({
+    dispatchId: step?.dispatchId,
+    taskId: step?.taskId,
+    runId: snapshot?.runId,
+    terminal: step?.terminal,
+  }).every(([key, value]) => typeof value === 'string' && value.trim().length > 0 && show[key] === value) &&
+    step.terminal !== snapshot.coordinatorTerminal;
 }
 
-async function handleKeepOpen({ store, workflowId, stepId, snapshot, env }) {
-  const stepSnap = snapshot?.steps?.[stepId] ?? null;
-  const dispatchId = stepSnap?.dispatchId ?? null;
-  const taskId = stepSnap?.taskId ?? null;
-  const runId = snapshot?.runId ?? null;
+function windowProtected(show) {
+  const identities = [show.reason, show.mode, show.state].map((value) => value?.toLowerCase?.());
+  return show.owned === false || show.observation?.exactWorker === false ||
+    ['unknown', 'unverifiable'].includes(show.liveness?.toLowerCase()) ||
+    identities.some((value) => ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised'].includes(value)) ||
+    isBorrowedOrUnownedWorker({ ...show, retained: false, keptOpen: false });
+}
+
+async function handleWindowAction({ action, store, workflowId, stepId, snapshot, expectedAttempt, env }) {
+  const step = snapshot?.steps?.[stepId];
+  const stepStatus = step?.status ?? 'pending';
+  const dispatchId = step?.dispatchId ?? null;
+  const context = { workflowId, stepId, dispatchId };
+  const release = action === 'release';
+  if (release && !isStepSettledForWindow(stepStatus)) {
+    return failWithError('STEP_NOT_SETTLED', `Refusing to release unsettled step "${stepId}" in status "${stepStatus}".`,
+      EXIT_STATE_CONFLICT, { ...context, stepStatus });
+  }
   if (!dispatchId) {
-    return failWithError(
-      'IDENTITY_UNPROVEN',
-      `Step "${stepId}" in workflow "${workflowId}" has no dispatchId to keep open.`,
-      EXIT_STATE_CONFLICT,
-      { workflowId, stepId },
-    );
+    return failWithError('IDENTITY_UNPROVEN', 'No recorded dispatch for this step.', EXIT_STATE_CONFLICT, context);
+  }
+  if (release && step.window === 'retained') {
+    return failWithError('WINDOW_PROTECTED', 'Refusing to release a retained terminal.', EXIT_STATE_CONFLICT, context);
   }
   try {
     const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
     const show = await orca.workerShow({ dispatch: dispatchId });
-    if (!verifyDispatchIdentity(show, { dispatchId, taskId, runId })) {
-      return failWithError(
-        'IDENTITY_UNPROVEN',
-        `Dispatch identity mismatch for step "${stepId}".`,
-        EXIT_STATE_CONFLICT,
-        { workflowId, stepId, dispatchId },
-      );
+    const current = store.readSnapshot(workflowId);
+    const latest = current?.steps?.[stepId];
+    if ((latest?.attempt ?? 0) !== expectedAttempt) {
+      return failStaleAttempt(workflowId, stepId, expectedAttempt, latest?.attempt ?? 0);
     }
-    if (isBorrowedOrUnownedWorker(show) && show.retained !== true && show.keptOpen !== true) {
-      return failWithError(
-        'WINDOW_PROTECTED',
-        `Refusing to change window state for borrowed or unowned terminal of step "${stepId}".`,
-        EXIT_STATE_CONFLICT,
-        { workflowId, stepId, dispatchId },
-      );
+    if (!verifyDispatchIdentity(show, snapshot, step) || !verifyDispatchIdentity(show, current, latest)) {
+      return failWithError('IDENTITY_UNPROVEN', 'Worker identity does not match the recorded Run, Dispatch, Task and terminal.',
+        EXIT_STATE_CONFLICT, context);
     }
-    await orca.workerKeepOpen({ dispatchId });
-    try {
-      const ownership = store.readOwnership(workflowId);
-      if (!checkOwnershipLive(ownership).live) {
-        const nextSteps = {
-          ...(snapshot?.steps ?? {}),
-          [stepId]: {
-            ...stepSnap,
-            window: 'retained',
-          },
-        };
-        store.writeSnapshot(workflowId, {
-          ...snapshot,
-          steps: nextSteps,
-        });
-      }
-    } catch {
-      undefined;
+    const window = deriveWindowState(show);
+    if (windowProtected(show) || window === 'unknown' ||
+        (release && (latest.window === 'retained' || window === 'retained' || show.retained || show.keptOpen))) {
+      return failWithError('WINDOW_PROTECTED', 'Refusing to change a protected or unverified terminal.',
+        EXIT_STATE_CONFLICT, { ...context, window });
     }
-    return writeJson(
-      okResponse({
-        workflowId,
-        stepId,
-        dispatchId,
-        window: 'retained',
-        nextAction: formatStatusCommand(workflowId),
-      }),
-      EXIT_OK,
-    );
-  } catch (error) {
-    return failControlError(error, { workflowId, stepId, dispatchId });
-  }
-}
-
-async function handleRelease({ workflowId, stepId, snapshot, env }) {
-  const stepSnap = snapshot?.steps?.[stepId] ?? null;
-  const stepStatus = stepSnap?.status ?? 'pending';
-  const dispatchId = stepSnap?.dispatchId ?? null;
-  const taskId = stepSnap?.taskId ?? null;
-  const runId = snapshot?.runId ?? null;
-
-  if (!isStepSettledForWindow(stepStatus)) {
-    return failWithError(
-      'STEP_NOT_SETTLED',
-      `Refusing to release unsettled step "${stepId}" in status "${stepStatus}".`,
-      EXIT_STATE_CONFLICT,
-      { workflowId, stepId, stepStatus },
-    );
-  }
-
-  if (!dispatchId) {
-    return failWithError(
-      'IDENTITY_UNPROVEN',
-      `Refusing to release step "${stepId}" without a dispatchId.`,
-      EXIT_STATE_CONFLICT,
-      { workflowId, stepId, stepStatus },
-    );
-  }
-
-  if (stepSnap?.window === 'retained') {
-    return failWithError(
-      'WINDOW_PROTECTED',
-      `Refusing to release retained terminal for step "${stepId}".`,
-      EXIT_STATE_CONFLICT,
-      { workflowId, stepId, dispatchId, window: 'retained' },
-    );
-  }
-
-  try {
-    const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
-    const show = await orca.workerShow({ dispatch: dispatchId });
-    if (!verifyDispatchIdentity(show, { dispatchId, taskId, runId })) {
-      return failWithError(
-        'IDENTITY_UNPROVEN',
-        `Dispatch identity mismatch for step "${stepId}".`,
-        EXIT_STATE_CONFLICT,
-        { workflowId, stepId, dispatchId },
-      );
+    if (release && (!isStepSettledForWindow(latest.status) || !isWorkerProvenEnded(show))) {
+      return failWithError('STEP_NOT_ENDED', 'Refusing to release a worker that is not proven ended.',
+        EXIT_STATE_CONFLICT, { ...context, liveness: show.liveness ?? null });
     }
-    if (!isWorkerProvenEnded(show)) {
-      return failWithError(
-        'STEP_NOT_ENDED',
-        `Refusing to release step "${stepId}": worker is not proven ended.`,
-        EXIT_STATE_CONFLICT,
-        { workflowId, stepId, dispatchId, liveness: show.liveness ?? null },
-      );
-    }
-    const currentWindow = deriveWindowState(show);
-    if (currentWindow === 'retained' || currentWindow === 'unknown' || isBorrowedOrUnownedWorker(show)) {
-      return failWithError(
-        'WINDOW_PROTECTED',
-        `Refusing to release protected or unknown terminal (${currentWindow}) for step "${stepId}".`,
-        EXIT_STATE_CONFLICT,
-        { workflowId, stepId, dispatchId, window: currentWindow },
-      );
+
+    const nextAction = formatStatusCommand(workflowId);
+    if (!release) {
+      await orca.workerKeepOpen({ dispatchId });
+      return writeJson(okResponse({ ...context, window: 'retained', nextAction }), EXIT_OK);
     }
     const released = await orca.workerRelease({ dispatch: dispatchId });
-    const nextWindow = ['retained', 'released'].includes(released.state) ? released.state : currentWindow;
-    return writeJson(
-      okResponse({
-        workflowId,
-        stepId,
-        dispatchId,
-        state: released.state,
-        window: nextWindow,
-        nextAction: formatStatusCommand(workflowId),
-      }),
-      EXIT_OK,
-    );
+    const nextWindow = ['retained', 'released'].includes(released.state) ? released.state : window;
+    return writeJson(okResponse({ ...context, state: released.state, window: nextWindow, nextAction }), EXIT_OK);
   } catch (error) {
-    return failControlError(error, { workflowId, stepId, dispatchId });
+    return failControlError(error, context);
   }
 }
 
@@ -428,6 +346,11 @@ export async function inspectCommand(args, env = process.env) {
 
   const status = statusFromSnapshot(snapRes.snapshot);
   const step = snapRes.snapshot?.steps?.[stepId];
+  const currentAttempt = step?.attempt ?? 0;
+  const expectedAttempt = parsed.attempt ?? currentAttempt;
+  if (parsed.yes && expectedAttempt !== currentAttempt) {
+    return failStaleAttempt(workflowId, stepId, expectedAttempt, currentAttempt);
+  }
   if (parsed.action === 'reply') {
     const messageId = step?.question?.messageId;
     if (!messageId || (parsed.params.messageId && parsed.params.messageId !== messageId)) {
@@ -436,7 +359,6 @@ export async function inspectCommand(args, env = process.env) {
       });
     }
     parsed.params.messageId = messageId;
-    parsed.attempt ??= step.attempt;
   }
   if (!parsed.yes) {
     return failWithError(
@@ -452,18 +374,14 @@ export async function inspectCommand(args, env = process.env) {
           stepId,
           parsed.action,
           parsed.params,
-          parsed.attempt,
+          expectedAttempt,
         ),
       },
     );
   }
 
-  if (parsed.action === 'keep-open') {
-    return handleKeepOpen({ store, workflowId, stepId, snapshot: snapRes.snapshot, env });
-  }
-
-  if (parsed.action === 'release') {
-    return handleRelease({ workflowId, stepId, snapshot: snapRes.snapshot, env });
+  if (parsed.action === 'keep-open' || parsed.action === 'release') {
+    return handleWindowAction({ action: parsed.action, store, workflowId, stepId, snapshot: snapRes.snapshot, expectedAttempt, env });
   }
 
   try {
@@ -473,7 +391,7 @@ export async function inspectCommand(args, env = process.env) {
       action: parsed.action,
       stepId,
       params: parsed.params,
-      expectedAttempt: parsed.attempt ?? undefined,
+      expectedAttempt,
       env,
       home: store.root,
     });
