@@ -709,7 +709,12 @@ test('#12 write lock is retained after invalid report or rejection when worker i
     assert.equal(held[0].workflowId, workflowId);
     assert.equal(store.readSnapshot(workflowId).steps.w1.lockHeld, true);
     assert.ok(out.result.pendingCleanup.some((e) => e.dispatchId === 'ctx_12'));
-    const next = initWorkflow(temp.home, ws, { version: 1, steps: store.readPlan(workflowId).steps });
+    const nested = path.join(ws, 'src');
+    fs.mkdirSync(nested, { recursive: true });
+    const next = initWorkflow(temp.home, nested, {
+      version: 1,
+      steps: [{ ...store.readPlan(workflowId).steps[0], paths: ['keep.js'] }],
+    });
     const previous = { dispatchId: 'ctx_12', taskId: 'task_12', runId: 'run_12', state: 'failed', liveness: 'exited', terminal: 'term_ctx_12', workspace: 'ws::1' };
     const other = makeFakeOrca([
       ...bindRules('run_other'),

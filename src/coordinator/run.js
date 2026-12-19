@@ -337,7 +337,7 @@ export async function runCoordinator({
           return false;
         }
         const { released } = writeLocks.release({
-          workflowId: holder.workflowId, stepId: holder.stepId, workspaceRoot: source.workspaceRoot,
+          workflowId: holder.workflowId, stepId: holder.stepId, workspaceRoot: store.readSource(holder.workflowId).workspaceRoot,
         });
         if (released) {
           latest.steps[holder.stepId].lockHeld = false;
