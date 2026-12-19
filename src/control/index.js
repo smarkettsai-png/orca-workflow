@@ -17,6 +17,8 @@ const WORKFLOW_ACTION_SET = new Set(WORKFLOW_ACTIONS);
 const STEP_ACTION_SET = new Set(STEP_ACTIONS);
 const CONTROL_ACTION_SET = new Set(CONTROL_ACTIONS);
 
+const SETTLED_STATUSES = new Set([...TERMINAL_STATUSES, 'unknown']);
+
 const SKIPPABLE_STEP_STATUSES = new Set([
   'pending',
   'dispatching',
@@ -119,7 +121,7 @@ function findPlanStep(store, workflowId, stepId) {
 
 export function availableActions(snapshot, stepId = null) {
   const workflowStatus = statusFromSnapshot(snapshot);
-  const settled = TERMINAL_STATUSES.has(workflowStatus);
+  const settled = SETTLED_STATUSES.has(workflowStatus);
 
   if (stepId === null || stepId === undefined) {
     if (settled) {
@@ -139,7 +141,7 @@ export function availableActions(snapshot, stepId = null) {
 
   const stepStatus = getStepStatus(snapshot, stepId);
   if (settled) {
-    return stepStatus === 'failed' ? ['retry'] : [];
+    return [];
   }
 
   const actions = [];
@@ -151,9 +153,6 @@ export function availableActions(snapshot, stepId = null) {
   }
   if (SKIPPABLE_STEP_STATUSES.has(stepStatus)) {
     actions.push('skip');
-  }
-  if (stepStatus === 'failed') {
-    actions.push('retry');
   }
   return actions;
 }
@@ -263,7 +262,14 @@ function normalizeControlParams(action, params) {
   return {};
 }
 
-export function submitControl({ store, workflowId, action, stepId = null, params = {} }) {
+export function submitControl({
+  store,
+  workflowId,
+  action,
+  stepId = null,
+  params = {},
+  expectedAttempt = undefined,
+}) {
   if (typeof action !== 'string' || !CONTROL_ACTION_SET.has(action)) {
     throw createControlError(
       'INVALID_ARGUMENT',
@@ -282,12 +288,34 @@ export function submitControl({ store, workflowId, action, stepId = null, params
     );
   }
 
+  if (WORKFLOW_ACTION_SET.has(action) && expectedAttempt !== undefined && expectedAttempt !== null) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      `Workflow action "${action}" does not accept expectedAttempt.`,
+      { workflowId, action, expectedAttempt },
+    );
+  }
+
   if (STEP_ACTION_SET.has(action) && (typeof stepId !== 'string' || stepId.trim().length === 0)) {
     throw createControlError(
       'INVALID_ARGUMENT',
       EXIT_INPUT_ERROR,
       `Step action "${action}" requires a non-empty stepId.`,
       { workflowId, action },
+    );
+  }
+
+  if (
+    expectedAttempt !== undefined &&
+    expectedAttempt !== null &&
+    (typeof expectedAttempt !== 'number' || !Number.isSafeInteger(expectedAttempt) || expectedAttempt < 0)
+  ) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      'expectedAttempt must be a non-negative safe integer.',
+      { workflowId, action, stepId, expectedAttempt },
     );
   }
 
@@ -303,8 +331,24 @@ export function submitControl({ store, workflowId, action, stepId = null, params
   const workflowStatus = statusFromSnapshot(snapshot);
   const allowed = availableActions(snapshot, normalizedStepId);
 
+  if (action === 'retry') {
+    throw createControlError(
+      'ACTION_NOT_AVAILABLE',
+      EXIT_STATE_CONFLICT,
+      'Action "retry" is not available in this wave.',
+      {
+        workflowId,
+        stepId: normalizedStepId,
+        status: workflowStatus,
+        stepStatus: getStepStatus(snapshot, normalizedStepId),
+        action,
+        availableActions: allowed,
+      },
+    );
+  }
+
   if (!allowed.includes(action)) {
-    if (TERMINAL_STATUSES.has(workflowStatus)) {
+    if (SETTLED_STATUSES.has(workflowStatus)) {
       const message =
         normalizedStepId === null
           ? `Workflow "${workflowId}" is already settled with status "${workflowStatus}".`
@@ -337,10 +381,12 @@ export function submitControl({ store, workflowId, action, stepId = null, params
   }
 
   const normalizedParams = normalizeControlParams(action, params);
-  const expectedAttempt =
+  const resolvedExpectedAttempt =
     normalizedStepId === null
       ? null
-      : (normalizeStepEntry(getRawStepEntry(snapshot, normalizedStepId))?.attempt ?? 0);
+      : expectedAttempt !== undefined && expectedAttempt !== null
+        ? expectedAttempt
+        : (normalizeStepEntry(getRawStepEntry(snapshot, normalizedStepId))?.attempt ?? 0);
   const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
   const requestId = `req_${crypto.randomUUID()}`;
 
@@ -348,7 +394,7 @@ export function submitControl({ store, workflowId, action, stepId = null, params
     requestId,
     action,
     stepId: normalizedStepId,
-    expectedAttempt,
+    expectedAttempt: resolvedExpectedAttempt,
     snapshotSeq,
     params: normalizedParams,
   });
@@ -356,7 +402,7 @@ export function submitControl({ store, workflowId, action, stepId = null, params
   return {
     requestId,
     snapshotSeq,
-    expectedAttempt,
+    expectedAttempt: resolvedExpectedAttempt,
   };
 }
 

@@ -7,6 +7,7 @@ import {
   formatStatusCommand,
   openStore,
   readSnapshotSafe,
+  requireFlagValue,
   statusFromSnapshot,
 } from '../args.js';
 import {
@@ -46,17 +47,43 @@ export function parseWorkflowControlArgs(command, args) {
   return { workflowId, yes };
 }
 
-export function parseStepControlArgs(command, args) {
+export function parseNonNegativeIntValue(raw, flag) {
+  if (typeof raw !== 'string' || !/^(0|[1-9][0-9]*)$/.test(raw)) {
+    return { error: `Flag ${flag} requires a non-negative integer.` };
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    return { error: `Flag ${flag} requires a safe non-negative integer.` };
+  }
+  return { value };
+}
+
+export function parseStepControlArgs(command, args, { allowAttempt = false } = {}) {
   let workflowId = null;
   let stepId = null;
   let yes = false;
+  let attempt = null;
 
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
     if (arg === '--json') {
       continue;
     }
     if (arg === '--yes') {
       yes = true;
+      continue;
+    }
+    if (allowAttempt && arg === '--attempt') {
+      const valueRes = requireFlagValue(args, i, '--attempt');
+      if (valueRes.error) {
+        return { error: valueRes.error };
+      }
+      const intRes = parseNonNegativeIntValue(valueRes.value, '--attempt');
+      if (intRes.error) {
+        return { error: intRes.error };
+      }
+      attempt = intRes.value;
+      i = valueRes.nextIndex;
       continue;
     }
     if (arg.startsWith('-')) {
@@ -80,11 +107,12 @@ export function parseStepControlArgs(command, args) {
     return { error: `Command ${command} requires a <stepId> argument.` };
   }
 
-  return { workflowId, stepId, yes };
+  return { workflowId, stepId, yes, attempt };
 }
 
-export function formatStepConfirmCommand(command, workflowId, stepId) {
-  return formatCliCommand(`${command} ${workflowId} ${stepId} --yes --json`);
+export function formatStepConfirmCommand(command, workflowId, stepId, attempt = null) {
+  const attemptFlag = attempt === null ? '' : ` --attempt ${attempt}`;
+  return formatCliCommand(`${command} ${workflowId} ${stepId}${attemptFlag} --yes --json`);
 }
 
 export function formatWorkflowConfirmCommand(command, workflowId) {

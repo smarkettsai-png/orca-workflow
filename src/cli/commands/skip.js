@@ -23,7 +23,7 @@ import {
 } from './control-helpers.js';
 
 export async function skipCommand(args, env = process.env) {
-  const parsed = parseStepControlArgs('skip', args);
+  const parsed = parseStepControlArgs('skip', args, { allowAttempt: true });
   if (parsed.error) {
     return failInvalidArgument(parsed.error);
   }
@@ -61,7 +61,7 @@ export async function skipCommand(args, env = process.env) {
         stepId,
         status,
         affected,
-        nextAction: formatStepConfirmCommand('skip', workflowId, stepId),
+        nextAction: formatStepConfirmCommand('skip', workflowId, stepId, parsed.attempt),
       },
     );
   }
@@ -72,6 +72,7 @@ export async function skipCommand(args, env = process.env) {
       workflowId,
       action: 'skip',
       stepId,
+      expectedAttempt: parsed.attempt ?? undefined,
     });
     return writeJson(
       okResponse({

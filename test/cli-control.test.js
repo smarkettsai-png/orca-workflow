@@ -178,7 +178,7 @@ test('pause and resume enforce --yes, check availability, and write requests', a
   }
 });
 
-test('skip prints downstream impact, requires --yes, and retry enforces failed state', async () => {
+test('skip prints downstream impact, requires --yes, and retry returns ACTION_NOT_AVAILABLE', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
   const before = snapshotRepo();
@@ -187,10 +187,42 @@ test('skip prints downstream impact, requires --yes, and retry enforces failed s
       status: 'running',
       runId: 'run-dag',
       coordinatorTerminal: 'term-dag',
+      paused: false,
+      lastSeq: 1,
       steps: {
-        scan: { status: 'failed', attempt: 2, dispatchId: 'ctx-scan', taskId: 'task-scan' },
-        'review-step': { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
-        build: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+        scan: {
+          status: 'failed',
+          attempt: 2,
+          dispatchId: 'ctx-scan',
+          taskId: 'task-scan',
+          reason: 'failed check',
+          verdict: 'failed',
+          summary: 'scan failed',
+          evidence: ['log.txt:1'],
+          specFile: 'C:/tmp/scan.md',
+        },
+        'review-step': {
+          status: 'pending',
+          attempt: 0,
+          dispatchId: null,
+          taskId: null,
+          reason: null,
+          verdict: null,
+          summary: null,
+          evidence: [],
+          specFile: null,
+        },
+        build: {
+          status: 'pending',
+          attempt: 0,
+          dispatchId: null,
+          taskId: null,
+          reason: null,
+          verdict: null,
+          summary: null,
+          evidence: [],
+          specFile: null,
+        },
       },
     });
 
@@ -206,7 +238,18 @@ test('skip prints downstream impact, requires --yes, and retry enforces failed s
     assert.equal(skipNoYesEnv.data.nextAction, CLI + ' skip wf-dag scan --yes --json');
     assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
 
-    const skipOk = await runCli(['skip', 'wf-dag', 'scan', '--yes', '--json'], {
+    const skipWithAttemptNoYes = await runCli(
+      ['skip', 'wf-dag', 'scan', '--attempt', '1', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(skipWithAttemptNoYes.exitCode, 4);
+    assert.equal(
+      parseEnvelope(skipWithAttemptNoYes).data.nextAction,
+      CLI + ' skip wf-dag scan --attempt 1 --yes --json',
+    );
+    assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
+
+    const skipOk = await runCli(['skip', 'wf-dag', 'scan', '--attempt', '1', '--yes', '--json'], {
       cwd: temp.home,
       env: temp.env,
     });
@@ -225,13 +268,12 @@ test('skip prints downstream impact, requires --yes, and retry enforces failed s
     assert.equal(parseEnvelope(retryNoYes).error.code, 'CONFIRMATION_REQUIRED');
     assert.equal(parseEnvelope(retryNoYes).data.nextAction, CLI + ' retry wf-dag scan --yes --json');
 
-    const retryOk = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
+    const retryRunning = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
       cwd: temp.home,
       env: temp.env,
     });
-    assert.equal(retryOk.exitCode, 0);
-    const retryOkEnv = parseEnvelope(retryOk);
-    assert.equal(retryOkEnv.data.status, 'pending');
+    assert.equal(retryRunning.exitCode, 4);
+    assert.equal(parseEnvelope(retryRunning).error.code, 'ACTION_NOT_AVAILABLE');
 
     const retryBadStepState = await runCli(['retry', 'wf-dag', 'build', '--yes', '--json'], {
       cwd: temp.home,
@@ -255,15 +297,39 @@ test('skip prints downstream impact, requires --yes, and retry enforces failed s
     assert.equal(parseEnvelope(retryUnknownStep).error.code, 'NOT_FOUND');
 
     const { requests } = store.readControlRequests('wf-dag');
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 1);
     assert.equal(requests[0].action, 'skip');
     assert.equal(requests[0].stepId, 'scan');
-    assert.equal(requests[0].expectedAttempt, 2);
+    assert.equal(requests[0].expectedAttempt, 1);
     assert.deepEqual(requests[0].params, {});
-    assert.equal(requests[1].action, 'retry');
-    assert.equal(requests[1].stepId, 'scan');
-    assert.equal(requests[1].expectedAttempt, 2);
-    assert.deepEqual(requests[1].params, {});
+
+    seedDagWorkflow(store, 'wf-dag-failed', {
+      status: 'failed',
+      runId: 'run-dag-failed',
+      coordinatorTerminal: 'term-dag-failed',
+      paused: false,
+      lastSeq: 1,
+      steps: {
+        scan: {
+          status: 'failed',
+          attempt: 1,
+          dispatchId: 'ctx-scan-f',
+          taskId: 'task-scan-f',
+          reason: 'failed',
+          verdict: 'failed',
+          summary: 'failed',
+          evidence: [],
+          specFile: null,
+        },
+      },
+    });
+    const retrySettled = await runCli(['retry', 'wf-dag-failed', 'scan', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(retrySettled.exitCode, 4);
+    assert.equal(parseEnvelope(retrySettled).error.code, 'ACTION_NOT_AVAILABLE');
+    assert.deepEqual(store.readControlRequests('wf-dag-failed').requests, []);
 
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -271,7 +337,7 @@ test('skip prints downstream impact, requires --yes, and retry enforces failed s
   }
 });
 
-test('inspect supports read-only commands, accept, reject, reply and preserves special text', async () => {
+test('inspect supports read-only commands with --attempt, accept, reject, reply and preserves special text', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
   const before = snapshotRepo();
@@ -280,6 +346,8 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
       status: 'waiting',
       runId: 'run-ins',
       coordinatorTerminal: 'term-ins',
+      paused: false,
+      lastSeq: 3,
       steps: {
         scan: {
           status: 'waiting_human',
@@ -287,13 +355,18 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
           dispatchId: 'ctx-scan',
           taskId: 'task-scan',
           reason: 'Need clarification',
+          verdict: null,
+          summary: null,
+          evidence: [],
+          specFile: 'C:/tmp/scan.md',
         },
         'review-step': {
           status: 'awaiting_acceptance',
           attempt: 3,
           dispatchId: 'ctx-rev',
           taskId: 'task-rev',
-          verdict: 'review_required',
+          reason: null,
+          verdict: 'needs_review',
           summary: 'Ready for human review',
           evidence: ['src/index.js:12'],
           specFile: 'C:/tmp/review-step.md',
@@ -309,19 +382,21 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
     const viewReviewEnv = parseEnvelope(viewReview);
     assert.equal(viewReviewEnv.data.id, 'review-step');
     assert.equal(viewReviewEnv.data.specFile, 'C:/tmp/review-step.md');
+    assert.equal(viewReviewEnv.data.snapshot.verdict, 'needs_review');
     assert.deepEqual(viewReviewEnv.data.availableActions, ['accept', 'reject', 'skip']);
     assert.equal(
       viewReviewEnv.data.commands.accept,
-      CLI + ' inspect wf-ins review-step --accept --yes --json',
+      CLI + ' inspect wf-ins review-step --accept --attempt 3 --yes --json',
     );
     assert.equal(
       viewReviewEnv.data.commands.reject,
-      CLI + ' inspect wf-ins review-step --reject "<reason>" --yes --json',
+      CLI + ' inspect wf-ins review-step --reject "<reason>" --attempt 3 --yes --json',
     );
     assert.equal(
       viewReviewEnv.data.commands.skip,
-      CLI + ' skip wf-ins review-step --yes --json',
+      CLI + ' skip wf-ins review-step --attempt 3 --yes --json',
     );
+    assert.equal('retry' in viewReviewEnv.data.commands, false);
 
     const viewHuman = await runCli(['inspect', 'wf-ins', 'scan', '--json'], {
       cwd: temp.home,
@@ -332,7 +407,11 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
     assert.deepEqual(viewHumanEnv.data.availableActions, ['reply', 'skip']);
     assert.equal(
       viewHumanEnv.data.commands.reply,
-      CLI + ' inspect wf-ins scan --reply "<text>" --yes --json',
+      CLI + ' inspect wf-ins scan --reply "<text>" --attempt 1 --yes --json',
+    );
+    assert.equal(
+      viewHumanEnv.data.commands.skip,
+      CLI + ' skip wf-ins scan --attempt 1 --yes --json',
     );
 
     const acceptNoYes = await runCli(['inspect', 'wf-ins', 'review-step', '--accept', '--json'], {
@@ -346,23 +425,23 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
       CLI + ' inspect wf-ins review-step --accept --yes --json',
     );
 
-    const acceptOk = await runCli(['inspect', 'wf-ins', 'review-step', '--accept', '--yes', '--json'], {
-      cwd: temp.home,
-      env: temp.env,
-    });
+    const acceptOk = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--accept', '--attempt', '2', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
     assert.equal(acceptOk.exitCode, 0);
     assert.equal(parseEnvelope(acceptOk).data.status, 'pending');
 
     const rejectReason = '拒絕原因: 包含 "雙引號" 與 \'單引號\'\n第二行內容 100%';
     const rejectNoYes = await runCli(
-      ['inspect', 'wf-ins', 'review-step', '--reject', rejectReason, '--json'],
+      ['inspect', 'wf-ins', 'review-step', '--reject', rejectReason, '--attempt', '3', '--json'],
       { cwd: temp.home, env: temp.env },
     );
     assert.equal(rejectNoYes.exitCode, 4);
     assert.equal(parseEnvelope(rejectNoYes).error.code, 'CONFIRMATION_REQUIRED');
     assert.equal(
       parseEnvelope(rejectNoYes).data.nextAction,
-      CLI + ` inspect wf-ins review-step --reject ${JSON.stringify(rejectReason)} --yes --json`,
+      CLI + ` inspect wf-ins review-step --reject ${JSON.stringify(rejectReason)} --attempt 3 --yes --json`,
     );
 
     const rejectOk = await runCli(
@@ -373,7 +452,7 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
 
     const replyText = '回覆內容: "允許繼續" \'ok\'\n- 第一項\n- 第二項';
     const replyOk = await runCli(
-      ['inspect', 'wf-ins', 'scan', '--reply', replyText, '--yes', '--json'],
+      ['inspect', 'wf-ins', 'scan', '--reply', replyText, '--attempt', '0', '--yes', '--json'],
       { cwd: temp.home, env: temp.env },
     );
     assert.equal(replyOk.exitCode, 0);
@@ -391,6 +470,20 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
     );
     assert.equal(missingReplyVal.exitCode, 2);
     assert.equal(parseEnvelope(missingReplyVal).error.code, 'INVALID_ARGUMENT');
+
+    const attemptWithoutAction = await runCli(
+      ['inspect', 'wf-ins', 'scan', '--attempt', '1', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(attemptWithoutAction.exitCode, 2);
+    assert.equal(parseEnvelope(attemptWithoutAction).error.code, 'INVALID_ARGUMENT');
+
+    const badAttempt = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--accept', '--attempt', '-1', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(badAttempt.exitCode, 2);
+    assert.equal(parseEnvelope(badAttempt).error.code, 'INVALID_ARGUMENT');
 
     const wrongAction = await runCli(
       ['inspect', 'wf-ins', 'scan', '--accept', '--yes', '--json'],
@@ -410,7 +503,7 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
     assert.equal(requests.length, 3);
     assert.equal(requests[0].action, 'accept');
     assert.equal(requests[0].stepId, 'review-step');
-    assert.equal(requests[0].expectedAttempt, 3);
+    assert.equal(requests[0].expectedAttempt, 2);
     assert.deepEqual(requests[0].params, {});
     assert.equal(requests[1].action, 'reject');
     assert.equal(requests[1].stepId, 'review-step');
@@ -418,9 +511,52 @@ test('inspect supports read-only commands, accept, reject, reply and preserves s
     assert.deepEqual(requests[1].params, { reason: rejectReason });
     assert.equal(requests[2].action, 'reply');
     assert.equal(requests[2].stepId, 'scan');
-    assert.equal(requests[2].expectedAttempt, 1);
+    assert.equal(requests[2].expectedAttempt, 0);
     assert.deepEqual(requests[2].params, { text: replyText });
 
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('stop, skip and pause reject unknown workflow with ALREADY_SETTLED and write no request', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedDagWorkflow(store, 'wf-unknown', {
+      status: 'unknown',
+      runId: 'run-unknown',
+      coordinatorTerminal: 'term-unknown',
+      paused: false,
+      lastSeq: 1,
+      steps: {
+        scan: {
+          status: 'running',
+          attempt: 1,
+          dispatchId: 'ctx-scan',
+          taskId: 'task-scan',
+          reason: 'stop_unknown',
+          verdict: null,
+          summary: null,
+          evidence: [],
+          specFile: null,
+        },
+      },
+    });
+
+    for (const args of [
+      ['stop', 'wf-unknown', '--yes', '--json'],
+      ['skip', 'wf-unknown', 'scan', '--yes', '--json'],
+      ['pause', 'wf-unknown', '--yes', '--json'],
+    ]) {
+      const res = await runCli(args, { cwd: temp.home, env: temp.env });
+      assert.equal(res.exitCode, 4);
+      assert.equal(parseEnvelope(res).error.code, 'ALREADY_SETTLED');
+    }
+
+    assert.deepEqual(store.readControlRequests('wf-unknown').requests, []);
     assert.deepEqual(snapshotRepo(), before);
   } finally {
     temp.cleanup();
