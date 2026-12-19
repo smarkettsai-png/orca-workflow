@@ -74,11 +74,12 @@ W5-A 擁有 `src/coordinator/`、`src/orca/`、`src/store/`、`src/control/`、`
 
 - 快照的步驟另加：`startedAt`、`endedAt`（ISO 字串或 `null`）、`lastActivityAt`、`stalled`（布林）、
   `question`（`{ messageId, text }` 或 `null`）、`window`（`open`、`retained`、`released`、`recycled`、`unknown`）、
-  `attempts`（舊嘗試清單，每筆 `{ attempt, dispatchId, status, reason }`）。流程另加 `startedAt`。
+  `attempts`（舊嘗試清單，每筆 `{ attempt, dispatchId, status, reason }`）、`terminal`（目前嘗試的工作者終端或 `null`）。流程另加 `startedAt`。
 - Orca 用戶端另加：`workerRead({ dispatchId, maxBytes })` → `{ text }`；`terminalSwitch({ terminal })`；
   `workerKeepOpen({ dispatchId })`；`runUse({ runId })`；`reply({ messageId, text })`。失敗一律丟 `OrcaError`。
 - 控制介面：`availableActions` 對已確認結束的失敗步驟提供 `retry`，對 `waiting_human` 且有 `question` 的步驟提供 `reply`。
-  `submitControl` 對已結算流程的 `retry` 會先依 W5-A 的接管流程啟動新協調者，再寫入要求。
+  `submitControl` 一律回傳 Promise，呼叫端都要 `await`。對已結算流程的 `retry` 會先依 W5-A 的接管流程啟動新協調者，再寫入要求。
+  `reply` 未帶 `params.messageId` 時，`submitControl` 以快照中的 `question.messageId` 補上。
   W5-B 的畫面與 CLI 呼叫同一組 `availableActions`、`submitControl`、`controlOutcome`、`describeStep`、`affectedDownstream`。
 
 真實 Orca、AGY 與 Pi 的 P01–P11 實機驗證由使用者執行，不交給工作者。
