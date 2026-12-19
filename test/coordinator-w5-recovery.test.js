@@ -123,6 +123,16 @@ function bindRules(runId) {
   ];
 }
 
+function ownedWorkerShowRule(runId, dispatchId, taskId) {
+  return {
+    match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'],
+    stdout: { ok: true, result: {
+      runId, dispatchId, taskId, terminal: `term_${dispatchId}`, state: 'running', workspace: 'ws_1::ws',
+      liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
+    } },
+  };
+}
+
 function workerStartRule(runId, dispatchId, taskId, extra = {}) {
   return {
     match: ['orchestration', 'worker-start'],
@@ -723,6 +733,7 @@ test('retry of a running or unproven step is rejected', async () => {
     [
       ...bindRules('run_retry_rej'),
       workerStartRule('run_retry_rej', 'ctx_live', 'task_live'),
+      ownedWorkerShowRule('run_retry_rej', 'ctx_live', 'task_live'),
       workerStartRule('run_retry_rej', 'ctx_unp', 'task_unp'),
       {
         match: ['orchestration', 'worker-show'],
@@ -1512,6 +1523,8 @@ test('write lock releases on proven stop and stays held for unverifiable rejecti
     const fake = makeFakeOrca([
       ...bindRules(`run_wl_${name}`),
       workerStartRule(`run_wl_${name}`, `ctx_wl_${name}`, `task_wl_${name}`),
+      ...(['skip', 'stop_ok', 'stop_unproven'].includes(name)
+        ? [ownedWorkerShowRule(`run_wl_${name}`, `ctx_wl_${name}`, `task_wl_${name}`)] : []),
       ...setupRules(`run_wl_${name}`, `ctx_wl_${name}`, `task_wl_${name}`),
       { match: ['orchestration', 'check'], delayMs: 80, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
     ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_wl_${name}` } });

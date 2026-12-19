@@ -453,6 +453,14 @@ test('stop while running settles cancelled when worker-stop returns closed_agent
         exitCode: 0,
       },
       {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['--full'],
+        stdout: workerStartFixture({
+          runId: 'run_s1', dispatchId: 'ctx_stop_ok', state: 'running',
+          liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
+        }),
+      },
+      {
         match: ['orchestration', 'check'],
         delayMs: 250,
         stdout: { ok: true, result: { messages: [] } },
@@ -528,6 +536,14 @@ test('stop while running settles unknown when worker-stop fails with stop_unknow
         match: ['orchestration', 'worker-start'],
         stdout: workerStartFixture({ runId: 'run_s2', dispatchId: 'ctx_stop_u' }),
         exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['--full'],
+        stdout: workerStartFixture({
+          runId: 'run_s2', dispatchId: 'ctx_stop_u', state: 'running',
+          liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
+        }),
       },
       {
         match: ['orchestration', 'check'],

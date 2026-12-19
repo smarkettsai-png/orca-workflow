@@ -983,6 +983,10 @@ test('#8 scoped stop rejects stale or malformed stopScope and accepts matching s
   const fake = makeFakeOrca([
     ...bindRules('run_8'),
     workerStartRule('run_8', 'ctx_8', 'task_8'),
+    { match: ['orchestration', 'worker-show'], matchContains: ['ctx_8', '--full'], stdout: { ok: true, result: {
+      runId: 'run_8', taskId: 'task_8', dispatchId: 'ctx_8', terminal: 'term_ctx_8', state: 'running', workspace: 'ws_1::ws',
+      liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
+    } } },
     { match: ['orchestration', 'check'], delayMs: 80, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
     { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: 'ctx_8', state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
   ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_c8' } });
@@ -1073,6 +1077,10 @@ for (const interruptedFile of ['events.jsonl', 'control-receipts.jsonl']) {
     });
     const first = makeFakeOrca([
       ...takeoverRules(runId),
+      { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: true, result: {
+        ...identity, terminal: 'term_ctx_crash', state: 'running', liveness: 'alive', workspace: 'ws_1::ws',
+        terminalState: 'active', observation: { exactWorker: true },
+      } } },
       { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: identity.dispatchId, state: 'stopped', processAction: 'closed_agent_terminal' } } },
     ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_stop' } });
     t.after(first.cleanup);
@@ -1165,28 +1173,102 @@ test('fix3 restores applied control receipts even when the snapshot already incl
   assert.equal(fake.readCalls().some(({ argv }) => argv[1] === 'reply'), false);
 });
 
-test('fix3 scoped stop releases a writer lock acquired before any dispatch intent', async (t) => {
-  const temp = makeTempHome();
-  t.after(temp.cleanup);
-  const workspaceRoot = fs.mkdtempSync(path.join(temp.home, 'ws-'));
-  const { store, workflowId } = initWorkflow(temp.home, workspaceRoot, {
-    version: 1, steps: [{ id: 'w', agent: 'antigravity', task: 'Write.', access: 'write', paths: ['a.txt'], accept: 'review' }],
+for (const mode of ['stop', 'skip', 'wrong attempt', 'dispatched lock', 'unresolved intent']) {
+  test(`fix4 ${mode}: only a writer lock acquired before intent is released`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspaceRoot = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const { store, workflowId } = initWorkflow(temp.home, workspaceRoot, {
+      version: 1, steps: [{ id: 'w', agent: 'antigravity', task: 'Write.', access: 'write', paths: ['a.txt'], accept: 'review' }],
+    });
+    const runId = 'run_no_intent';
+    const locks = createWriteLockManager(temp.home);
+    assert.equal(locks.acquire({ workspaceRoot, workflowId, stepId: 'w', attempt: mode === 'wrong attempt' ? 2 : 1, paths: ['a.txt'], owner: 'test' }).ok, true);
+    if (mode === 'dispatched lock') {
+      locks.updateDispatch({ workspaceRoot, workflowId, stepId: 'w', dispatchId: 'ctx_bound' });
+    }
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId } });
+    if (mode === 'unresolved intent') {
+      const intent = store.appendEvent(workflowId, { type: 'dispatch_intent', runId, stepId: 'w', attempt: 1 });
+      const unresolved = store.appendEvent(workflowId, { type: 'intent_unresolved', runId, stepId: 'w', attempt: 1, payload: { intentSeq: intent.seq } });
+      store.writeSnapshot(workflowId, { status: 'running', runId, lastSeq: unresolved.seq, steps: { w: { attempt: 0, status: 'pending' } } });
+    }
+    const stop = mode === 'stop';
+    store.appendControlRequest(workflowId, stop
+      ? { requestId: 'req_no_intent', action: 'stop', params: { stopScope: { lastSeq: 2, active: [] } } }
+      : { requestId: 'req_no_intent', action: 'skip', stepId: 'w', expectedAttempt: 0 });
+    const fake = makeFakeOrca([
+      ...takeoverRules(runId),
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } } },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_resume' } });
+    t.after(fake.cleanup);
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    assert.equal(out.result.steps.w.status, stop ? 'cancelled' : 'skipped');
+    assert.equal(locks.list({ workspaceRoot }).length, stop || mode === 'skip' ? 0 : 1);
+    assert.equal(out.result.pendingCleanup.length, stop || mode === 'skip' ? 0 : 1);
+    assert.equal(fake.readCalls().some(({ argv }) => ['worker-start', 'worker-stop'].includes(argv[1])), false);
   });
-  const runId = 'run_no_intent';
-  const locks = createWriteLockManager(temp.home);
-  assert.equal(locks.acquire({ workspaceRoot, workflowId, stepId: 'w', attempt: 1, paths: ['a.txt'], owner: 'test' }).ok, true);
-  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId } });
-  store.appendControlRequest(workflowId, { requestId: 'req_no_intent', action: 'stop', params: { stopScope: { lastSeq: 2, active: [] } } });
-  const fake = makeFakeOrca(takeoverRules(runId), { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_resume' } });
-  t.after(fake.cleanup);
-  const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
-  assert.equal(out.status, 'cancelled');
-  assert.deepEqual(out.result.pendingCleanup, []);
-  assert.deepEqual(locks.list({ workspaceRoot }), []);
-  assert.deepEqual(fake.readCalls().map(({ argv }) => argv[1]), ['run-use', 'run-current']);
-});
+}
 
-for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit']) {
+for (const { ended = false, recordedTerminal = 'term_skip_writer', ...evidence } of [
+  { ended: true, liveness: 'exited', terminalState: 'released', observation: { exactWorker: false } },
+  { terminalState: 'retained' },
+  { owned: false },
+  { observation: { exactWorker: false } },
+  { observation: undefined },
+  { terminal: 'term_wrong' },
+  { recordedTerminal: null },
+  { window: 'released' },
+  { taskId: 'task_wrong' },
+  { runId: 'run_wrong' },
+  { liveness: 'unverifiable' },
+  { terminalState: 'released' },
+  { worker: { dispatchId: 'ctx_other' } },
+]) {
+  test(`fix4 running skip does not call worker-stop: ${JSON.stringify({ recordedTerminal, ...evidence })}`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspaceRoot = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const { store, workflowId } = initWorkflow(temp.home, workspaceRoot, {
+      version: 1, steps: [{ id: 'w', agent: 'antigravity', task: 'Write.', access: 'write', paths: ['a.txt'], accept: 'review' }],
+    });
+    const runId = 'run_skip_writer';
+    const dispatchId = 'ctx_skip_writer';
+    const taskId = 'task_skip_writer';
+    const terminal = 'term_skip_writer';
+    const locks = createWriteLockManager(temp.home);
+    assert.equal(locks.acquire({ workspaceRoot, workflowId, stepId: 'w', attempt: 1, paths: ['a.txt'], owner: 'test' }).ok, true);
+    locks.updateDispatch({ workspaceRoot, workflowId, stepId: 'w', dispatchId });
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId } });
+    store.writeSnapshot(workflowId, {
+      status: 'running', runId, steps: { w: { attempt: 1, status: 'running', taskId, dispatchId, terminal: recordedTerminal, lockHeld: true } },
+    });
+    store.appendControlRequest(workflowId, { requestId: 'req_skip_writer', action: 'skip', stepId: 'w', expectedAttempt: 1 });
+    const fake = makeFakeOrca([
+      ...takeoverRules(runId),
+      { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: {
+        runId, dispatchId, taskId, terminal, state: 'running', liveness: 'alive', terminalState: 'active', workspace: 'ws_1::ws',
+        observation: { exactWorker: true }, ...evidence,
+      } } },
+      { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: {
+        dispatchId, state: 'stopped', processAction: 'closed_agent_terminal',
+      } } },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coordinator' } });
+    t.after(fake.cleanup);
+    const run = runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    await waitForCondition(() => store.readControlReceipts(workflowId).receipts.find(({ requestId }) => requestId === 'req_skip_writer'), 'skip receipt');
+    if (!ended) {
+      store.appendControlRequest(workflowId, { requestId: 'req_stop_writer', action: 'stop', params: {} });
+    }
+    const out = await run;
+    assert.equal(fake.readCalls().filter(({ argv }) => argv[1] === 'worker-stop').length, 0);
+    assert.equal(store.readControlReceipts(workflowId).receipts[0].outcome, ended ? 'applied' : 'rejected');
+    assert.equal(locks.list({ workspaceRoot }).length, ended ? 0 : 1);
+    assert.deepEqual(out.result.pendingCleanup.map((entry) => entry.dispatchId), ended ? [] : [dispatchId]);
+  });
+}
+
+for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit', 'stop borrowed']) {
   test(`fix3 writer ${scenario} at acceptance`, async (t) => {
     const temp = makeTempHome();
     t.after(temp.cleanup);
@@ -1206,10 +1288,12 @@ for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit']) {
     });
     const skip = scenario.startsWith('skip');
     const proven = scenario === 'stop proven';
+    const borrowed = scenario === 'stop borrowed';
     store.appendControlRequest(workflowId, { requestId: 'req_writer', action: skip ? 'skip' : 'stop', stepId: 'w', expectedAttempt: 1 });
     const workerShow = (liveness, terminalState) => ({
-      match: ['orchestration', 'worker-show'], stdout: { ok: true, result: {
+      match: ['orchestration', 'worker-show'], matchContains: [dispatchId], stdout: { ok: true, result: {
         runId, dispatchId, taskId, state: 'succeeded', stage: 'settled', liveness, terminalState, terminal: 'term_ctx_writer', workspace: 'ws_1::ws',
+        observation: { exactWorker: liveness === 'alive' }, ...(borrowed && liveness === 'alive' ? { borrowed: true } : {}),
       } },
     });
     const fake = makeFakeOrca([
@@ -1226,13 +1310,24 @@ for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit']) {
     assert.deepEqual(out.result.pendingCleanup.map((entry) => entry.dispatchId), proven ? [] : [dispatchId]);
     assert.equal(locks.list({ workspaceRoot }).length, proven ? 0 : 1);
     assert.equal(store.readControlReceipts(workflowId).receipts[0].outcome, 'applied');
-    if (!proven) {
+    if (borrowed || proven || scenario === 'stop mismatch') {
+      const calls = fake.readCalls();
+      const showAt = calls.findIndex(({ argv }) => argv[1] === 'worker-show' && argv.includes('--full'));
+      const stopAt = calls.findIndex(({ argv }) => argv[1] === 'worker-stop');
+      assert.ok(showAt >= 0);
+      assert.equal(borrowed ? stopAt === -1 : stopAt > showAt, true);
+    }
+    if (!proven && !borrowed) {
       const fresh = initWorkflow(temp.home, workspaceRoot, plan);
       const successorRun = 'run_successor';
       const successor = makeFakeOrca([
         ...bindRules(successorRun),
         workerShow('exited', 'released'),
         workerStartRule(successorRun, 'ctx_successor', 'task_successor'),
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_successor', '--full'], stdout: { ok: true, result: {
+          runId: successorRun, dispatchId: 'ctx_successor', taskId: 'task_successor', terminal: 'term_ctx_successor',
+          state: 'running', liveness: 'alive', terminalState: 'active', observation: { exactWorker: true }, workspace: 'ws_1::ws',
+        } } },
         { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: 'ctx_successor', state: 'stopped', processAction: 'closed_agent_terminal' } } },
         { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [doneMessage({
           runId: successorRun, dispatchId: 'ctx_successor', taskId: 'task_successor', id: 'msg_successor',

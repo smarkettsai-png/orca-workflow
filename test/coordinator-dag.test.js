@@ -65,6 +65,17 @@ function initWorkflow(home, workspaceRoot, planInput, { submitterTerminal = 'ter
   return { store, workflowId, plan: validated.plan };
 }
 
+function ownedWorkerShowRule(runId, dispatchId, taskId) {
+  return {
+    match: ['orchestration', 'worker-show'],
+    matchContains: [dispatchId, '--full'],
+    stdout: { ok: true, result: {
+      runId, dispatchId, taskId, terminal: 'term_' + dispatchId, state: 'running', workspace: 'ws_1::ws',
+      liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
+    } },
+  };
+}
+
 function workerStartRule(runId, dispatchId, taskId, agent = 'antigravity', once = true) {
   return {
     match: ['orchestration', 'worker-start'],
@@ -742,6 +753,7 @@ test('wrong dispatchId is ignored, downstream stays pending, and workflow is not
     [
       ...bindRules('run_wrong_disp'),
       workerStartRule('run_wrong_disp', 'ctx_real', 'task_real'),
+      ownedWorkerShowRule('run_wrong_disp', 'ctx_real', 'task_real'),
       {
         match: ['orchestration', 'check'],
         once: true,
@@ -1078,6 +1090,7 @@ test('skip of a running step succeeds only when workerStop is proven and blocks 
     [
       ...bindRules('run_skip_ok'),
       workerStartRule('run_skip_ok', 'ctx_sk1', 'task_sk1'),
+      ownedWorkerShowRule('run_skip_ok', 'ctx_sk1', 'task_sk1'),
       {
         match: ['orchestration', 'check'],
         delayMs: 120,
@@ -1151,6 +1164,7 @@ test('skip of a running step with unproven stop rejects request and leaves step 
     [
       ...bindRules('run_skip_rej'),
       workerStartRule('run_skip_rej', 'ctx_skr1', 'task_skr1'),
+      ownedWorkerShowRule('run_skip_rej', 'ctx_skr1', 'task_skr1'),
       workerStartRule('run_skip_rej', 'ctx_skr2', 'task_skr2'),
       {
         match: ['orchestration', 'check'],
@@ -1262,7 +1276,9 @@ test('stop with two active dispatches and one unproven stop settles unknown with
     [
       ...bindRules('run_stop_half'),
       workerStartRule('run_stop_half', 'ctx_ha', 'task_ha'),
+      ownedWorkerShowRule('run_stop_half', 'ctx_ha', 'task_ha'),
       workerStartRule('run_stop_half', 'ctx_hb', 'task_hb'),
+      ownedWorkerShowRule('run_stop_half', 'ctx_hb', 'task_hb'),
       {
         match: ['orchestration', 'check'],
         delayMs: 120,
@@ -1598,6 +1614,7 @@ test('stop receipt is written only after result.json exists', async () => {
     [
       ...bindRules('run_stop_order'),
       workerStartRule('run_stop_order', 'ctx_so', 'task_so'),
+      ownedWorkerShowRule('run_stop_order', 'ctx_so', 'task_so'),
       {
         match: ['orchestration', 'check'],
         once: true,
@@ -1684,6 +1701,7 @@ test('fully proven stop cancels awaiting_acceptance steps so cancelled workflow 
       ...bindRules('run_stop_rev'),
       workerStartRule('run_stop_rev', 'ctx_sr_rev', 'task_sr_rev'),
       workerStartRule('run_stop_rev', 'ctx_sr_other', 'task_sr_other'),
+      ownedWorkerShowRule('run_stop_rev', 'ctx_sr_other', 'task_sr_other'),
       {
         match: ['orchestration', 'check'],
         once: true,

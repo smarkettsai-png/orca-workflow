@@ -722,15 +722,26 @@ export async function runCoordinator({
       st.stalled = false;
     }
 
+    function releasePreIntentWriteLock(stepId, st) {
+      if (st.status !== 'pending' || !st.lockHeld || st.dispatchId !== null || !source?.workspaceRoot) {
+        return;
+      }
+      const lock = writeLocks.list({ workspaceRoot: source.workspaceRoot }).find((entry) =>
+        entry.workflowId === workflowId && entry.stepId === stepId);
+      if (lock?.attempt !== st.attempt + 1 || lock.dispatchId !== null) {
+        return;
+      }
+      const { events, tailCorrupt } = store.readEvents(workflowId);
+      if (tailCorrupt || events.some((event) => event.stepId === stepId && event.attempt === lock.attempt &&
+          (event.dispatchId || ['dispatch_intent', 'dispatched', 'dispatch_failed', 'intent_adopted', 'intent_unresolved'].includes(event.type)))) {
+        return;
+      }
+      releaseStepWriteLock(stepId);
+    }
+
     function cancelUnfinishedSteps(stopReason) {
       for (const [stepId, st] of stepStates) {
-        if (st.status === 'pending' && st.lockHeld && st.dispatchId === null) {
-          const lock = writeLocks.list({ workspaceRoot: source.workspaceRoot }).find((entry) =>
-            entry.workflowId === workflowId && entry.stepId === stepId);
-          if (lock?.attempt === st.attempt + 1 && lock.dispatchId === null) {
-            releaseStepWriteLock(stepId);
-          }
-        }
+        releasePreIntentWriteLock(stepId, st);
         if (st.status === 'pending' || st.status === 'awaiting_acceptance') {
           cancelStep(st, stopReason);
         }
@@ -738,7 +749,7 @@ export async function runCoordinator({
     }
 
     function stopProven(stopResult, dispatchId) {
-      return stopResult.dispatchId === dispatchId && stopResult.state === 'stopped' &&
+      return Boolean(stopResult) && stopResult.dispatchId === dispatchId && stopResult.state === 'stopped' &&
         stopResult.processAction === CLOSED_TERMINAL_ACTION;
     }
 
@@ -836,13 +847,15 @@ export async function runCoordinator({
       const stopErrors = [];
       for (const [stepId, st] of active) {
         const awaitingAcceptance = st.status === 'awaiting_acceptance';
-        if (awaitingAcceptance && await workerEnded(st)) {
+        const proof = await proveWorkerEnded(orca, st, runId, { forStop: true });
+        if (proof.ended) {
           cancelStep(st, stopReason);
+          st.window = proof.window;
           releaseStepWriteLock(stepId);
           continue;
         }
         let stopError;
-        if (st.dispatchId && orca) {
+        if (proof.authorizedToStop) {
           try {
             const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
             if (stopProven(stopResult, st.dispatchId)) {
@@ -1161,6 +1174,11 @@ export async function runCoordinator({
             continue;
           }
           if (SKIP_DIRECT_STATUSES.has(st.status)) {
+            if (st.status === 'pending') {
+              releasePreIntentWriteLock(req.stepId, st);
+            } else if (st.lockHeld) {
+              await tryReleaseFailedStepWriteLock(req.stepId);
+            }
             const skipReason = 'Skipped by user request.';
             st.status = 'skipped';
             st.reason = skipReason;
@@ -1168,9 +1186,6 @@ export async function runCoordinator({
             st.endedAt = new Date().toISOString();
             st.question = null;
             st.stalled = false;
-            if (st.lockHeld) {
-              await tryReleaseFailedStepWriteLock(req.stepId);
-            }
             store.appendEvent(workflowId, {
               type: 'step_skipped',
               ...(runId !== null ? { runId } : {}),
@@ -1184,7 +1199,8 @@ export async function runCoordinator({
             continue;
           }
           if (ACTIVE_STEP_STATUSES.has(st.status)) {
-            if (!st.dispatchId || orca === null) {
+            const proof = await proveWorkerEnded(orca, st, runId, { forStop: true });
+            if (!proof.ended && !proof.authorizedToStop) {
               store.appendEvent(workflowId, {
                 type: 'step_skip_rejected',
                 ...(runId !== null ? { runId } : {}),
@@ -1198,7 +1214,9 @@ export async function runCoordinator({
             }
             let stopResult;
             try {
-              stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+              if (proof.authorizedToStop) {
+                stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+              }
             } catch (error) {
               store.appendEvent(workflowId, {
                 type: 'step_skip_rejected',
@@ -1213,13 +1231,13 @@ export async function runCoordinator({
               writeReceipt(req, 'rejected', 'stop not proven');
               continue;
             }
-            if (stopProven(stopResult, st.dispatchId)) {
+            if (proof.ended || stopProven(stopResult, st.dispatchId)) {
               const skipReason = 'Skipped by user request.';
               st.status = 'skipped';
               st.reason = skipReason;
               st.reasons = [skipReason];
               st.endedAt = new Date().toISOString();
-              st.window = 'released';
+              st.window = proof.ended ? proof.window : 'released';
               st.question = null;
               st.stalled = false;
               releaseStepWriteLock(req.stepId);
@@ -1245,7 +1263,7 @@ export async function runCoordinator({
               requestId: req.requestId,
               ...(st.taskId !== null ? { taskId: st.taskId } : {}),
               dispatchId: st.dispatchId,
-              payload: { reason: 'stop not proven', processAction: stopResult.processAction },
+              payload: { reason: 'stop not proven', processAction: stopResult?.processAction },
             });
             writeReceipt(req, 'rejected', 'stop not proven');
             continue;
