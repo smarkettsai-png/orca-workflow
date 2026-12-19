@@ -90,19 +90,11 @@ export function isBorrowedOrUnownedWorker(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
     return false;
   }
-  const reason = typeof workerInfo.reason === 'string' ? workerInfo.reason.toLowerCase() : '';
-  const mode = typeof workerInfo.mode === 'string' ? workerInfo.mode.toLowerCase() : '';
-  const state = typeof workerInfo.state === 'string' ? workerInfo.state.toLowerCase() : '';
-  if (reason === 'ownership_transferred' || reason === 'borrowed' || reason === 'reused') {
-    return true;
-  }
-  if (mode === 'unsupervised' || state === 'unsupervised') {
-    return true;
-  }
-  if (workerInfo.borrowed === true || workerInfo.retained === true || workerInfo.keptOpen === true) {
-    return true;
-  }
-  return false;
+  const identities = [workerInfo.reason, workerInfo.mode, workerInfo.state];
+  return workerInfo.owned === false || workerInfo.observation?.exactWorker === false ||
+    workerInfo.borrowed === true || workerInfo.retained === true || workerInfo.keptOpen === true ||
+    identities.some((value) => typeof value === 'string' &&
+      ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised'].includes(value.trim().toLowerCase()));
 }
 
 function isNonEmptyId(value) {

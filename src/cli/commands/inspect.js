@@ -237,10 +237,7 @@ function verifyDispatchIdentity(show, snapshot, step) {
 }
 
 function windowProtected(show) {
-  const identities = [show.reason, show.mode, show.state].map((value) => value?.toLowerCase?.());
-  return show.owned === false || show.observation?.exactWorker === false ||
-    ['unknown', 'unverifiable'].includes(show.liveness?.toLowerCase()) ||
-    identities.some((value) => ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised'].includes(value)) ||
+  return ['unknown', 'unverifiable'].includes(show.liveness?.toLowerCase()) ||
     isBorrowedOrUnownedWorker({ ...show, retained: false, keptOpen: false });
 }
 
@@ -262,7 +259,7 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
   }
   try {
     const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
-    const show = await orca.workerShow({ dispatch: dispatchId });
+    const show = await orca.workerShow({ dispatch: dispatchId, full: true });
     const current = store.readSnapshot(workflowId);
     const latest = current?.steps?.[stepId];
     if ((latest?.attempt ?? 0) !== expectedAttempt) {

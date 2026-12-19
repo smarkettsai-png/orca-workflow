@@ -377,6 +377,9 @@ function parseWorkerShow(result, runResult, requestedDispatch) {
       observation: observation?.exactWorker === true ? observation : undefined,
     };
   }
+  if (observation?.exactWorker === false) result.observation = { exactWorker: false };
+  const owned = agree('owned', values('owned'), (value) => typeof value === 'boolean');
+  if (owned !== undefined) result.owned = owned;
   for (const field of ['borrowed', 'retained', 'keptOpen']) {
     const flags = values(field).filter((value) => value !== undefined);
     if (flags.some((value) => typeof value !== 'boolean')) reject(field);

@@ -872,6 +872,8 @@ test('inspect window actions refuse wrong, missing, and protected worker identit
   const store = createStore(temp.home);
   const workflowId = 'wf-window';
   seedDagWorkflow(store, workflowId, { ...windowRun, steps: { scan: windowStep } });
+  const dispatch = { id: windowStep.dispatchId, taskId: windowStep.taskId, runId: windowRun.runId, assigneeHandle: windowStep.terminal };
+  const worker = { dispatchId: dispatch.id, agentTerminalHandle: windowStep.terminal, state: 'succeeded', worktreeId: 'ws-window' };
   for (const [label, observed, recorded, code] of [
     ['wrong terminal', { terminal: 'term-other' }, {}, 'IDENTITY_UNPROVEN'],
     ['missing terminal record', {}, { terminal: null }, 'IDENTITY_UNPROVEN'],
@@ -879,6 +881,8 @@ test('inspect window actions refuse wrong, missing, and protected worker identit
     ['borrowed even when retained', { borrowed: true, retained: true }, {}, 'WINDOW_PROTECTED'],
     ['reused', { reason: 'reused' }, {}, 'WINDOW_PROTECTED'],
     ['unowned', { owned: false }, {}, 'WINDOW_PROTECTED'],
+    ['nested unowned', { dispatch, worker: { ...worker, owned: false } }, {}, 'WINDOW_PROTECTED'],
+    ['inexact observation', { dispatch, worker, observation: { exactWorker: false } }, {}, 'WINDOW_PROTECTED'],
     ['unsupervised', { mode: 'unsupervised' }, {}, 'WINDOW_PROTECTED'],
     ['ambiguous', { liveness: 'unverifiable' }, {}, 'WINDOW_PROTECTED'],
   ]) {
@@ -917,6 +921,7 @@ test('inspect window confirmation binds the observed attempt and refuses stale -
   const release = await runCli(['inspect', workflowId, 'scan', '--release', '--attempt', '2', '--yes'], options);
   assert.equal(release.exitCode, 0);
   assert.equal(parseEnvelope(release).data.window, 'released');
+  assert.ok(fake.readCalls().find(({ argv }) => argv[1] === 'worker-show').argv.includes('--full'));
 });
 
 test('inspect keep-open does not overwrite a snapshot settled while Orca was pending', async (t) => {
