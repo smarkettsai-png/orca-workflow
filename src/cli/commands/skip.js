@@ -18,6 +18,7 @@ import {
 import {
   checkExistingStep,
   failControlError,
+  failStaleAttempt,
   formatStepConfirmCommand,
   parseStepControlArgs,
 } from './control-helpers.js';
@@ -48,6 +49,11 @@ export async function skipCommand(args, env = process.env) {
   }
 
   const status = statusFromSnapshot(snapRes.snapshot);
+  const currentAttempt = snapRes.snapshot?.steps?.[stepId]?.attempt ?? 0;
+  const expectedAttempt = parsed.attempt ?? currentAttempt;
+  if (parsed.yes && expectedAttempt !== currentAttempt) {
+    return failStaleAttempt(workflowId, stepId, expectedAttempt, currentAttempt);
+  }
   const affectedLabel = affected.length > 0 ? affected.join(', ') : 'none';
   writeDiagnostic(`Affected downstream steps that will stay blocked: ${affectedLabel}.`);
 
@@ -61,7 +67,7 @@ export async function skipCommand(args, env = process.env) {
         stepId,
         status,
         affected,
-        nextAction: formatStepConfirmCommand('skip', workflowId, stepId, parsed.attempt),
+        nextAction: formatStepConfirmCommand('skip', workflowId, stepId, expectedAttempt),
       },
     );
   }
@@ -72,7 +78,7 @@ export async function skipCommand(args, env = process.env) {
       workflowId,
       action: 'skip',
       stepId,
-      expectedAttempt: parsed.attempt ?? undefined,
+      expectedAttempt,
     });
     return writeJson(
       okResponse({

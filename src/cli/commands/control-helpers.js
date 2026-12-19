@@ -112,7 +112,13 @@ export function parseStepControlArgs(command, args, { allowAttempt = false } = {
 
 export function formatStepConfirmCommand(command, workflowId, stepId, attempt = null) {
   const attemptFlag = attempt === null ? '' : ` --attempt ${attempt}`;
-  return formatCliCommand(`${command} ${workflowId} ${stepId}${attemptFlag} --yes --json`);
+  return formatCliCommand(`${command} ${quoteCliArg(workflowId)} ${quoteCliArg(stepId)}${attemptFlag} --yes --json`);
+}
+
+export function failStaleAttempt(workflowId, stepId, expectedAttempt, currentAttempt) {
+  return failWithError('STALE_ATTEMPT', 'Step attempt changed. Inspect the step and confirm again.', EXIT_STATE_CONFLICT, {
+    workflowId, stepId, expectedAttempt, currentAttempt,
+  });
 }
 
 export function formatWorkflowConfirmCommand(command, workflowId) {

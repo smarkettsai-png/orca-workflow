@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
@@ -248,7 +251,7 @@ test('skip prints downstream impact and retry refreshes a stale open window befo
     const skipNoYesEnv = parseEnvelope(skipNoYes);
     assert.equal(skipNoYesEnv.error.code, 'CONFIRMATION_REQUIRED');
     assert.deepEqual(skipNoYesEnv.data.affected, ['review-step', 'build']);
-    assert.equal(skipNoYesEnv.data.nextAction, CLI + ' skip wf-dag scan --yes --json');
+    assert.equal(skipNoYesEnv.data.nextAction, CLI + ' skip wf-dag scan --attempt 2 --yes --json');
     assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
 
     const skipWithAttemptNoYes = await runCli(
@@ -262,7 +265,15 @@ test('skip prints downstream impact and retry refreshes a stale open window befo
     );
     assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
 
-    const skipOk = await runCli(['skip', 'wf-dag', 'scan', '--attempt', '1', '--yes', '--json'], {
+    const staleSkip = await runCli(['skip', 'wf-dag', 'scan', '--attempt', '1', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(staleSkip.exitCode, 4);
+    assert.equal(parseEnvelope(staleSkip).error.code, 'STALE_ATTEMPT');
+    assert.deepEqual(store.readControlRequests('wf-dag').requests, []);
+
+    const skipOk = await runCli(['skip', 'wf-dag', 'scan', '--attempt', '2', '--yes', '--json'], {
       cwd: temp.home,
       env: temp.env,
     });
@@ -286,7 +297,16 @@ test('skip prints downstream impact and retry refreshes a stale open window befo
     assert.deepEqual(retryNoYesEnv.data.affected, ['review-step', 'build']);
     assert.deepEqual(retryNoYesEnv.data.paths, []);
     assert.equal(retryNoYesEnv.data.failure, 'failed check');
-    assert.equal(retryNoYesEnv.data.nextAction, CLI + ' retry wf-dag scan --yes --json');
+    assert.equal(retryNoYesEnv.data.nextAction, CLI + ' retry wf-dag scan --attempt 2 --yes --json');
+
+    const callsBefore = fake.readCalls().length;
+    const staleRetry = await runCli(['retry', 'wf-dag', 'scan', '--attempt', '1', '--yes', '--json'], {
+      cwd: temp.home,
+      env: fake.env,
+    });
+    assert.equal(staleRetry.exitCode, 4);
+    assert.equal(parseEnvelope(staleRetry).error.code, 'STALE_ATTEMPT');
+    assert.equal(fake.readCalls().length, callsBefore);
 
     const retryOk = await runCli(['retry', 'wf-dag', 'scan', '--yes', '--json'], {
       cwd: temp.home,
@@ -320,7 +340,7 @@ test('skip prints downstream impact and retry refreshes a stale open window befo
     assert.equal(requests.length, 2);
     assert.equal(requests[0].action, 'skip');
     assert.equal(requests[0].stepId, 'scan');
-    assert.equal(requests[0].expectedAttempt, 1);
+    assert.equal(requests[0].expectedAttempt, 2);
     assert.deepEqual(requests[0].params, {});
     assert.equal(requests[1].action, 'retry');
     assert.equal(requests[1].stepId, 'scan');
@@ -447,11 +467,18 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     assert.equal(parseEnvelope(acceptNoYes).error.code, 'CONFIRMATION_REQUIRED');
     assert.equal(
       parseEnvelope(acceptNoYes).data.nextAction,
-      CLI + ' inspect wf-ins review-step --accept --yes --json',
+      CLI + ' inspect wf-ins review-step --accept --attempt 3 --yes --json',
     );
 
-    const acceptOk = await runCli(
+    const staleAccept = await runCli(
       ['inspect', 'wf-ins', 'review-step', '--accept', '--attempt', '2', '--yes', '--json'],
+      { cwd: temp.home, env: temp.env },
+    );
+    assert.equal(staleAccept.exitCode, 4);
+    assert.equal(parseEnvelope(staleAccept).error.code, 'STALE_ATTEMPT');
+    assert.deepEqual(store.readControlRequests('wf-ins').requests, []);
+    const acceptOk = await runCli(
+      ['inspect', 'wf-ins', 'review-step', '--accept', '--attempt', '3', '--yes', '--json'],
       { cwd: temp.home, env: temp.env },
     );
     assert.equal(acceptOk.exitCode, 0);
@@ -477,7 +504,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
 
     const replyText = '回覆內容: "允許繼續" \'ok\'\n- 第一項\n- 第二項';
     const replyOk = await runCli(
-      ['inspect', 'wf-ins', 'scan', '--reply', replyText, '--attempt', '0', '--yes', '--json'],
+      ['inspect', 'wf-ins', 'scan', '--reply', replyText, '--attempt', '1', '--yes', '--json'],
       { cwd: temp.home, env: temp.env },
     );
     assert.equal(replyOk.exitCode, 0);
@@ -528,7 +555,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     assert.equal(requests.length, 3);
     assert.equal(requests[0].action, 'accept');
     assert.equal(requests[0].stepId, 'review-step');
-    assert.equal(requests[0].expectedAttempt, 2);
+    assert.equal(requests[0].expectedAttempt, 3);
     assert.deepEqual(requests[0].params, {});
     assert.equal(requests[1].action, 'reject');
     assert.equal(requests[1].stepId, 'review-step');
@@ -536,7 +563,7 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     assert.deepEqual(requests[1].params, { reason: rejectReason });
     assert.equal(requests[2].action, 'reply');
     assert.equal(requests[2].stepId, 'scan');
-    assert.equal(requests[2].expectedAttempt, 0);
+    assert.equal(requests[2].expectedAttempt, 1);
     assert.deepEqual(requests[2].params, { text: replyText, messageId: 'msg_q1' });
 
     assert.deepEqual(snapshotRepo(), before);
@@ -808,6 +835,114 @@ test('retry checks availableActions before CONFIRMATION_REQUIRED and resume reje
   } finally {
     temp.cleanup();
   }
+});
+
+const windowStep = {
+  status: 'accepted', attempt: 2, dispatchId: 'ctx-window', taskId: 'task-window',
+  terminal: 'term-worker', window: 'open',
+};
+const windowRun = { status: 'running', runId: 'run-window', coordinatorTerminal: 'term-coord' };
+
+function windowFake(env, overrides = {}, waitForFile) {
+  return makeFakeOrca([
+    {
+      match: ['orchestration', 'worker-show'],
+      stdout: { ok: true, result: {
+        dispatchId: windowStep.dispatchId, taskId: windowStep.taskId, runId: windowRun.runId,
+        state: 'succeeded', workspace: 'ws-window', terminal: windowStep.terminal,
+        terminalState: 'reclaimable', liveness: 'exited', ...overrides,
+      } },
+    },
+    {
+      match: ['orchestration', 'worker-keep-open'], waitForFile, waitForFileTimeoutMs: 5000,
+      stdout: { ok: true, result: { dispatchId: windowStep.dispatchId, state: 'retained' } },
+    },
+    {
+      match: ['orchestration', 'worker-release'],
+      stdout: { ok: true, result: {
+        dispatchId: windowStep.dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none',
+      } },
+    },
+  ], { env });
+}
+
+test('inspect window actions refuse wrong, missing, and protected worker identity', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const workflowId = 'wf-window';
+  seedDagWorkflow(store, workflowId, { ...windowRun, steps: { scan: windowStep } });
+  for (const [label, observed, recorded, code] of [
+    ['wrong terminal', { terminal: 'term-other' }, {}, 'IDENTITY_UNPROVEN'],
+    ['missing terminal record', {}, { terminal: null }, 'IDENTITY_UNPROVEN'],
+    ['missing task record', {}, { taskId: null }, 'IDENTITY_UNPROVEN'],
+    ['borrowed even when retained', { borrowed: true, retained: true }, {}, 'WINDOW_PROTECTED'],
+    ['reused', { reason: 'reused' }, {}, 'WINDOW_PROTECTED'],
+    ['unowned', { owned: false }, {}, 'WINDOW_PROTECTED'],
+    ['unsupervised', { mode: 'unsupervised' }, {}, 'WINDOW_PROTECTED'],
+    ['ambiguous', { liveness: 'unverifiable' }, {}, 'WINDOW_PROTECTED'],
+  ]) {
+    await t.test(label, async (sub) => {
+      const fake = windowFake(temp.env, observed);
+      sub.after(fake.cleanup);
+      store.writeSnapshot(workflowId, { ...windowRun, steps: { scan: { ...windowStep, ...recorded } } });
+      for (const action of ['--release', '--keep-open']) {
+        const response = await runCli(['inspect', workflowId, 'scan', action, '--yes'], { cwd: temp.home, env: fake.env });
+        assert.equal(response.exitCode, 4);
+        assert.equal(parseEnvelope(response).error.code, code);
+      }
+      assert.equal(fake.readCalls().some(({ argv }) => ['worker-release', 'worker-keep-open'].includes(argv[1])), false);
+    });
+  }
+});
+
+test('inspect window confirmation binds the observed attempt and refuses stale --yes before Orca', async (t) => {
+  const temp = makeTempHome();
+  const fake = windowFake(temp.env);
+  t.after(temp.cleanup);
+  t.after(fake.cleanup);
+  const store = createStore(temp.home);
+  const workflowId = 'wf-window';
+  seedDagWorkflow(store, workflowId, { ...windowRun, steps: { scan: windowStep } });
+  const options = { cwd: temp.home, env: fake.env };
+  for (const action of ['--release', '--keep-open']) {
+    const command = ['inspect', workflowId, 'scan', action];
+    const confirmation = parseEnvelope(await runCli(command, options));
+    assert.equal(confirmation.data.nextAction, `${CLI} ${command.join(' ')} --attempt 2 --yes --json`);
+    const stale = await runCli([...command, '--attempt', '1', '--yes'], options);
+    assert.equal(stale.exitCode, 4);
+    assert.equal(parseEnvelope(stale).error.code, 'STALE_ATTEMPT');
+    assert.deepEqual(fake.readCalls(), []);
+  }
+  const release = await runCli(['inspect', workflowId, 'scan', '--release', '--attempt', '2', '--yes'], options);
+  assert.equal(release.exitCode, 0);
+  assert.equal(parseEnvelope(release).data.window, 'released');
+});
+
+test('inspect keep-open does not overwrite a snapshot settled while Orca was pending', async (t) => {
+  const temp = makeTempHome();
+  const gate = path.join(temp.home, 'coordinator-settled');
+  const fake = windowFake(temp.env, {}, gate);
+  t.after(temp.cleanup);
+  t.after(fake.cleanup);
+  const store = createStore(temp.home);
+  const workflowId = 'wf-window';
+  seedDagWorkflow(store, workflowId, { ...windowRun, steps: { scan: windowStep } });
+  const owner = store.acquireOwnership(workflowId, { owner: 'coordinator', pid: process.pid });
+  const pending = runCli(['inspect', workflowId, 'scan', '--keep-open', '--yes'], { cwd: temp.home, env: fake.env });
+  const called = () => fake.readCalls().some(({ argv }) => argv[1] === 'worker-keep-open');
+  const deadline = Date.now() + 4000;
+  while (!called() && Date.now() < deadline) await delay(15);
+  assert.equal(called(), true);
+  store.appendEvent(workflowId, { type: 'completed', payload: null });
+  store.writeSnapshot(workflowId, { ...windowRun, status: 'succeeded', steps: { scan: windowStep, build: { status: 'accepted', attempt: 1 } } });
+  const settled = store.readSnapshot(workflowId);
+  store.releaseOwnership(workflowId, owner);
+  fs.writeFileSync(gate, 'settled');
+  const response = await pending;
+  assert.equal(response.exitCode, 0);
+  assert.equal(parseEnvelope(response).data.window, 'retained');
+  assert.deepEqual(store.readSnapshot(workflowId), settled);
 });
 
 test('help prints supported commands and usage envelope', async () => {

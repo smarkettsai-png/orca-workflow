@@ -14,7 +14,8 @@ import {
 } from '../coordinator/takeover.js';
 import {
   deriveWindowState,
-  isWorkerProvenEnded,
+  proveWorkerEnded,
+  verifyWorkerIdentity,
 } from '../coordinator/window.js';
 import { createOrcaClient } from '../orca/client.js';
 import { isValidWorkflowId } from '../store/index.js';
@@ -90,16 +91,19 @@ function isFailedAttemptProvenEnded(stepEntry) {
   if (stepEntry.ended === false) {
     return false;
   }
-  if (stepEntry.window === 'open' || stepEntry.window === 'retained') {
+  if (stepEntry.window === 'retained') {
+    return false;
+  }
+  if (stepEntry.ended === true) {
+    return true;
+  }
+  if (stepEntry.window === 'open') {
     return false;
   }
   if (stepEntry.dispatchId === null || stepEntry.dispatchId === undefined) {
     return true;
   }
   if (stepEntry.window === 'released' || stepEntry.window === 'recycled') {
-    return true;
-  }
-  if (stepEntry.ended === true) {
     return true;
   }
   const liveness =
@@ -182,27 +186,11 @@ export function computeStopScope(snapshot) {
   return { lastSeq: snapshot?.lastSeq ?? 0, active };
 }
 
-function verifyDispatchMatchesStep(show, snapshot, stepEntry) {
-  if (!isPlainObject(show)) {
-    return false;
-  }
-  if (show.dispatchId !== stepEntry.dispatchId) {
-    return false;
-  }
-  if (typeof stepEntry.taskId === 'string' && stepEntry.taskId.length > 0 && show.taskId !== stepEntry.taskId) {
-    return false;
-  }
-  if (typeof snapshot?.runId === 'string' && snapshot.runId.length > 0 && show.runId !== snapshot.runId) {
-    return false;
-  }
-  return true;
-}
-
 async function readWorker(snapshot, step, env, orca) {
   try {
     const client = orca ?? createOrcaClient({ env });
     const info = await client.workerShow({ dispatch: step.dispatchId });
-    return verifyDispatchMatchesStep(info, snapshot, step) ? info : null;
+    return verifyWorkerIdentity(info, step, snapshot?.runId) ? info : null;
   } catch {
     return null;
   }
@@ -222,12 +210,17 @@ export async function withRefreshedWindows(snapshot, env) {
 export async function refreshStepForControl(snapshot, stepId, { env = process.env, orca = null } = {}) {
   const step = getRawStepEntry(snapshot, stepId);
   if (step?.status !== 'failed' || !step.dispatchId) return snapshot;
-  const info = await readWorker(snapshot, step, env, orca);
+  let proof;
+  try {
+    proof = await proveWorkerEnded(orca ?? createOrcaClient({ env }), step, snapshot?.runId);
+  } catch {
+    proof = { ended: false };
+  }
   const updated = {
     ...step,
-    window: deriveWindowState(info),
-    liveness: info?.liveness ?? null,
-    ended: isWorkerProvenEnded(info),
+    window: proof.window ?? 'unknown',
+    liveness: proof.liveness ?? null,
+    ended: proof.ended,
   };
   return { ...snapshot, steps: { ...snapshot.steps, [stepId]: updated } };
 }

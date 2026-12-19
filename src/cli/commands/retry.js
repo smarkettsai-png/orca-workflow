@@ -24,6 +24,7 @@ import {
 import {
   checkExistingStep,
   failControlError,
+  failStaleAttempt,
   formatStepConfirmCommand,
   parseStepControlArgs,
 } from './control-helpers.js';
@@ -50,6 +51,12 @@ export async function retryCommand(args, env = process.env) {
   const snapRes = readSnapshotSafe(store, workflowId);
   if (!snapRes.ok) {
     return failWithError(snapRes.code, snapRes.message, snapRes.exitCode, snapRes.data);
+  }
+
+  const currentAttempt = snapRes.snapshot?.steps?.[stepId]?.attempt ?? 0;
+  const expectedAttempt = parsed.attempt ?? currentAttempt;
+  if (parsed.yes && expectedAttempt !== currentAttempt) {
+    return failStaleAttempt(workflowId, stepId, expectedAttempt, currentAttempt);
   }
 
   const effectiveSnapshot = await refreshStepForControl(snapRes.snapshot, stepId, { env });
@@ -95,7 +102,7 @@ export async function retryCommand(args, env = process.env) {
         failure,
         affected,
         paths: writePaths,
-        nextAction: formatStepConfirmCommand('retry', workflowId, stepId, parsed.attempt),
+        nextAction: formatStepConfirmCommand('retry', workflowId, stepId, expectedAttempt),
       },
     );
   }
@@ -110,7 +117,7 @@ export async function retryCommand(args, env = process.env) {
       workflowId,
       action: 'retry',
       stepId,
-      expectedAttempt: parsed.attempt ?? undefined,
+      expectedAttempt,
       env,
       home: store.root,
     });

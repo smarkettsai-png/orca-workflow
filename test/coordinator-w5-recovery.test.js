@@ -1294,9 +1294,9 @@ test('inspect --keep-open checks identity and --release refuses failed step repo
     coordinatorTerminal: 'term_c',
     paused: false,
     steps: {
-      failedAlive: { status: 'failed', attempt: 1, dispatchId: 'ctx_fa', taskId: 'task_fa', window: 'open' },
-      mismatch: { status: 'accepted', attempt: 1, dispatchId: 'ctx_mm', taskId: 'task_expected', window: 'open' },
-      done: { status: 'accepted', attempt: 1, dispatchId: 'ctx_dn', taskId: 'task_dn', window: 'open' },
+      failedAlive: { status: 'failed', attempt: 1, dispatchId: 'ctx_fa', taskId: 'task_fa', terminal: 'term_ctx_fa', window: 'open' },
+      mismatch: { status: 'accepted', attempt: 1, dispatchId: 'ctx_mm', taskId: 'task_expected', terminal: 'term_ctx_mm', window: 'open' },
+      done: { status: 'accepted', attempt: 1, dispatchId: 'ctx_dn', taskId: 'task_dn', terminal: 'term_ctx_dn', window: 'open' },
     },
   });
 
@@ -1351,13 +1351,14 @@ test('inspect --keep-open checks identity and --release refuses failed step repo
     assert.equal(keepMismatch.exitCode, 4);
     assert.equal(parseEnvelope(keepMismatch).error.code, 'IDENTITY_UNPROVEN');
 
+    const beforeKeep = store.readSnapshot(workflowId);
     const keepOk = await runCli(['inspect', workflowId, 'done', '--keep-open', '--yes', '--json'], {
       cwd: workspace,
       env: fake.env,
     });
     assert.equal(keepOk.exitCode, 0);
     assert.equal(parseEnvelope(keepOk).data.window, 'retained');
-    assert.equal(store.readSnapshot(workflowId).steps.done.window, 'retained');
+    assert.deepEqual(store.readSnapshot(workflowId), beforeKeep);
   } finally {
     fake.cleanup();
     temp.cleanup();
