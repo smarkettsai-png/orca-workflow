@@ -34,6 +34,48 @@ async function waitFor(predicate, timeoutMs, description) {
   throw new Error(`Timed out waiting for: ${description}`);
 }
 
+function trackIntervals() {
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const entries = [];
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const entry = { count: 0, waiters: [] };
+    const wrapped = () => {
+      fn();
+      entry.count += 1;
+      const pending = entry.waiters.splice(0);
+      for (const resolve of pending) {
+        resolve();
+      }
+    };
+    const handle = realSetInterval(wrapped, ms, ...args);
+    entry.handle = handle;
+    entries.push(entry);
+    return handle;
+  };
+  globalThis.clearInterval = (handle) => realClearInterval(handle);
+  return {
+    async waitTicks(index, minTicks, timeoutMs = 5000) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const entry = entries[index];
+        if (entry && entry.count >= minTicks) {
+          return;
+        }
+        await sleep(10);
+      }
+      throw new Error(`Timed out waiting for ${minTicks} poll ticks on timer ${index}`);
+    },
+    currentCount(index) {
+      return entries[index]?.count ?? 0;
+    },
+    restore() {
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
+    },
+  };
+}
+
 function createFakePi() {
   const tools = new Map();
   const commands = new Map();
@@ -222,6 +264,7 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
     cwd: workspace,
   });
 
+  const intervals = trackIntervals();
   try {
     createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 50 })(pi);
     pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
@@ -269,8 +312,24 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
     assert.ok(response.content[0].text.includes('2 step(s)'));
     assert.ok(response.content[0].text.includes(`${CLI} status ${workflowId} --json`));
 
+    const store = createStore(temp.home);
+    const statusKey = `orca-workflow:${workflowId}`;
     await waitFor(() => pi.messages.length === 1, 20000, 'single two-step followUp delivery');
-    await sleep(150);
+    await waitFor(
+      () => store.readDeliveryReceipts(workflowId).receipts.length === 2,
+      5000,
+      'delivery receipts persisted',
+    );
+    await waitFor(
+      () => {
+        const list = ctx.statuses.filter((entry) => entry.key === statusKey);
+        return list.length > 0 && list[list.length - 1].text === undefined;
+      },
+      5000,
+      'status cleared',
+    );
+    const ticksAfterDelivery = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterDelivery + 2);
 
     assert.equal(pi.messages.length, 1);
     const delivered = pi.messages[0];
@@ -280,12 +339,10 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
     assert.match(delivered.message.content, /step first: passed/);
     assert.match(delivered.message.content, /step second: passed/);
 
-    const statusKey = `orca-workflow:${workflowId}`;
     const updates = ctx.statuses.filter((entry) => entry.key === statusKey);
     assert.ok(updates.some((entry) => typeof entry.text === 'string' && /\/2 完成/.test(entry.text)));
     assert.equal(updates[updates.length - 1].text, undefined);
 
-    const store = createStore(temp.home);
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((entry) => entry.state),
       ['intent', 'delivered'],
@@ -293,6 +350,7 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
     await waitFor(() => store.readOwnership(workflowId) === null, 5000, 'ownership release');
   } finally {
     pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     fake.cleanup();
     temp.cleanup();
   }
@@ -402,33 +460,210 @@ test('progress status refreshes only when snapshot lastSeq changes and lists pen
     assert.equal(summary.awaitingAcceptance, 1);
     assert.equal(summary.pendingHuman, 2);
 
-    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi);
-    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
-    await sleep(160);
+    const intervals = trackIntervals();
+    try {
+      createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi);
+      pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
 
-    const statusKey = `orca-workflow:${workflowId}`;
-    assert.equal(ctx.statuses.filter((entry) => entry.key === statusKey).length, 1);
+      const statusKey = `orca-workflow:${workflowId}`;
+      await waitFor(
+        () => ctx.statuses.filter((entry) => entry.key === statusKey).length === 1,
+        2000,
+        'initial status update',
+      );
+      const ticksAtFirst = intervals.currentCount(0);
+      await intervals.waitTicks(0, ticksAtFirst + 3);
+      assert.equal(ctx.statuses.filter((entry) => entry.key === statusKey).length, 1);
 
-    store.writeSnapshot(workflowId, {
-      status: 'waiting',
-      runId: 'run_seq',
-      coordinatorTerminal: 'term_seq',
-      lastSeq: 2,
+      store.writeSnapshot(workflowId, {
+        status: 'waiting',
+        runId: 'run_seq',
+        coordinatorTerminal: 'term_seq',
+        lastSeq: 2,
+        steps: {
+          a: { status: 'accepted', attempt: 1, dispatchId: 'd1', taskId: 't1', reason: null },
+          b: { status: 'waiting_human', attempt: 1, dispatchId: 'd2', taskId: 't2', reason: 'Need input', question: { messageId: 'm1', text: 'Proceed?' } },
+          c: { status: 'accepted', attempt: 1, dispatchId: 'd3', taskId: 't3', reason: null },
+        },
+      });
+
+      await waitFor(
+        () => ctx.statuses.filter((entry) => entry.key === statusKey).length === 2,
+        2000,
+        'status refresh on lastSeq increment',
+      );
+      assert.ok(ctx.statuses[1].text.includes('2/3 完成'));
+    } finally {
+      intervals.restore();
+    }
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    temp.cleanup();
+  }
+});
+
+test('screen retry re-watches a settled workflow and delivers the new result version once', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi();
+  const intervals = trackIntervals();
+  let capturedComponent = null;
+  const ctx = {
+    ...createFakeCtx({ sessionId: 'sess_retry_watch', cwd: temp.home }),
+    ui: {
+      setStatus() {},
+      notify() {},
+      async custom(factory) {
+        return await new Promise((resolve) => {
+          capturedComponent = factory(
+            { terminal: { rows: 24 }, requestRender() {} },
+            { fg: (_color, text) => text },
+            null,
+            (value) => resolve(value),
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_retry_watch', sessionFile: null },
+      },
+    });
+    store.writeResult(workflowId, {
+      status: 'failed',
       steps: {
-        a: { status: 'accepted', attempt: 1, dispatchId: 'd1', taskId: 't1', reason: null },
-        b: { status: 'waiting_human', attempt: 1, dispatchId: 'd2', taskId: 't2', reason: 'Need input', question: { messageId: 'm1', text: 'Proceed?' } },
-        c: { status: 'accepted', attempt: 1, dispatchId: 'd3', taskId: 't3', reason: null },
+        task: { status: 'failed', verdict: 'failed', reasons: ['first try failed'], summary: 'Failed.', evidence: [] },
+      },
+      reasons: ['first try failed'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_retry_watch',
+      state: 'intent',
+      at: new Date().toISOString(),
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_retry_watch',
+      state: 'delivered',
+      at: new Date().toISOString(),
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'failed',
+      runId: 'run_rw',
+      coordinatorTerminal: 'term_rw',
+      lastSeq: 1,
+      steps: {
+        task: {
+          status: 'failed',
+          attempt: 1,
+          dispatchId: 'ctx_1',
+          taskId: 't_1',
+          reason: 'first try failed',
+          endedAt: '2026-12-19T00:00:00.000Z',
+          window: 'released',
+        },
       },
     });
 
+    createOrcaWorkflowExtension({
+      env: temp.env,
+      home: temp.home,
+      pollMs: 30,
+      submitControlFn: async (args) => {
+        const requestId = 'req_rw_1';
+        store.appendControlRequest(args.workflowId, {
+          requestId,
+          action: args.action,
+          stepId: args.stepId,
+          expectedAttempt: args.expectedAttempt,
+          snapshotSeq: 1,
+          params: args.params,
+        });
+        return { requestId, snapshotSeq: 1, expectedAttempt: args.expectedAttempt };
+      },
+    })(pi);
+
+    pi.handlers.get('session_start')({ reason: 'reload' }, ctx);
+    await intervals.waitTicks(0, 2);
+    assert.equal(pi.messages.length, 0);
+
+    const screenPromise = pi.commands.get('orca-workflow').handler('', ctx);
+    await waitFor(() => capturedComponent !== null, 1000, 'screen mounted');
+    capturedComponent.handleInput('\r');
     await waitFor(
-      () => ctx.statuses.filter((entry) => entry.key === statusKey).length === 2,
-      2000,
-      'status refresh on lastSeq increment',
+      () => capturedComponent.render(140, 24).some((line) => line.includes('task | failed')),
+      1000,
+      'workflow view loaded',
     );
-    assert.ok(ctx.statuses[1].text.includes('2/3 完成'));
+    capturedComponent.handleInput('r');
+    capturedComponent.handleInput('y');
+    await waitFor(
+      () => store.readControlRequests(workflowId).requests.length === 1,
+      2000,
+      'retry request recorded',
+    );
+    const ticksBeforeV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksBeforeV2 + 2);
+    assert.equal(pi.messages.length, 0);
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: {
+        task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Retry passed.', evidence: ['a.js:1'] },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_rw',
+      coordinatorTerminal: 'term_rw_2',
+      lastSeq: 2,
+      steps: {
+        task: {
+          status: 'accepted',
+          attempt: 2,
+          dispatchId: 'ctx_2',
+          taskId: 't_2',
+          reason: null,
+        },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'version 2 delivered');
+    const ticksAfterV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterV2 + 2);
+    assert.equal(pi.messages.length, 1);
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[0].message.content, /Retry passed\./);
+
+    capturedComponent.dispose();
+    void screenPromise;
   } finally {
     pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     temp.cleanup();
   }
 });

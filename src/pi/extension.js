@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { formatCliCommand, formatStatusCommand } from '../cli/args.js';
+import { controlOutcome, submitControl } from '../control/index.js';
 import { submitWorkflow } from '../coordinator/index.js';
 import { createOrcaClient } from '../orca/client.js';
 import { resolveHome } from '../state/home.js';
@@ -78,6 +79,7 @@ export function createOrcaWorkflowExtension({
   home,
   pollMs = 1000,
   orca = null,
+  submitControlFn = submitControl,
 } = {}) {
   const resolvedHome = path.resolve(home ?? resolveHome(env));
   const store = createStore(resolvedHome);
@@ -108,11 +110,19 @@ export function createOrcaWorkflowExtension({
       }
     }
 
-    function watchWorkflow(workflowId, seenLive) {
+    function watchWorkflow(workflowId, seenLive, { afterVersion = null, pendingRequestId = null } = {}) {
       const existing = watched.get(workflowId);
       if (existing) {
         if (seenLive) {
           existing.seenLive = true;
+          existing.lastSeq = null;
+          existing.notified = false;
+        }
+        if (afterVersion !== null) {
+          existing.afterVersion = afterVersion;
+        }
+        if (pendingRequestId !== null) {
+          existing.pendingRequestId = pendingRequestId;
         }
         return;
       }
@@ -120,6 +130,8 @@ export function createOrcaWorkflowExtension({
         seenLive,
         lastSeq: null,
         notified: false,
+        afterVersion,
+        pendingRequestId,
       });
     }
 
@@ -184,6 +196,29 @@ export function createOrcaWorkflowExtension({
 
           const latestResult = store.readLatestResult(workflowId);
           const settled = SETTLED_STATUSES.has(snapshot.status) && latestResult !== null;
+
+          if (entry.afterVersion !== null) {
+            if (!settled || latestResult.version > entry.afterVersion) {
+              entry.afterVersion = null;
+              entry.pendingRequestId = null;
+            } else {
+              if (entry.pendingRequestId) {
+                try {
+                  const outcome = controlOutcome({
+                    store,
+                    workflowId,
+                    requestId: entry.pendingRequestId,
+                  });
+                  if (outcome.state === 'rejected') {
+                    watched.delete(workflowId);
+                  }
+                } catch {
+                  continue;
+                }
+              }
+              continue;
+            }
+          }
 
           if (!settled) {
             entry.seenLive = true;
@@ -332,6 +367,28 @@ export function createOrcaWorkflowExtension({
             store,
             sessionId,
             getOrca: getOrcaClient,
+            env,
+            home: resolvedHome,
+            submitControlFn,
+            onControlSubmitted({ workflowId, action, res }) {
+              if (action !== 'retry' && action !== 'resume') {
+                return;
+              }
+              try {
+                const source = store.readSource(workflowId);
+                if (!matchesSession(source, sessionId)) {
+                  return;
+                }
+                const latest = store.readLatestResult(workflowId);
+                const afterVersion = latest ? latest.version : null;
+                watchWorkflow(workflowId, true, {
+                  afterVersion: action === 'retry' ? afterVersion : null,
+                  pendingRequestId: res?.requestId ?? null,
+                });
+              } catch {
+                return;
+              }
+            },
           });
         },
       });

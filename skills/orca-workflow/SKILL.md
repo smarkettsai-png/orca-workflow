@@ -69,9 +69,16 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 
 Open the interactive management screen in Pi with `/orca-workflow`. It lists all local workflows from the store (marking workflows submitted by the current session) and preserves history across Pi reloads.
 
-- Inside the list view: `Up`/`Down` move, `Enter` opens a workflow, `Esc` closes the screen without cancelling anything.
-- Inside a workflow view (steps in dependency order): `Enter` opens step details (spec file, evidence, checks, timeline, and available actions: accept `a`, reject `e` with reason, reply `q` with text), `c` shows recent output, `o` focuses the worker tab (or shows the tab name / saved result if recycled), `p` pauses or resumes, `r` retries a confirmed failed step after showing old failure, affected downstream, and write paths, `s` skips after showing affected downstream, `x` stops after two confirmations naming the scope, `Esc` goes back.
+- Keys per view:
+  - **List view**: `Up`/`Down` (or `j`/`k`) move, `Enter` opens a workflow, `R` refreshes the list, `Esc` closes the screen without cancelling anything.
+  - **Workflow view** (steps in dependency order): `Up`/`Down` (or `j`/`k`) move, `Enter` opens step details, `c` shows recent output, `o` focuses the worker tab (or shows the tab name / saved result if recycled), `p` pauses or resumes, `r` retries a confirmed failed step after showing old failure, affected downstream, and write paths, `s` skips after showing affected downstream, `x` stops after two confirmations naming the scope, `Esc` goes back to the list view.
+  - **Details view**: `Up`/`Down` (or `j`/`k`) scroll, `a` accepts, `e` rejects (asks for reason), `q` replies (asks for text and sends the shown `question.messageId`), `r` retries (when available), `s` skips (when available), `c` shows recent output, `o` focuses the worker tab, `Esc` goes back to the workflow view.
+  - **Output view**: `Up`/`Down` (or `j`/`k`) scroll, `r` refreshes output, `o` focuses the worker tab, `Esc` goes back.
+  - **Focus view**: `Up`/`Down` (or `j`/`k`) scroll, `Esc` goes back.
+  - **Confirm view**: `y` confirms, `n`/`Esc` cancels.
+  - **Input view**: `Enter` submits, `Backspace` deletes, `Esc` cancels.
 - Only actions currently permitted by `availableActions` are offered, and every control call passes the attempt shown on screen as `expectedAttempt`.
+- `retry` and `resume` may start a takeover coordinator when the workflow has already settled or its previous coordinator has exited; the screen shows an interim notice while starting the coordinator and displays any takeover failure as a notice.
 - Control status transitions from `request sent` to `applied` or `rejected: <reason>` once the coordinator writes a receipt.
 - If a Pi session reloads, switches, or a delivery receipt is unconfirmed, results are preserved in the store and are never silently re-injected into another conversation; retrieve them explicitly with the CLI.
 
@@ -88,7 +95,9 @@ Resolve `<bin>` to the installed `orca-workflow` binary path (either `orca-workf
 <bin> inspect <workflowId> <stepId> --json
 <bin> inspect <workflowId> <stepId> --accept --attempt <n> --yes --json
 <bin> inspect <workflowId> <stepId> --reject "<reason>" --attempt <n> --yes --json
-<bin> inspect <workflowId> <stepId> --reply "<text>" --attempt <n> --yes --json
+<bin> inspect <workflowId> <stepId> --reply "<text>" --message-id <messageId> --attempt <n> --yes --json
+<bin> inspect <workflowId> <stepId> --keep-open --yes --json
+<bin> inspect <workflowId> <stepId> --release --yes --json
 <bin> pause <workflowId> --yes --json
 <bin> resume <workflowId> --yes --json
 <bin> retry <workflowId> <stepId> --attempt <n> --yes --json

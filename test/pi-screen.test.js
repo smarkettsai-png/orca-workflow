@@ -323,7 +323,7 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
     assert.equal(reqs[2].action, 'reply');
     assert.equal(reqs[2].stepId, 'impl');
     assert.equal(reqs[2].expectedAttempt, 4);
-    assert.deepEqual(reqs[2].params, { text: 'yes go' });
+    assert.deepEqual(reqs[2].params, { messageId: 'm1', text: 'yes go' });
 
     await controller.handleKey('escape');
     await controller.handleKey('char:s');
@@ -357,7 +357,112 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
   }
 });
 
-test('c shows workerRead text and o falls back when terminalSwitch is missing, throws, or window is recycled', async () => {
+test('controller-level retry awaits submitControl, shows interim notice, tracks receipts, and surfaces takeover errors', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const workflowId = seedWorkflow(store, {
+      sessionId: 'sess_retry_ctrl',
+      status: 'failed',
+      plan,
+      steps: {
+        prep: { status: 'accepted', attempt: 1, dispatchId: 'ctx_p', taskId: 't_p', reason: null },
+        impl: {
+          status: 'failed',
+          attempt: 3,
+          dispatchId: 'ctx_i',
+          taskId: 't_i',
+          reason: 'build failed',
+          endedAt: '2026-12-19T00:00:00.000Z',
+          window: 'released',
+        },
+        review_step: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, reason: null },
+      },
+    });
+
+    const notices = [];
+    let releaseSubmit;
+    let calls = 0;
+    const asyncSubmit = async (args) => {
+      calls += 1;
+      await new Promise((resolve) => {
+        releaseSubmit = resolve;
+      });
+      const reqId = `req_retry_${calls}`;
+      store.appendControlRequest(args.workflowId, {
+        requestId: reqId,
+        action: args.action,
+        stepId: args.stepId,
+        expectedAttempt: args.expectedAttempt,
+        snapshotSeq: 1,
+        params: args.params,
+      });
+      return {
+        requestId: reqId,
+        snapshotSeq: 1,
+        expectedAttempt: args.expectedAttempt,
+      };
+    };
+
+    const controller = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_retry_ctrl',
+      submitControlFn: asyncSubmit,
+      onChange() {
+        const notice = controller.getState().notice;
+        if (notice) {
+          notices.push(notice);
+        }
+      },
+    });
+
+    await controller.handleKey('enter');
+    await controller.handleKey('down');
+    await controller.handleKey('char:r');
+    assert.equal(controller.getState().view, 'confirm');
+    assert.equal(controller.getState().confirm.kind, 'retry');
+    assert.equal(controller.getState().confirm.expectedAttempt, 3);
+
+    const confirmPromise = controller.handleKey('char:y');
+    assert.ok(notices.includes('retry: starting coordinator...'));
+    releaseSubmit();
+    await confirmPromise;
+
+    const reqs = store.readControlRequests(workflowId).requests;
+    assert.equal(reqs.length, 1);
+    assert.equal(reqs[0].action, 'retry');
+    assert.equal(reqs[0].stepId, 'impl');
+    assert.equal(reqs[0].expectedAttempt, 3);
+    assert.ok(controller.render(120, 24).some((line) => line.includes('request sent')));
+
+    store.appendControlReceipt(workflowId, {
+      requestId: reqs[0].requestId,
+      action: 'retry',
+      outcome: 'applied',
+      reason: null,
+    });
+    controller.refresh();
+    assert.ok(controller.render(120, 24).some((line) => line.includes('applied')));
+
+    const failingController = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_retry_ctrl',
+      submitControlFn: async () => {
+        throw new Error('takeover lock held');
+      },
+    });
+    await failingController.handleKey('enter');
+    await failingController.handleKey('down');
+    await failingController.handleKey('char:r');
+    await failingController.handleKey('char:y');
+    assert.match(failingController.getState().notice ?? '', /takeover lock held/);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('c shows workerRead text and o falls back when terminalSwitch is missing, throws, terminal is absent, or window is recycled', async () => {
   const temp = makeTempHome();
   try {
     const store = createStore(temp.home);
@@ -369,7 +474,7 @@ test('c shows workerRead text and o falls back when terminalSwitch is missing, t
       steps: {
         prep: { status: 'running', attempt: 1, dispatchId: 'ctx_open', taskId: 'task_open', terminal: 'term_worker_open', window: 'open' },
         impl: { status: 'accepted', attempt: 1, dispatchId: 'ctx_recycled', taskId: 'task_recycled', terminal: 'term_worker_old', window: 'recycled' },
-        review_step: { status: 'pending', attempt: 0, dispatchId: null, taskId: null },
+        review_step: { status: 'running', attempt: 1, dispatchId: 'ctx_no_term', taskId: 'task_no_term', window: 'open' },
       },
       result: {
         status: 'succeeded',
@@ -430,6 +535,12 @@ test('c shows workerRead text and o falls back when terminalSwitch is missing, t
     assert.match(recycledFocus, /recycled/i);
     assert.match(recycledFocus, /Saved output summary\./);
     assert.match(recycledFocus, new RegExp(workflowId));
+
+    await ctrlWorking.handleKey('escape');
+    await ctrlWorking.handleKey('down');
+    await ctrlWorking.handleKey('char:o');
+    const noTermFocus = ctrlWorking.render(200, 20).join('\n');
+    assert.match(noTermFocus, /ctx_no_term \(step review_step\)/);
   } finally {
     temp.cleanup();
   }
@@ -484,8 +595,25 @@ test('narrow terminals scroll and long output never covers input area', () => {
   assert.ok(lines[lines.length - 1].includes('Enter submit'));
 });
 
-test('Esc closes the screen without any control request and releases focus', async () => {
+test('Esc closes the screen without any control request, dispose clears timer, and refresh skips unchanged lastSeq', async () => {
   const temp = makeTempHome();
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const createdTimers = [];
+  const clearedTimers = [];
+  const scheduledCallbacks = [];
+
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const handle = realSetInterval(fn, ms, ...args);
+    createdTimers.push(handle);
+    scheduledCallbacks.push(fn);
+    return handle;
+  };
+  globalThis.clearInterval = (handle) => {
+    clearedTimers.push(handle);
+    return realClearInterval(handle);
+  };
+
   try {
     const store = createStore(temp.home);
     const workflowId = seedWorkflow(store, {
@@ -499,14 +627,29 @@ test('Esc closes the screen without any control request and releases focus', asy
       },
     });
 
+    let readPlanCount = 0;
+    const countingStore = {
+      ...store,
+      readPlan(id) {
+        readPlanCount += 1;
+        return store.readPlan(id);
+      },
+    };
+    const ctrl = createWorkflowScreenController({ store: countingStore, sessionId: 'sess_esc' });
+    await ctrl.handleKey('enter');
+    const readsAfterEnter = readPlanCount;
+    ctrl.refresh();
+    assert.equal(readPlanCount, readsAfterEnter);
+
     let capturedComponent = null;
+    let renderCalls = 0;
     const fakeCtx = {
       mode: 'tui',
       ui: {
         async custom(factory) {
           return await new Promise((resolve) => {
             capturedComponent = factory(
-              { terminal: { rows: 20 }, requestRender() {} },
+              { terminal: { rows: 20 }, requestRender() { renderCalls += 1; } },
               { fg: (_color, text) => text },
               null,
               (value) => resolve(value),
@@ -524,10 +667,31 @@ test('Esc closes the screen without any control request and releases focus', asy
       refreshMs: 5000,
     });
     assert.equal(capturedComponent.focused, true);
+    assert.equal(createdTimers.length, 1);
     capturedComponent.handleInput('\x1b');
     await openPromise;
     assert.equal(capturedComponent.focused, false);
+    assert.equal(clearedTimers.includes(createdTimers[0]), true);
+    const rendersAtClose = renderCalls;
+    scheduledCallbacks[0]();
+    assert.equal(renderCalls, rendersAtClose);
     assert.deepEqual(store.readControlRequests(workflowId).requests, []);
+
+    const openPromise2 = openWorkflowScreen({
+      ctx: fakeCtx,
+      store,
+      sessionId: 'sess_esc',
+      refreshMs: 5000,
+    });
+    assert.equal(createdTimers.length, 2);
+    const rendersBeforeDispose = renderCalls;
+    capturedComponent.dispose();
+    assert.equal(capturedComponent.focused, false);
+    assert.equal(clearedTimers.includes(createdTimers[1]), true);
+    scheduledCallbacks[1]();
+    assert.equal(renderCalls, rendersBeforeDispose);
+    void openPromise2;
+
     assert.equal(parseTerminalKey('\x1b'), 'escape');
     assert.equal(parseTerminalKey('\r'), 'enter');
     assert.equal(parseTerminalKey('\x1b[A'), 'up');
@@ -535,6 +699,8 @@ test('Esc closes the screen without any control request and releases focus', asy
     assert.equal(parseTerminalKey('\x7f'), 'backspace');
     assert.equal(parseTerminalKey('o'), 'char:o');
   } finally {
+    globalThis.setInterval = realSetInterval;
+    globalThis.clearInterval = realClearInterval;
     temp.cleanup();
   }
 });
