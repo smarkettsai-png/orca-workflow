@@ -223,6 +223,7 @@ export function buildWorkSpec(step, upstream, context) {
       '- `evidence`: non-empty array of non-empty strings referencing verifiable evidence.',
       '- `checks`: array of `{ name, status, evidence }` objects where `status` is `"passed"`, `"failed"`, or `"skipped"`.',
       '- Every required check name listed under Acceptance must appear in `checks` with `status: "passed"`.',
+      '- Delivery: write the JSON object to a UTF-8 file in the OS temp directory (outside the workspace) and send it with `--body-file <path>`; never pass the JSON through `--body`, because Windows shells strip its double quotes.',
       '- `blockers`: array of unresolved blockers (must be `[]` to pass).',
     ].join('\n'),
   ];

@@ -56,6 +56,8 @@ test('buildWorkSpec includes every required section, exact JSON report contract,
   assert.match(spec, /"checks"/);
   assert.match(spec, /"blockers": \[\]/);
   assert.match(spec, /worker_done/);
+  assert.match(spec, /--body-file/);
+  assert.match(spec, /never pass the JSON through `--body`/);
   assert.doesNotMatch(spec, /\bPi\b/);
 
   const fenceMatch = spec.match(/(`{4,})json\n([\s\S]*?)\n\1/);
