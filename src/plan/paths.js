@@ -9,8 +9,8 @@ const MAX_SYMLINK_DEPTH = 40;
 function stripTrailingSeparators(value, sep) {
   let result = value;
   while (result.length > 1 && result.endsWith(sep)) {
-    // Keep Windows drive root such as "C:\".
-    if (sep === '\\' && /^[A-Za-z]:\\$/.test(result)) {
+    const isWindowsDriveRoot = sep === '\\' && /^[A-Za-z]:\\$/.test(result);
+    if (isWindowsDriveRoot) {
       break;
     }
     result = result.slice(0, -1);
@@ -75,21 +75,26 @@ function resolveNearestExistingRealPath(startPath, hostPath) {
           return { realPath: fs.realpathSync(probe), tail };
         } catch (error) {
           if (error && error.code === 'ENOENT') {
-            // Follow dangling symlinks via readlink so an escaping target is still caught.
             if (visitedLinks.has(probe)) {
               const loopError = new Error(`Symlink loop detected at "${probe}".`);
               loopError.code = 'ELOOP';
               return { error: loopError };
             }
             visitedLinks.add(probe);
-            let linkTarget;
+            let danglingLinkTarget;
             try {
-              linkTarget = fs.readlinkSync(probe);
+              danglingLinkTarget = fs.readlinkSync(probe);
             } catch (readError) {
               return { error: readError };
             }
-            const resolvedTarget = hostPath.resolve(hostPath.dirname(probe), linkTarget);
-            current = tail.length > 0 ? hostPath.join(resolvedTarget, ...tail) : resolvedTarget;
+            const resolvedDanglingTarget = hostPath.resolve(
+              hostPath.dirname(probe),
+              danglingLinkTarget,
+            );
+            current =
+              tail.length > 0
+                ? hostPath.join(resolvedDanglingTarget, ...tail)
+                : resolvedDanglingTarget;
             break;
           }
           return { error };
@@ -229,14 +234,6 @@ function pathsOverlap(pathA, pathB, caseInsensitive) {
   return normA.startsWith(`${normB}/`) || normB.startsWith(`${normA}/`);
 }
 
-/**
- * Validates all write-step paths in a plan against workspace-relative and realpath rules.
- *
- * @param {{ steps: Array<{ id: string, access: string, paths: string[] }> }} plan
- * @param {string} workspaceRoot
- * @param {{ platform?: NodeJS.Platform | string }} [options]
- * @returns {Array<{ code: string, stepId: string | null, field: string, message: string }>}
- */
 export function checkWritePaths(plan, workspaceRoot, options = {}) {
   const platform = options?.platform ?? process.platform;
   const compareOpts = {
@@ -288,10 +285,9 @@ export function checkWritePaths(plan, workspaceRoot, options = {}) {
       }
 
       const rawSegments = rawPath.replace(/\\/g, '/').split('/').filter(Boolean);
-      const hasDotDot = rawSegments.includes('..');
+      const mustResolveSymlinksBeforeDotDot = rawSegments.includes('..');
 
-      if (hasDotDot) {
-        // Resolve each segment (including symlinks before "..") so "link/../escape" follows the real link target.
+      if (mustResolveSymlinksBeforeDotDot) {
         let prefix = realWorkspaceRoot;
         let escaped = false;
         for (const segment of rawSegments) {
@@ -361,13 +357,6 @@ export function checkWritePaths(plan, workspaceRoot, options = {}) {
   return diagnostics;
 }
 
-/**
- * Finds pairs of independent write steps whose paths are equal or have a parent/child relationship.
- *
- * @param {{ steps: Array<{ id: string, access: string, paths: string[], dependsOn?: string[] }> }} plan
- * @param {{ platform?: NodeJS.Platform | string }} [options]
- * @returns {Array<{ a: string, b: string, pathA: string, pathB: string }>}
- */
 export function findWriteConflicts(plan, options = {}) {
   const platform = options?.platform ?? process.platform;
   const caseInsensitive = platform === 'win32';

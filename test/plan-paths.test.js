@@ -309,16 +309,21 @@ test('findWriteConflicts detects equal and parent/child overlaps only for indepe
   const keys = conflicts.map((c) => `${c.a}|${c.b}|${c.pathA}|${c.pathB}`);
 
   assert.ok(keys.includes('w1|w2|src/|src/file.js'));
-  // Sibling prefix src/app vs src/app2 does not overlap
-  assert.ok(!keys.includes('w1|w2|src/app|src/app2'));
-  // w1 and w3-transitive are ordered via mid-read
-  assert.ok(!keys.some((k) => k.startsWith('w1|w3-transitive|')));
-  // w2 and w3-transitive are independent and both write src/file.js
-  assert.ok(keys.includes('w2|w3-transitive|src/file.js|src/file.js'));
-  // w4-root overlaps all independent write steps
-  assert.ok(keys.includes('w1|w4-root|src/|.'));
-  assert.ok(keys.includes('w2|w4-root|src/file.js|.'));
-  assert.ok(keys.includes('w3-transitive|w4-root|src/file.js|.'));
+  assert.ok(!keys.includes('w1|w2|src/app|src/app2'), 'sibling prefix must not overlap');
+  assert.ok(
+    !keys.some((k) => k.startsWith('w1|w3-transitive|')),
+    'transitive dependency via mid-read orders w1 before w3-transitive',
+  );
+  assert.ok(
+    keys.includes('w2|w3-transitive|src/file.js|src/file.js'),
+    'independent write steps sharing src/file.js must conflict',
+  );
+  assert.ok(keys.includes('w1|w4-root|src/|.'), 'workspace root overlaps src/');
+  assert.ok(keys.includes('w2|w4-root|src/file.js|.'), 'workspace root overlaps src/file.js');
+  assert.ok(
+    keys.includes('w3-transitive|w4-root|src/file.js|.'),
+    'workspace root overlaps w3-transitive path',
+  );
 });
 
 test('findWriteConflicts respects win32 case-insensitivity and posix case-sensitivity', () => {

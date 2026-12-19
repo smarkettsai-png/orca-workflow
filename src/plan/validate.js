@@ -141,32 +141,6 @@ function topologicalSort(nodes, depsById) {
   return order;
 }
 
-/**
- * Validates and normalizes a parsed JSON workflow plan into a deeply frozen DAG object.
- * Collects all diagnostics instead of stopping at the first error.
- *
- * @param {unknown} input
- * @param {{ envMaxParallel?: number | null }} [options]
- * @returns {{
- *   ok: boolean,
- *   plan: Readonly<{
- *     version: 1,
- *     maxParallel: number,
- *     order: readonly string[],
- *     steps: readonly Readonly<{
- *       id: string,
- *       agent: 'antigravity' | 'copilot',
- *       task: string,
- *       access: 'read' | 'write',
- *       paths: readonly string[],
- *       accept: 'report' | 'review',
- *       dependsOn: readonly string[],
- *       requiredChecks: readonly string[],
- *     }>[],
- *   }> | null,
- *   diagnostics: Array<{ code: string, stepId: string | null, field: string, message: string }>,
- * }}
- */
 export function validatePlan(input, options = {}) {
   const diagnostics = [];
   const envMaxParallel = options?.envMaxParallel;

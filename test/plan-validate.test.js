@@ -196,8 +196,6 @@ test('validatePlan produces a valid and stable topological order breaking ties b
     ],
   };
 
-  // Step 0 waits on mid -> step 1 runs first -> unlocks step 2 (index 2 < index 3),
-  // then step 2 unlocks step 0 (index 0 < index 3), then step 3 runs last.
   const result = validatePlan(input);
   assert.equal(result.ok, true);
   assert.deepEqual(result.plan.order, ['early-ready', 'mid', 'late-consumer', 'second-root']);
