@@ -68,16 +68,21 @@ function isFailedAttemptProvenEnded(stepEntry) {
   if (stepEntry.ended === false) {
     return false;
   }
+  if (stepEntry.window === 'open' || stepEntry.window === 'retained') {
+    return false;
+  }
   if (stepEntry.dispatchId === null || stepEntry.dispatchId === undefined) {
     return true;
   }
   if (stepEntry.window === 'released' || stepEntry.window === 'recycled') {
     return true;
   }
-  if (typeof stepEntry.endedAt === 'string' && stepEntry.endedAt.trim().length > 0) {
+  if (stepEntry.ended === true) {
     return true;
   }
-  if (stepEntry.ended === true) {
+  const liveness =
+    typeof stepEntry.liveness === 'string' ? stepEntry.liveness.trim().toLowerCase() : '';
+  if (liveness === 'exited' || liveness === 'stopped' || liveness === 'dead') {
     return true;
   }
   return false;
@@ -136,6 +141,7 @@ function normalizeStepEntry(rawStep) {
     question,
     window: typeof rawStep.window === 'string' && rawStep.window.length > 0 ? rawStep.window : 'unknown',
     attempts,
+    terminal: rawStep.terminal ?? null,
   };
 }
 
@@ -331,7 +337,7 @@ function normalizeControlParams(action, params) {
   return {};
 }
 
-export function submitControl({
+export async function submitControl({
   store,
   workflowId,
   action,
@@ -436,6 +442,13 @@ export function submitControl({
   }
 
   const normalizedParams = normalizeControlParams(action, params);
+  if (action === 'reply' && !normalizedParams.messageId) {
+    const rawStep = getRawStepEntry(snapshot, normalizedStepId);
+    const snapMsgId = rawStep?.question?.messageId;
+    if (typeof snapMsgId === 'string' && snapMsgId.trim().length > 0) {
+      normalizedParams.messageId = snapMsgId;
+    }
+  }
   const resolvedExpectedAttempt =
     normalizedStepId === null
       ? null
@@ -447,28 +460,26 @@ export function submitControl({
 
   if (action === 'retry' && TERMINAL_STATUSES.has(workflowStatus)) {
     const resolvedHome = home ?? store.root;
-    return (async () => {
-      const takeover = await startTakeoverCoordinator({
-        workflowId,
-        home: resolvedHome,
-        env,
-        awaitControl: true,
-      });
-      store.appendControlRequest(workflowId, {
-        requestId,
-        action,
-        stepId: normalizedStepId,
-        expectedAttempt: resolvedExpectedAttempt,
-        snapshotSeq,
-        params: normalizedParams,
-      });
-      return {
-        requestId,
-        snapshotSeq,
-        expectedAttempt: resolvedExpectedAttempt,
-        takeover,
-      };
-    })();
+    const takeover = await startTakeoverCoordinator({
+      workflowId,
+      home: resolvedHome,
+      env,
+      awaitControl: true,
+    });
+    store.appendControlRequest(workflowId, {
+      requestId,
+      action,
+      stepId: normalizedStepId,
+      expectedAttempt: resolvedExpectedAttempt,
+      snapshotSeq,
+      params: normalizedParams,
+    });
+    return {
+      requestId,
+      snapshotSeq,
+      expectedAttempt: resolvedExpectedAttempt,
+      takeover,
+    };
   }
 
   store.appendControlRequest(workflowId, {

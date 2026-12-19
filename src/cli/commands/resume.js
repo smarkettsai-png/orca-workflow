@@ -1,3 +1,4 @@
+import { submitControl } from '../../control/index.js';
 import {
   checkOwnershipLive,
   startTakeoverCoordinator,
@@ -44,8 +45,18 @@ export async function resumeCommand(args, env = process.env) {
   let ownershipCorrupt = false;
   try {
     ownership = store.readOwnership(workflowId);
-  } catch {
+  } catch (error) {
     ownershipCorrupt = true;
+    return failWithError(
+      'OWNERSHIP_CORRUPT',
+      `Cannot resume workflow "${workflowId}": ${error.message}`,
+      EXIT_STATE_CONFLICT,
+      {
+        workflowId,
+        status,
+        nextAction: formatStatusCommand(workflowId),
+      },
+    );
   }
 
   const ownerLive = ownershipCorrupt ? { live: true } : checkOwnershipLive(ownership);
@@ -58,12 +69,31 @@ export async function resumeCommand(args, env = process.env) {
     }
   })();
 
-  const shouldTakeover =
-    !TERMINAL_STATUSES.has(status) &&
-    !ownerLive.live &&
-    hasBoundRun;
+  if (!TERMINAL_STATUSES.has(status) && !ownerLive.live) {
+    if (!hasBoundRun) {
+      if (ownership !== null || status === 'starting') {
+        return failWithError(
+          'TAKEOVER_UNAVAILABLE',
+          `Cannot take over workflow "${workflowId}": no bound Run was found.`,
+          EXIT_STATE_CONFLICT,
+          {
+            workflowId,
+            status,
+            nextAction: formatStatusCommand(workflowId),
+          },
+        );
+      }
+      return runWorkflowControl({
+        command: 'resume',
+        action: 'resume',
+        args,
+        env,
+        confirmationMessage: (id) =>
+          `Resuming workflow "${id}" requires explicit confirmation with --yes.`,
+        confirmCommand: (id) => formatWorkflowConfirmCommand('resume', id),
+      });
+    }
 
-  if (shouldTakeover) {
     if (!parsed.yes) {
       return failWithError(
         'CONFIRMATION_REQUIRED',
@@ -83,6 +113,20 @@ export async function resumeCommand(args, env = process.env) {
         home: store.root,
         env,
       });
+      let resumeRequestId = null;
+      if (takenOver.previousPaused) {
+        const currentSnap = store.readSnapshot(workflowId);
+        if (currentSnap?.status === 'paused' || currentSnap?.paused === true) {
+          const submitted = await submitControl({
+            store,
+            workflowId,
+            action: 'resume',
+            env,
+            home: store.root,
+          });
+          resumeRequestId = submitted.requestId;
+        }
+      }
       return writeJson(
         okResponse({
           workflowId,
@@ -90,6 +134,7 @@ export async function resumeCommand(args, env = process.env) {
           runId: takenOver.runId,
           coordinatorTerminal: takenOver.coordinatorTerminal,
           takeover: true,
+          ...(resumeRequestId !== null ? { requestId: resumeRequestId } : {}),
           nextAction: formatStatusCommand(workflowId),
         }),
         EXIT_OK,

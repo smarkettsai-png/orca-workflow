@@ -1,8 +1,10 @@
 import { describeStep, submitControl } from '../../control/index.js';
+import { checkOwnershipLive } from '../../coordinator/takeover.js';
 import {
   deriveWindowState,
   isBorrowedOrUnownedWorker,
   isStepSettledForWindow,
+  isWorkerProvenEnded,
 } from '../../coordinator/window.js';
 import { createOrcaClient } from '../../orca/client.js';
 import { resolveOrcaArgv } from '../../orca/command.js';
@@ -218,9 +220,19 @@ function buildFollowUpCommands(workflowId, stepId, actions, attempt) {
   return commands;
 }
 
-async function handleKeepOpen({ workflowId, stepId, snapshot, env }) {
+function verifyDispatchIdentity(show, { dispatchId, taskId, runId }) {
+  return (
+    show.dispatchId === dispatchId &&
+    (taskId === null || show.taskId === taskId) &&
+    (runId === null || show.runId === runId)
+  );
+}
+
+async function handleKeepOpen({ store, workflowId, stepId, snapshot, env }) {
   const stepSnap = snapshot?.steps?.[stepId] ?? null;
   const dispatchId = stepSnap?.dispatchId ?? null;
+  const taskId = stepSnap?.taskId ?? null;
+  const runId = snapshot?.runId ?? null;
   if (!dispatchId) {
     return failWithError(
       'IDENTITY_UNPROVEN',
@@ -231,7 +243,42 @@ async function handleKeepOpen({ workflowId, stepId, snapshot, env }) {
   }
   try {
     const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
+    const show = await orca.workerShow({ dispatch: dispatchId });
+    if (!verifyDispatchIdentity(show, { dispatchId, taskId, runId })) {
+      return failWithError(
+        'IDENTITY_UNPROVEN',
+        `Dispatch identity mismatch for step "${stepId}".`,
+        EXIT_STATE_CONFLICT,
+        { workflowId, stepId, dispatchId },
+      );
+    }
+    if (isBorrowedOrUnownedWorker(show) && show.retained !== true && show.keptOpen !== true) {
+      return failWithError(
+        'WINDOW_PROTECTED',
+        `Refusing to change window state for borrowed or unowned terminal of step "${stepId}".`,
+        EXIT_STATE_CONFLICT,
+        { workflowId, stepId, dispatchId },
+      );
+    }
     await orca.workerKeepOpen({ dispatchId });
+    try {
+      const ownership = store.readOwnership(workflowId);
+      if (!checkOwnershipLive(ownership).live) {
+        const nextSteps = {
+          ...(snapshot?.steps ?? {}),
+          [stepId]: {
+            ...stepSnap,
+            window: 'retained',
+          },
+        };
+        store.writeSnapshot(workflowId, {
+          ...snapshot,
+          steps: nextSteps,
+        });
+      }
+    } catch {
+      undefined;
+    }
     return writeJson(
       okResponse({
         workflowId,
@@ -284,16 +331,20 @@ async function handleRelease({ workflowId, stepId, snapshot, env }) {
   try {
     const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
     const show = await orca.workerShow({ dispatch: dispatchId });
-    if (
-      show.dispatchId !== dispatchId ||
-      (taskId !== null && show.taskId !== taskId) ||
-      (runId !== null && show.runId !== runId)
-    ) {
+    if (!verifyDispatchIdentity(show, { dispatchId, taskId, runId })) {
       return failWithError(
         'IDENTITY_UNPROVEN',
         `Dispatch identity mismatch for step "${stepId}".`,
         EXIT_STATE_CONFLICT,
         { workflowId, stepId, dispatchId },
+      );
+    }
+    if (!isWorkerProvenEnded(show)) {
+      return failWithError(
+        'STEP_NOT_ENDED',
+        `Refusing to release step "${stepId}": worker is not proven ended.`,
+        EXIT_STATE_CONFLICT,
+        { workflowId, stepId, dispatchId, liveness: show.liveness ?? null },
       );
     }
     const currentWindow = deriveWindowState(show);
@@ -396,7 +447,7 @@ export async function inspectCommand(args, env = process.env) {
   }
 
   if (parsed.action === 'keep-open') {
-    return handleKeepOpen({ workflowId, stepId, snapshot: snapRes.snapshot, env });
+    return handleKeepOpen({ store, workflowId, stepId, snapshot: snapRes.snapshot, env });
   }
 
   if (parsed.action === 'release') {

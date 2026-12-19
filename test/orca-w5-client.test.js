@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { ORCA_ERROR_CODES, OrcaError, createOrcaClient } from '../src/orca/client.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
@@ -51,7 +53,7 @@ test('workerRead returns text, truncates UTF-8 safely to maxBytes, and rejects i
   }
 });
 
-test('terminalSwitch, terminalShow, workerKeepOpen, runUse, reply, inbox, dispatchShow, workerList', async () => {
+test('full argv verified for terminalSwitch, workerKeepOpen, runUse, inbox, dispatchShow, and workerList cursor paging', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca([
     {
@@ -75,11 +77,6 @@ test('terminalSwitch, terminalShow, workerKeepOpen, runUse, reply, inbox, dispat
       exitCode: 0,
     },
     {
-      match: ['orchestration', 'reply'],
-      stdout: { ok: true, result: { id: 'msg_reply_1', inReplyTo: 'msg_q1' } },
-      exitCode: 0,
-    },
-    {
       match: ['orchestration', 'inbox'],
       stdout: { ok: true, result: { messages: [{ id: 'm1', type: 'worker_done' }] } },
       exitCode: 0,
@@ -91,7 +88,15 @@ test('terminalSwitch, terminalShow, workerKeepOpen, runUse, reply, inbox, dispat
     },
     {
       match: ['orchestration', 'worker-list'],
-      stdout: { ok: true, result: { workers: [{ dispatchId: 'ctx_1', terminalState: 'active' }] } },
+      matchContains: ['cur_2'],
+      once: true,
+      stdout: { ok: true, result: { workers: [{ dispatchId: 'ctx_2', terminalState: 'released' }], nextCursor: null } },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'worker-list'],
+      once: true,
+      stdout: { ok: true, result: { workers: [{ dispatchId: 'ctx_1', terminalState: 'active' }], nextCursor: 'cur_2' } },
       exitCode: 0,
     },
   ], { env: temp.env });
@@ -99,46 +104,84 @@ test('terminalSwitch, terminalShow, workerKeepOpen, runUse, reply, inbox, dispat
   try {
     const client = createClientFor(fake);
 
-    const sw = await client.terminalSwitch({ terminal: 'term_1' });
-    assert.equal(sw.switched, true);
-
-    const sh = await client.terminalShow({ terminal: 'term_1' });
-    assert.equal(sh.terminal.state, 'open');
-
-    const ko = await client.workerKeepOpen({ dispatchId: 'ctx_1' });
-    assert.equal(ko.state, 'retained');
-
-    const ru = await client.runUse({ runId: 'run_1' });
-    assert.equal(ru.runId, 'run_1');
-
-    const rp = await client.reply({ messageId: 'msg_q1', text: '回覆 "ok"\n第二行' });
-    assert.equal(rp.id, 'msg_reply_1');
-
-    const msgs = await client.inbox({ run: 'run_1', limit: 20 });
-    assert.equal(msgs.length, 1);
-    assert.equal(msgs[0].id, 'm1');
-
-    const ds = await client.dispatchShow({ taskId: 'task_1' });
-    assert.equal(ds.dispatchId, 'ctx_1');
-
-    const wl = await client.workerList({ run: 'run_1' });
-    assert.equal(wl.length, 1);
-    assert.equal(wl[0].dispatchId, 'ctx_1');
+    assert.equal((await client.terminalSwitch({ terminal: 'term_1' })).switched, true);
+    assert.equal((await client.terminalShow({ terminal: 'term_1' })).terminal.state, 'open');
+    assert.equal((await client.workerKeepOpen({ dispatchId: 'ctx_1' })).state, 'retained');
+    assert.equal((await client.runUse({ runId: 'run_1' })).runId, 'run_1');
+    assert.equal((await client.inbox({ run: 'run_1', limit: 20 })).length, 1);
+    assert.equal((await client.dispatchShow({ taskId: 'task_1' })).dispatchId, 'ctx_1');
+    const workers = await client.workerList({ run: 'run_1' });
+    assert.deepEqual(workers.map((w) => w.dispatchId), ['ctx_1', 'ctx_2']);
 
     const calls = fake.readCalls().map((c) => c.argv);
-    const replyCall = calls.find((argv) => argv[1] === 'reply');
-    assert.ok(replyCall.includes('--body-file'));
-    assert.ok(replyCall.includes('--id'));
-    assert.ok(replyCall.includes('msg_q1'));
+    assert.deepEqual(calls[0], ['terminal', 'switch', '--environment', 'local', '--terminal', 'term_1', '--json']);
+    assert.deepEqual(calls[1], ['terminal', 'show', '--environment', 'local', '--terminal', 'term_1', '--json']);
+    assert.deepEqual(calls[2], ['orchestration', 'worker-keep-open', '--environment', 'local', '--dispatch', 'ctx_1', '--json']);
+    assert.deepEqual(calls[3], ['orchestration', 'run-use', '--environment', 'local', '--id', 'run_1', '--json']);
+    assert.deepEqual(calls[4], ['orchestration', 'inbox', '--environment', 'local', '--run', 'run_1', '--limit', '20', '--full', '--json']);
+    assert.deepEqual(calls[5], ['orchestration', 'dispatch-show', '--environment', 'local', '--task', 'task_1', '--json']);
+    assert.deepEqual(calls[6], ['orchestration', 'worker-list', '--environment', 'local', '--run', 'run_1', '--json']);
+    assert.deepEqual(calls[7], ['orchestration', 'worker-list', '--environment', 'local', '--run', 'run_1', '--cursor', 'cur_2', '--json']);
   } finally {
     fake.cleanup();
     temp.cleanup();
   }
 });
 
-test('workerStart passes --retry-of and new methods throw OrcaError on failure', async () => {
+test('reply passes exact body text via temp body-file that exists during call and is deleted afterwards', async () => {
+  const temp = makeTempHome();
+  const capturePath = path.join(temp.home, 'captured-reply.json');
+  const scriptPath = path.join(temp.home, 'reply-probe.js');
+  const probeScript = [
+    "import fs from 'node:fs';",
+    'const argv = process.argv.slice(2);',
+    "const bodyIdx = argv.indexOf('--body-file');",
+    'const bodyFile = bodyIdx !== -1 ? argv[bodyIdx + 1] : null;',
+    "const content = bodyFile ? fs.readFileSync(bodyFile, 'utf8') : null;",
+    `fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv, bodyFile, content }), 'utf8');`,
+    "process.stdout.write(JSON.stringify({ ok: true, result: { id: 'msg_rep_1' } }));",
+  ].join('\n');
+  fs.writeFileSync(scriptPath, probeScript, 'utf8');
+
+  try {
+    const client = createOrcaClient({
+      argv: [process.execPath, scriptPath],
+      env: temp.env,
+    });
+    const replyText = '回覆 "ok"\n第二行 100%';
+    const res = await client.reply({ messageId: 'msg_q1', text: replyText, run: 'run_1' });
+    assert.equal(res.id, 'msg_rep_1');
+
+    const captured = JSON.parse(fs.readFileSync(capturePath, 'utf8'));
+    assert.deepEqual(captured.argv, [
+      'orchestration',
+      'reply',
+      '--environment',
+      'local',
+      '--id',
+      'msg_q1',
+      '--body-file',
+      captured.bodyFile,
+      '--run',
+      'run_1',
+      '--json',
+    ]);
+    assert.equal(captured.content, replyText);
+    assert.equal(fs.existsSync(captured.bodyFile), false);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('workerStart passes --retry-of without --task, matchContains rejects non-array, and errors throw OrcaError', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca([
+    {
+      match: ['orchestration', 'worker-start'],
+      matchContains: 'not-an-array',
+      stdout: { ok: false, error: { code: 'bad_rule', message: 'should not match' } },
+      exitCode: 1,
+    },
     {
       match: ['orchestration', 'worker-start'],
       stdout: {
@@ -176,12 +219,14 @@ test('workerStart passes --retry-of and new methods throw OrcaError on failure',
       specFile: 'spec-2.md',
       run: 'run_1',
       retryOf: 'ctx_1',
+      task: 'task_ignored',
     });
 
     const startArgv = fake.readCalls()[0].argv;
     const retryIdx = startArgv.indexOf('--retry-of');
     assert.ok(retryIdx !== -1);
     assert.equal(startArgv[retryIdx + 1], 'ctx_1');
+    assert.equal(startArgv.includes('--task'), false);
 
     await assert.rejects(
       () => client.runUse({ runId: 'run_missing' }),

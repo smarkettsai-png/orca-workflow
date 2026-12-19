@@ -6,8 +6,10 @@ export const WINDOW_STATES = Object.freeze([
   'unknown',
 ]);
 
-const ENDED_STATES = new Set(['succeeded', 'failed', 'stopped', 'cancelled', 'settled', 'exited', 'dead']);
 const SETTLED_STEP_STATUSES = new Set(['accepted', 'failed', 'skipped', 'cancelled']);
+const VETO_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready', 'retained', 'kept_open']);
+const ENDED_LIVENESS_STATES = new Set(['exited', 'stopped', 'dead']);
+const ENDED_TERMINAL_STATES = new Set(['released', 'already_released', 'closed', 'recycled', 'auto_released']);
 
 export function deriveWindowState(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
@@ -48,16 +50,25 @@ export function isWorkerProvenEnded(workerInfo) {
     return false;
   }
   const liveness = typeof workerInfo.liveness === 'string' ? workerInfo.liveness.trim().toLowerCase() : '';
-  const state = typeof workerInfo.state === 'string' ? workerInfo.state.trim().toLowerCase() : '';
-  const stage = typeof workerInfo.stage === 'string' ? workerInfo.stage.trim().toLowerCase() : '';
-  if (liveness === 'exited' || liveness === 'stopped' || liveness === 'dead') {
+  const termState =
+    typeof workerInfo.terminalState === 'string' ? workerInfo.terminalState.trim().toLowerCase() : '';
+  const rawWindow = typeof workerInfo.window === 'string' ? workerInfo.window.trim().toLowerCase() : '';
+  if (
+    workerInfo.keptOpen === true ||
+    rawWindow === 'open' ||
+    rawWindow === 'retained' ||
+    VETO_TERMINAL_STATES.has(termState)
+  ) {
+    return false;
+  }
+  if (liveness === 'alive' || liveness === 'running') {
+    return false;
+  }
+  if (ENDED_LIVENESS_STATES.has(liveness)) {
     return true;
   }
-  if (stage === 'settled' && (ENDED_STATES.has(state) || liveness !== 'alive')) {
+  if (ENDED_TERMINAL_STATES.has(termState)) {
     return true;
-  }
-  if (state === 'succeeded' || state === 'failed' || state === 'stopped' || state === 'cancelled') {
-    return liveness !== 'alive' && liveness !== 'running';
   }
   return false;
 }

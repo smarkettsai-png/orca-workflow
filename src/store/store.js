@@ -564,50 +564,104 @@ export function createStore(root) {
     return { owner: input.owner, generation };
   }
 
+  function withTakeoverLock(dir, id, fn, timeoutMs = 1000) {
+    const lockPath = path.join(dir, OWNER_TAKEOVER_LOCK_FILE);
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    let lockFd;
+    while (true) {
+      try {
+        lockFd = fs.openSync(lockPath, 'wx', 0o600);
+        fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
+        fs.closeSync(lockFd);
+        lockFd = undefined;
+        break;
+      } catch (error) {
+        if (lockFd !== undefined) {
+          try {
+            fs.closeSync(lockFd);
+          } catch {
+            lockFd = undefined;
+          }
+        }
+        if (error?.code !== 'EEXIST') {
+          throw error;
+        }
+        let stale = false;
+        let raw = '';
+        try {
+          raw = fs.readFileSync(lockPath, 'utf8');
+        } catch (readErr) {
+          if (readErr?.code === 'ENOENT') {
+            continue;
+          }
+          stale = true;
+        }
+        if (!stale) {
+          if (raw.trim().length === 0) {
+            stale = true;
+          } else {
+            try {
+              const parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== 'object' || typeof parsed.pid !== 'number' || !isPidAlive(parsed.pid)) {
+                stale = true;
+              }
+            } catch {
+              stale = true;
+            }
+          }
+        }
+        if (stale) {
+          const stalePath = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+          try {
+            fs.renameSync(lockPath, stalePath);
+            try {
+              fs.unlinkSync(stalePath);
+            } catch (unlinkErr) {
+              if (unlinkErr?.code !== 'ENOENT') {
+                throw unlinkErr;
+              }
+            }
+          } catch (renameErr) {
+            if (renameErr?.code !== 'ENOENT' && Date.now() >= deadline) {
+              throw createStoreError(
+                'OWNERSHIP_HELD',
+                `Concurrent ownership takeover in progress for workflow "${id}".`,
+                { details: { workflowId: id } },
+              );
+            }
+          }
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw createStoreError(
+            'OWNERSHIP_HELD',
+            `Concurrent ownership takeover in progress for workflow "${id}".`,
+            { details: { workflowId: id } },
+          );
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (unlinkErr) {
+        if (unlinkErr?.code !== 'ENOENT') {
+          throw unlinkErr;
+        }
+      }
+    }
+  }
+
   function takeoverOwnership(id, input) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(input) || typeof input.owner !== 'string' || input.owner.trim().length === 0) {
       throw createStoreError('INVALID_ARGUMENT', 'takeoverOwnership requires a non-empty owner string.');
     }
-    const lockPath = path.join(dir, OWNER_TAKEOVER_LOCK_FILE);
-    let lockFd;
-    try {
-      lockFd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
-      fs.closeSync(lockFd);
-      lockFd = undefined;
-    } catch (error) {
-      if (lockFd !== undefined) {
-        try {
-          fs.closeSync(lockFd);
-        } catch {
-          lockFd = undefined;
-        }
-      }
-      if (error?.code === 'EEXIST') {
-        let stale = false;
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          if (typeof parsed?.pid === 'number' && !isPidAlive(parsed.pid)) {
-            stale = true;
-          }
-        } catch {
-          stale = false;
-        }
-        if (stale) {
-          fs.unlinkSync(lockPath);
-          return takeoverOwnership(id, input);
-        }
-        throw createStoreError(
-          'OWNERSHIP_HELD',
-          `Concurrent ownership takeover in progress for workflow "${id}".`,
-          { details: { workflowId: id } },
-        );
-      }
-      throw error;
-    }
-
-    try {
+    return withTakeoverLock(dir, id, () => {
       const current = readOwnership(id);
       const expected = input.expectedGeneration;
       if (current === null) {
@@ -629,13 +683,43 @@ export function createStore(root) {
       const record = buildOwnershipRecord(input, generation);
       writeFileAtomic(path.join(dir, OWNER_FILE), serializeJson(record, 'ownership'));
       return { owner: input.owner, generation };
-    } finally {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        undefined;
-      }
+    });
+  }
+
+  function updateOwnershipTerminal(id, token, terminal) {
+    const dir = workflowDir(id);
+    if (!isPlainObject(token) || typeof token.generation !== 'string' || token.generation.length === 0) {
+      throw createStoreError(
+        'INVALID_ARGUMENT',
+        'updateOwnershipTerminal requires a token object with a non-empty generation.',
+      );
     }
+    if (typeof terminal !== 'string' || terminal.trim().length === 0) {
+      throw createStoreError(
+        'INVALID_ARGUMENT',
+        'updateOwnershipTerminal requires a non-empty terminal string.',
+      );
+    }
+    return withTakeoverLock(dir, id, () => {
+      const current = readOwnership(id);
+      if (current === null) {
+        throw createStoreError(
+          'OWNERSHIP_NOT_HELD',
+          `Workflow "${id}" has no active ownership record.`,
+          { details: { workflowId: id } },
+        );
+      }
+      if (current.generation !== token.generation) {
+        throw createStoreError(
+          'OWNERSHIP_MISMATCH',
+          `Ownership generation mismatch for workflow "${id}".`,
+          { details: { workflowId: id, owner: current.owner } },
+        );
+      }
+      const updated = { ...current, terminal };
+      writeFileAtomic(path.join(dir, OWNER_FILE), serializeJson(updated, 'ownership'));
+      return updated;
+    });
   }
 
   function releaseOwnership(id, token) {
@@ -704,6 +788,7 @@ export function createStore(root) {
     readDeliveryReceipts,
     acquireOwnership,
     takeoverOwnership,
+    updateOwnershipTerminal,
     releaseOwnership,
     readOwnership,
   };

@@ -507,7 +507,7 @@ function parseInbox(result, runResult) {
   return result.messages.map((message) => (isPlainObject(message) ? { ...message } : { malformed: true, raw: message }));
 }
 
-function parseWorkerList(result, runResult) {
+function parseWorkerListPage(result, runResult) {
   if (!Array.isArray(result.workers)) {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-list: result.workers must be an array.',
@@ -515,7 +515,12 @@ function parseWorkerList(result, runResult) {
       result,
     );
   }
-  return result.workers.map((entry) => (isPlainObject(entry) ? { ...entry } : entry));
+  const workers = result.workers.map((entry) => (isPlainObject(entry) ? { ...entry } : entry));
+  const nextCursor =
+    typeof result.nextCursor === 'string' && result.nextCursor.length > 0
+      ? result.nextCursor
+      : null;
+  return { workers, nextCursor };
 }
 
 function writeTempBodyFile(text) {
@@ -602,7 +607,6 @@ export function createOrcaClient(options = {}) {
       }
       const run = validateOptionalIdentifier(params.run, 'run');
       const retryOf = validateOptionalIdentifier(params.retryOf, 'retryOf');
-      const task = validateOptionalIdentifier(params.task, 'task');
       if (params.keepOpen !== undefined && typeof params.keepOpen !== 'boolean') {
         throw invalidArg('keepOpen must be a boolean.');
       }
@@ -627,9 +631,6 @@ export function createOrcaClient(options = {}) {
       }
       if (retryOf !== null) {
         args.push('--retry-of', retryOf);
-      }
-      if (task !== null) {
-        args.push('--task', task);
       }
       if (params.keepOpen === true) {
         args.push('--keep-open');
@@ -1025,15 +1026,31 @@ export function createOrcaClient(options = {}) {
         throw invalidArg('workerList params must be an object.');
       }
       const run = validateOptionalIdentifier(params.run, 'run');
+      const workers = [];
+      const seenCursors = new Set();
+      let cursor = null;
 
-      const args = ['orchestration', 'worker-list', '--environment', 'local'];
-      if (run !== null) {
-        args.push('--run', run);
+      while (true) {
+        const args = ['orchestration', 'worker-list', '--environment', 'local'];
+        if (run !== null) {
+          args.push('--run', run);
+        }
+        if (cursor !== null) {
+          args.push('--cursor', cursor);
+        }
+        args.push('--json');
+        const res = await exec(args);
+        const result = parseJsonResult(res, 'worker-list');
+        const page = parseWorkerListPage(result, res);
+        workers.push(...page.workers);
+        if (page.nextCursor === null || seenCursors.has(page.nextCursor)) {
+          break;
+        }
+        seenCursors.add(page.nextCursor);
+        cursor = page.nextCursor;
       }
-      args.push('--json');
-      const res = await exec(args);
-      const result = parseJsonResult(res, 'worker-list');
-      return parseWorkerList(result, res);
+
+      return workers;
     },
   };
 }
