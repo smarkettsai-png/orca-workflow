@@ -220,9 +220,17 @@ test('#4 retry persists retryOfTaskId across replay and sends --task with --retr
     version: 1,
     steps: [{ id: 's1', agent: 'antigravity', task: 'Do work.', access: 'read', accept: 'report' }],
   });
-  store.appendEvent(workflowId, { type: 'run_bound', runId: 'run_r4', payload: { runId: 'run_r4' } });
+  const bound = store.appendEvent(workflowId, { type: 'run_bound', runId: 'run_r4', payload: { runId: 'run_r4' } });
+  store.writeResult(workflowId, {
+    status: 'failed', steps: { s1: { status: 'failed', attempt: 1, dispatchId: 'ctx_orig_4' } },
+    reasons: ['failed'], pendingCleanup: [],
+    settlement: { runId: 'run_r4', afterSeq: bound.seq, receipts: [] },
+  });
+  const settled = store.appendEvent(workflowId, { type: 'settled', runId: 'run_r4', payload: { status: 'failed', version: 1 } });
+  store.appendControlRequest(workflowId, { requestId: 'req_retry_committed', action: 'retry', stepId: 's1', expectedAttempt: 1 });
   store.appendEvent(workflowId, {
     type: 'step_retried',
+    requestId: 'req_retry_committed',
     runId: 'run_r4',
     stepId: 's1',
     attempt: 1,
@@ -235,7 +243,7 @@ test('#4 retry persists retryOfTaskId across replay and sends --task with --retr
     runId: 'run_r4',
     coordinatorTerminal: 'term_old',
     paused: false,
-    lastSeq: 2,
+    lastSeq: settled.seq,
     steps: {
       s1: {
         status: 'failed',
@@ -277,6 +285,9 @@ test('#4 retry persists retryOfTaskId across replay and sends --task with --retr
   try {
     const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
     assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.version, 2);
+    assert.equal(store.readResult(workflowId, 1).status, 'failed');
+    assert.deepEqual(store.readControlReceipts(workflowId).receipts.map(({ requestId, outcome }) => [requestId, outcome]), [['req_retry_committed', 'applied']]);
     const startArgv = fake.readCalls().find((c) => c.argv[1] === 'worker-start').argv;
     assert.equal(startArgv[startArgv.indexOf('--task') + 1], 'task_orig_4');
     assert.equal(startArgv[startArgv.indexOf('--retry-of') + 1], 'ctx_orig_4');
@@ -367,7 +378,7 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
     version: 1,
     steps: [{ id: 's1', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' }],
   });
-  a.store.appendEvent(a.workflowId, { type: 'run_bound', runId: 'run_w5a', payload: { runId: 'run_w5a' } });
+  a.store.appendEvent(a.workflowId, { type: 'run_bound', runId: 'run_w5a', payload: { runId: 'run_w5a', coordinatorTerminal: 'term_old' } });
   a.store.appendEvent(a.workflowId, { type: 'dispatch_intent', runId: 'run_w5a', stepId: 's1', attempt: 1, payload: { specFile: 's1.md' } });
   a.store.appendEvent(a.workflowId, { type: 'dispatched', runId: 'run_w5a', stepId: 's1', attempt: 1, taskId: 'task_a', dispatchId: 'ctx_a', payload: { dispatchId: 'ctx_a', taskId: 'task_a' } });
   a.store.writeSnapshot(a.workflowId, {
@@ -383,18 +394,27 @@ test('#5 takeover recovers consumed message before log (window A) and logged mes
     { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: 'run_w5a', coordinatorHandle: 'term_ca' } }, exitCode: 0 },
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_w5a' } }, exitCode: 0 },
     {
+      match: ['orchestration', 'inbox'], once: true, exitCode: 1,
+    },
+    {
       match: ['orchestration', 'inbox'],
       stdout: {
         ok: true,
         result: {
           messages: [
-            ...[{ from_handle: 'term_wrong' }, { to_handle: 'dispatch:ctx_wrong' }, { run_id: 'run_wrong' }, { payload: { dispatchId: 'ctx_a', taskId: 'task_wrong' } }].map((wrong, i) => ({
-              ...doneMessage({ id: `msg_wrong_${i}`, runId: 'run_w5a', dispatchId: 'ctx_a', taskId: 'task_a', report: {} }),
+            ...[
+              { from_handle: 'term_wrong' }, { to_handle: 'term_wrong' }, { run_id: 'run_wrong' },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_wrong' } },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', stepId: 'wrong' } },
+              { payload: { dispatchId: 'ctx_a', taskId: 'task_a', attempt: 2 } },
+            ].map((wrong, i) => ({
+              ...doneMessage({ id: `msg_wrong_${i}`, runId: 'run_w5a', dispatchId: 'ctx_a', taskId: 'task_a', toHandle: 'term_old', report: {} }),
               ...wrong,
             })),
             doneMessage({
               id: 'msg_win_a',
               runId: 'run_w5a',
+              toHandle: 'term_old',
               dispatchId: 'ctx_a',
               taskId: 'task_a',
               rawPayload: true,
@@ -596,7 +616,13 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
     ],
   });
   store.appendEvent(workflowId, { type: 'run_bound', runId: 'run_11', payload: { runId: 'run_11' } });
-  store.appendEvent(workflowId, { type: 'step_accepted', runId: 'run_11', stepId: 's1', attempt: 1, payload: { verdict: 'passed' } });
+  const identity = { runId: 'run_11', stepId: 's1', attempt: 1, dispatchId: 'ctx_11', taskId: 'task_11' };
+  const attachments = [{ name: 'artifact.bin', missing: true }];
+  for (const binding of [identity, { ...identity, attempt: 0, dispatchId: 'ctx_older' }]) {
+    const message = doneMessage({ ...binding, id: `done_${binding.dispatchId}`, report: { attachments: binding === identity ? attachments : [{ name: 'old.bin' }] } });
+    store.appendEvent(workflowId, { type: 'message', ...binding, messageId: message.id, payload: message });
+    store.appendEvent(workflowId, { type: 'step_accepted', ...binding, messageId: message.id, payload: { verdict: 'passed' } });
+  }
   store.writeSnapshot(workflowId, {
     status: 'running',
     runId: 'run_11',
@@ -608,9 +634,9 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
         attempt: 1,
         dispatchId: 'ctx_11',
         taskId: 'task_11',
+        terminal: 'term_ctx_11',
         summary: 'Has missing att',
         evidence: ['e:1'],
-        attachments: [{ name: 'artifact.bin', missing: true }],
         window: 'released',
         attempts: [],
       },
@@ -624,7 +650,7 @@ test('#11 attachments persist in snapshot across takeover and block downstream w
   try {
     const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
     assert.equal(out.status, 'failed');
-    assert.deepEqual(out.result.steps.s1.attachments, [{ name: 'artifact.bin', missing: true }]);
+    assert.deepEqual(out.result.steps.s1.attachments, attachments);
     assert.match(out.result.steps.s2.reasons[0], /artifact\.bin/);
     assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 0);
   } finally {
@@ -931,3 +957,222 @@ test('#8 scoped stop rejects stale or malformed stopScope and accepts matching s
     temp.cleanup();
   }
 });
+
+function takeoverRules(runId, messages = []) {
+  return [
+    { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId } } },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } } },
+    { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages } } },
+  ];
+}
+
+for (const interruptedFile of ['events.jsonl', 'control-receipts.jsonl']) {
+  test(`fix3 restores cancelled settlement interrupted at ${interruptedFile}`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const runId = 'run_crash_stop';
+    const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+      version: 1,
+      steps: [
+        { id: 'a', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' },
+        { id: 'b', agent: 'antigravity', task: 'Must not start.', access: 'read', accept: 'report', dependsOn: ['a'] },
+      ],
+    });
+    const identity = { runId, stepId: 'a', attempt: 1, dispatchId: 'ctx_crash', taskId: 'task_crash' };
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_initial' } });
+    const dispatched = store.appendEvent(workflowId, { type: 'dispatched', ...identity, payload: { terminal: 'term_ctx_crash' } });
+    const version = interruptedFile === 'events.jsonl' ? 2 : 1;
+    if (version === 2) {
+      store.writeResult(workflowId, {
+        status: 'unknown', steps: {}, reasons: ['Transient check error.'], pendingCleanup: [],
+        settlement: { runId, afterSeq: dispatched.seq, receipts: [] },
+      });
+      store.appendEvent(workflowId, { type: 'settled', runId, payload: { status: 'unknown', version: 1 } });
+      store.writeSnapshot(workflowId, {
+        status: 'unknown', runId, coordinatorTerminal: 'term_initial',
+        steps: { a: { ...identity, status: 'running', terminal: 'term_ctx_crash' } },
+      });
+    }
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_crash_stop', action: 'stop', params: { stopScope: { lastSeq: 3, active: [{ stepId: 'a', attempt: 1, dispatchId: identity.dispatchId }] } },
+    });
+    const first = makeFakeOrca([
+      ...takeoverRules(runId),
+      { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: identity.dispatchId, state: 'stopped', processAction: 'closed_agent_terminal' } } },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_stop' } });
+    t.after(first.cleanup);
+    const open = fs.openSync;
+    const interrupt = t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+      if (path.basename(String(file)) === interruptedFile && (flags === 'a' || flags === 'ax') &&
+          store.readLatestResult(workflowId)?.version === version) {
+        throw new Error('simulated crash');
+      }
+      return open(file, flags, ...rest);
+    });
+    try {
+      await assert.rejects(runCoordinator({ workflowId, home: temp.home, env: first.env, takeover: true }), /simulated crash/);
+    } finally {
+      interrupt.mock.restore();
+    }
+    assert.equal(store.readLatestResult(workflowId).status, 'cancelled');
+    assert.equal(store.readControlReceipts(workflowId).receipts.length, 0);
+    const next = makeFakeOrca(takeoverRules(runId, [doneMessage({
+      ...identity, id: 'msg_consumed', report: { summary: 'Finished.', evidence: ['a:1'], checks: [], blockers: [] },
+    })]), { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_resume' } });
+    t.after(next.cleanup);
+    for (let i = 0; i < 2; i += 1) {
+      const resumed = await runCoordinator({ workflowId, home: temp.home, env: next.env, takeover: true });
+      assert.equal(resumed.status, 'cancelled');
+      assert.equal(resumed.result.version, version);
+      assert.equal(resumed.result.steps.b.status, 'cancelled');
+      assert.deepEqual(store.readControlReceipts(workflowId).receipts.map(({ requestId, outcome }) => [requestId, outcome]), [['req_crash_stop', 'applied']]);
+    }
+    assert.equal(store.readEvents(workflowId).events.filter((ev) => ev.type === 'settled').length, version);
+    assert.equal(store.readEvents(workflowId).events.filter((ev) => ev.type === 'settlement_recovered').length, 1);
+    assert.equal(next.readCalls().length, 0);
+  });
+}
+
+test('fix3 exhausted inbox reads leave active work recoverable without dispatching successors', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const runId = 'run_inbox_down';
+  const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+    version: 1,
+    steps: [
+      { id: 'a', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' },
+      { id: 'b', agent: 'antigravity', task: 'Do not dispatch.', access: 'read', accept: 'report', dependsOn: ['a'] },
+    ],
+  });
+  const identity = { runId, stepId: 'a', attempt: 1, dispatchId: 'ctx_down', taskId: 'task_down' };
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+  store.appendEvent(workflowId, { type: 'dispatched', ...identity, payload: { terminal: 'term_ctx_down' } });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'inbox'], exitCode: 1 },
+    ...takeoverRules(runId),
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_down' } });
+  t.after(fake.cleanup);
+  const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+  assert.equal(out.status, 'unknown');
+  assert.equal(store.readLatestResult(workflowId), null);
+  assert.equal(store.readEvents(workflowId).events.at(-1).type, 'takeover_failed');
+  const calls = fake.readCalls().map(({ argv }) => argv[1]);
+  assert.equal(calls.filter((call) => call === 'inbox').length, 3);
+  assert.equal(calls.includes('worker-start') || calls.includes('check'), false);
+});
+
+test('fix3 restores applied control receipts even when the snapshot already includes the transitions', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const runId = 'run_controls';
+  const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+    version: 1,
+    steps: [{ id: 'a', agent: 'antigravity', task: 'Work.', access: 'read', accept: 'report' }],
+  });
+  const identity = { runId, stepId: 'a', attempt: 1, dispatchId: 'ctx_controls', taskId: 'task_controls' };
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_initial' } });
+  store.appendEvent(workflowId, { type: 'dispatched', ...identity, payload: { terminal: 'term_ctx_controls' } });
+  for (const [action, type] of [['reply', 'question_replied'], ['resume', 'resumed']]) {
+    const requestId = `req_${action}`;
+    store.appendControlRequest(workflowId, { requestId, action, stepId: 'a', expectedAttempt: 1 });
+    store.appendEvent(workflowId, { type, ...identity, requestId, payload: {} });
+  }
+  store.writeSnapshot(workflowId, {
+    status: 'running', runId, coordinatorTerminal: 'term_initial', paused: false,
+    steps: { a: { ...identity, terminal: 'term_ctx_controls', status: 'running' } },
+  });
+  const fake = makeFakeOrca(takeoverRules(runId, [doneMessage({
+    ...identity, id: 'msg_controls', report: { summary: 'Finished.', evidence: ['a:1'], checks: [], blockers: [] },
+  })]), { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_controls' } });
+  t.after(fake.cleanup);
+  assert.equal((await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true })).status, 'succeeded');
+  assert.deepEqual(store.readControlReceipts(workflowId).receipts.map(({ requestId, outcome }) => [requestId, outcome]), [['req_reply', 'applied'], ['req_resume', 'applied']]);
+  assert.equal(fake.readCalls().some(({ argv }) => argv[1] === 'reply'), false);
+});
+
+test('fix3 scoped stop releases a writer lock acquired before any dispatch intent', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const workspaceRoot = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspaceRoot, {
+    version: 1, steps: [{ id: 'w', agent: 'antigravity', task: 'Write.', access: 'write', paths: ['a.txt'], accept: 'review' }],
+  });
+  const runId = 'run_no_intent';
+  const locks = createWriteLockManager(temp.home);
+  assert.equal(locks.acquire({ workspaceRoot, workflowId, stepId: 'w', attempt: 1, paths: ['a.txt'], owner: 'test' }).ok, true);
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId } });
+  store.appendControlRequest(workflowId, { requestId: 'req_no_intent', action: 'stop', params: { stopScope: { lastSeq: 2, active: [] } } });
+  const fake = makeFakeOrca(takeoverRules(runId), { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_resume' } });
+  t.after(fake.cleanup);
+  const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+  assert.equal(out.status, 'cancelled');
+  assert.deepEqual(out.result.pendingCleanup, []);
+  assert.deepEqual(locks.list({ workspaceRoot }), []);
+  assert.deepEqual(fake.readCalls().map(({ argv }) => argv[1]), ['run-use', 'run-current']);
+});
+
+for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit']) {
+  test(`fix3 writer ${scenario} at acceptance`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspaceRoot = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const plan = { version: 1, steps: [{ id: 'w', agent: 'antigravity', task: 'Write.', access: 'write', paths: ['a.txt'], accept: 'review' }] };
+    const { store, workflowId } = initWorkflow(temp.home, workspaceRoot, plan);
+    const runId = 'run_writer';
+    const dispatchId = 'ctx_writer';
+    const taskId = 'task_writer';
+    const locks = createWriteLockManager(temp.home);
+    assert.equal(locks.acquire({ workspaceRoot, workflowId, stepId: 'w', attempt: 1, paths: ['a.txt'], owner: 'test' }).ok, true);
+    locks.updateDispatch({ workspaceRoot, workflowId, stepId: 'w', dispatchId });
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId } });
+    store.writeSnapshot(workflowId, {
+      status: 'awaiting_acceptance', runId, coordinatorTerminal: 'term_old',
+      steps: { w: { attempt: 1, status: 'awaiting_acceptance', taskId, dispatchId, terminal: 'term_ctx_writer', lockHeld: true } },
+    });
+    const skip = scenario.startsWith('skip');
+    const proven = scenario === 'stop proven';
+    store.appendControlRequest(workflowId, { requestId: 'req_writer', action: skip ? 'skip' : 'stop', stepId: 'w', expectedAttempt: 1 });
+    const workerShow = (liveness, terminalState) => ({
+      match: ['orchestration', 'worker-show'], stdout: { ok: true, result: {
+        runId, dispatchId, taskId, state: 'succeeded', stage: 'settled', liveness, terminalState, terminal: 'term_ctx_writer', workspace: 'ws_1::ws',
+      } },
+    });
+    const fake = makeFakeOrca([
+      ...takeoverRules(runId),
+      workerShow('alive', 'active'),
+      { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: {
+        dispatchId: proven ? dispatchId : 'ctx_other', state: 'stopped', processAction: 'closed_agent_terminal',
+      } } },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_writer' } });
+    t.after(fake.cleanup);
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    assert.equal(out.status, skip ? 'failed' : proven ? 'cancelled' : 'unknown');
+    assert.equal(out.result.steps.w.status, skip ? 'skipped' : 'cancelled');
+    assert.deepEqual(out.result.pendingCleanup.map((entry) => entry.dispatchId), proven ? [] : [dispatchId]);
+    assert.equal(locks.list({ workspaceRoot }).length, proven ? 0 : 1);
+    assert.equal(store.readControlReceipts(workflowId).receipts[0].outcome, 'applied');
+    if (!proven) {
+      const fresh = initWorkflow(temp.home, workspaceRoot, plan);
+      const successorRun = 'run_successor';
+      const successor = makeFakeOrca([
+        ...bindRules(successorRun),
+        workerShow('exited', 'released'),
+        workerStartRule(successorRun, 'ctx_successor', 'task_successor'),
+        { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: 'ctx_successor', state: 'stopped', processAction: 'closed_agent_terminal' } } },
+        { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [doneMessage({
+          runId: successorRun, dispatchId: 'ctx_successor', taskId: 'task_successor', id: 'msg_successor',
+          report: { summary: 'Finished.', evidence: ['a.txt:1'], checks: [], blockers: [] },
+        })] } } },
+      ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_successor' } });
+      t.after(successor.cleanup);
+      const run = runCoordinator({ workflowId: fresh.workflowId, home: temp.home, env: successor.env });
+      await waitForCondition(() => successor.readCalls().some(({ argv }) => argv[1] === 'worker-show'), 'old writer checked');
+      await waitForCondition(() => successor.readCalls().some(({ argv }) => argv[1] === 'worker-start') || store.readSnapshot(fresh.workflowId)?.steps.w.reason?.includes('write lock'), 'reclaim decided');
+      const release = successor.readCalls().some(({ argv }) => argv[1] === 'worker-start');
+      store.appendControlRequest(fresh.workflowId, { requestId: 'req_final_stop', action: 'stop', params: {} });
+      assert.equal((await run).status, 'cancelled');
+      assert.equal(release, true);
+      assert.equal(locks.list({ workspaceRoot }).some((lock) => lock.workflowId === workflowId), false);
+    }
+  });
+}

@@ -13,6 +13,8 @@ const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
 const CONTROL_POLL_INTERVAL_MS = 50;
 const LOCK_WAIT_BACKOFF_MS = 1000;
 const INBOX_LIMIT = 200;
+const INBOX_ATTEMPTS = 3;
+const INBOX_RETRY_MS = 50;
 const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
 const TERMINAL_WORKFLOW_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
@@ -25,6 +27,17 @@ const WRITE_HOLDING_STATUSES = new Set([
   'awaiting_acceptance',
 ]);
 const SKIP_DIRECT_STATUSES = new Set(['pending', 'awaiting_acceptance', 'failed']);
+const RECLAIMABLE_WRITER_STATUSES = new Set(['failed', 'skipped', 'cancelled']);
+const JOURNALED_CONTROLS = new Map([
+  ['step_retried', ['retry', 'applied']],
+  ['question_replied', ['reply', 'applied']],
+  ['paused', ['pause', 'applied']],
+  ['resumed', ['resume', 'applied']],
+  ['step_accepted', ['accept', 'applied']],
+  ['step_rejected', ['reject', 'applied']],
+  ['step_skipped', ['skip', 'applied']],
+  ['step_skip_rejected', ['skip', 'rejected']],
+]);
 const SCHEDULER_VALID_STATUSES = new Set([
   'pending',
   'dispatching',
@@ -230,6 +243,7 @@ export async function runCoordinator({
     let awaitControlDeadline = null;
     let orca = null;
     const recordedMessages = new Map();
+    const formerRecipients = new Set();
     const appliedMessageIds = new Set();
     const handledRequestIds = new Set();
     let consecutiveCheckErrors = 0;
@@ -252,13 +266,13 @@ export async function runCoordinator({
       if (handledRequestIds.has(req.requestId)) {
         return;
       }
-      handledRequestIds.add(req.requestId);
       store.appendControlReceipt(workflowId, {
         requestId: req.requestId,
         action: req.action,
         outcome,
         reason,
       });
+      handledRequestIds.add(req.requestId);
     }
 
     async function workerEnded(st, expectedRun = runId) {
@@ -303,7 +317,7 @@ export async function runCoordinator({
       }
       const snapshot = store.readSnapshot(holder.workflowId);
       const writer = snapshot?.steps?.[holder.stepId];
-      if (!TERMINAL_WORKFLOW_STATUSES.has(snapshot?.status) || writer?.status !== 'failed' ||
+      if (!TERMINAL_WORKFLOW_STATUSES.has(snapshot?.status) || !RECLAIMABLE_WRITER_STATUSES.has(writer?.status) ||
           writer.attempt !== holder.attempt || writer.dispatchId !== holder.dispatchId ||
           store.readOwnership(holder.workflowId) || !(await workerEnded(writer, snapshot.runId))) {
         return false;
@@ -469,9 +483,9 @@ export async function runCoordinator({
       }
 
       const mergedCleanup = [...pendingCleanup];
-      const cleanupDispatches = new Set(mergedCleanup.map((entry) => entry?.dispatchId).filter(Boolean));
-      for (const [, st] of stepStates) {
-        if (st.lockHeld && st.dispatchId && !cleanupDispatches.has(st.dispatchId)) {
+      const cleanupDispatches = new Set(mergedCleanup.map((entry) => entry.dispatchId));
+      for (const st of stepStates.values()) {
+        if (st.lockHeld && !cleanupDispatches.has(st.dispatchId)) {
           cleanupDispatches.add(st.dispatchId);
           mergedCleanup.push(buildCleanupEntry(st.dispatchId));
         }
@@ -488,39 +502,49 @@ export async function runCoordinator({
         reasons: finalReasons,
         pendingCleanup: mergedCleanup,
         deliveries: [],
+        settlement: {
+          runId,
+          afterSeq: store.readEvents(workflowId).events.at(-1)?.seq ?? 0,
+          receipts: receipts.map(({ req, outcome, reason }) => ({ requestId: req.requestId, action: req.action, outcome, reason })),
+        },
       });
 
-      const settledEvent = {
-        type: 'settled',
-        payload: {
-          status,
-          version: result.version,
-          reasons: finalReasons,
-          pendingCleanup: mergedCleanup,
-        },
-      };
-      if (runId !== null) {
-        settledEvent.runId = runId;
-      }
-      if (plan.steps.length === 1) {
-        const onlyId = plan.steps[0].id;
-        const only = stepStates.get(onlyId);
-        settledEvent.stepId = onlyId;
-        settledEvent.attempt = only.attempt;
-        if (only.taskId !== null) {
-          settledEvent.taskId = only.taskId;
-        }
-        if (only.dispatchId !== null) {
-          settledEvent.dispatchId = only.dispatchId;
-        }
-      }
-      store.appendEvent(workflowId, settledEvent);
-      for (const entry of receipts) {
-        writeReceipt(entry.req, entry.outcome, entry.reason);
-      }
+      appendSettlement(result);
+      restoreSettlementReceipts(result);
       rejectRemainingRequests('workflow already settled');
       store.writeSnapshot(workflowId, snapshotFor(status, blockedMap));
       return { workflowId, status, runId, result };
+    }
+
+    function appendSettlement(result) {
+      const { status, version, reasons, pendingCleanup } = result;
+      const [step] = plan.steps;
+      const only = plan.steps.length === 1 ? result.steps[step.id] : null;
+      return store.appendEvent(workflowId, {
+        type: 'settled',
+        ...(runId !== null ? { runId } : {}),
+        ...(only ? { stepId: step.id, attempt: only.attempt } : {}),
+        ...(only?.taskId ? { taskId: only.taskId } : {}),
+        ...(only?.dispatchId ? { dispatchId: only.dispatchId } : {}),
+        payload: { status, version, reasons, pendingCleanup },
+      });
+    }
+
+    function restoreSettlementReceipts(result) {
+      for (const receipt of result.settlement?.receipts ?? []) {
+        writeReceipt(receipt, receipt.outcome, receipt.reason);
+      }
+    }
+
+    function restoreControlReceipts(events) {
+      const requests = new Map(store.readControlRequests(workflowId).requests.map((req) => [req.requestId, req]));
+      for (const ev of events) {
+        const [action, outcome] = JOURNALED_CONTROLS.get(ev.type) ?? [];
+        const req = requests.get(ev.requestId);
+        if (req && req.action === action) {
+          writeReceipt(req, outcome, outcome === 'rejected' ? ev.payload?.reason ?? null : null);
+        }
+      }
     }
 
     function failAllAndSettle(reason) {
@@ -686,19 +710,33 @@ export async function runCoordinator({
       return receipts;
     }
 
+    function cancelStep(st, reason) {
+      st.status = 'cancelled';
+      st.reason = reason;
+      st.reasons = [reason];
+      st.endedAt = new Date().toISOString();
+      st.question = null;
+      st.stalled = false;
+    }
+
     function cancelUnfinishedSteps(stopReason) {
-      const nowIso = new Date().toISOString();
       for (const [stepId, st] of stepStates) {
+        if (st.status === 'pending' && st.lockHeld && st.dispatchId === null) {
+          const lock = writeLocks.list({ workspaceRoot: source.workspaceRoot }).find((entry) =>
+            entry.workflowId === workflowId && entry.stepId === stepId);
+          if (lock?.attempt === st.attempt + 1 && lock.dispatchId === null) {
+            releaseStepWriteLock(stepId);
+          }
+        }
         if (st.status === 'pending' || st.status === 'awaiting_acceptance') {
-          st.status = 'cancelled';
-          st.reason = stopReason;
-          st.reasons = [stopReason];
-          st.endedAt = nowIso;
-          st.question = null;
-          st.stalled = false;
-          releaseStepWriteLock(stepId);
+          cancelStep(st, stopReason);
         }
       }
+    }
+
+    function stopProven(stopResult, dispatchId) {
+      return stopResult.dispatchId === dispatchId && stopResult.state === 'stopped' &&
+        stopResult.processAction === CLOSED_TERMINAL_ACTION;
     }
 
     function currentStopScopeActiveList() {
@@ -777,7 +815,8 @@ export async function runCoordinator({
         return null;
       }
 
-      const active = activeSteps();
+      const active = [...stepStates].filter(([, st]) => ACTIVE_STEP_STATUSES.has(st.status) ||
+        (st.status === 'awaiting_acceptance' && st.lockHeld));
       if (active.length === 0) {
         cancelUnfinishedSteps(stopReason);
         return settle({
@@ -792,37 +831,34 @@ export async function runCoordinator({
 
       const pendingCleanup = [];
       const stopErrors = [];
-      const nowIso = new Date().toISOString();
-
       for (const [stepId, st] of active) {
-        if (!st.dispatchId || orca === null) {
-          st.reason = 'stop not proven';
-          st.reasons = ['stop not proven'];
-          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+        const awaitingAcceptance = st.status === 'awaiting_acceptance';
+        if (awaitingAcceptance && await workerEnded(st)) {
+          cancelStep(st, stopReason);
+          releaseStepWriteLock(stepId);
           continue;
         }
-        try {
-          const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
-          if (stopResult.processAction === CLOSED_TERMINAL_ACTION) {
-            st.status = 'cancelled';
-            st.reason = stopReason;
-            st.reasons = [stopReason];
-            st.endedAt = nowIso;
-            st.window = 'released';
-            st.question = null;
-            st.stalled = false;
-            releaseStepWriteLock(stepId);
-          } else {
-            st.reason = 'stop not proven';
-            st.reasons = ['stop not proven'];
-            pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+        let stopError;
+        if (st.dispatchId && orca) {
+          try {
+            const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+            if (stopProven(stopResult, st.dispatchId)) {
+              cancelStep(st, stopReason);
+              st.window = 'released';
+              releaseStepWriteLock(stepId);
+              continue;
+            }
+          } catch (error) {
+            stopError = error.message;
+            stopErrors.push(stopError);
           }
-        } catch (error) {
-          st.reason = 'stop not proven';
-          st.reasons = ['stop not proven', error.message];
-          stopErrors.push(error.message);
-          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
         }
+        if (awaitingAcceptance) {
+          cancelStep(st, 'stop not proven');
+        }
+        st.reason = 'stop not proven';
+        st.reasons = stopError ? [st.reason, stopError] : [st.reason];
+        pendingCleanup.push(buildCleanupEntry(st.dispatchId));
       }
 
       if (pendingCleanup.length === 0) {
@@ -1174,7 +1210,7 @@ export async function runCoordinator({
               writeReceipt(req, 'rejected', 'stop not proven');
               continue;
             }
-            if (stopResult.processAction === CLOSED_TERMINAL_ACTION) {
+            if (stopProven(stopResult, st.dispatchId)) {
               const skipReason = 'Skipped by user request.';
               st.status = 'skipped';
               st.reason = skipReason;
@@ -1500,19 +1536,21 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
-    function matchesMessage(message, st, history = false, stepId = dispatchToStepId.get(st.dispatchId)) {
+    function matchesMessage(message, st, origin = 'live', stepId = dispatchToStepId.get(st.dispatchId)) {
       const payload = message.payload;
       const from = message.from ?? message.from_handle;
       const to = message.to ?? message.to_handle;
       const messageRun = message.runId ?? message.run_id;
+      const former = origin !== 'live' && formerRecipients.has(to) && to !== handle;
+      const strict = origin === 'inbox' || former;
       return payload?.dispatchId === st.dispatchId &&
-        (payload.taskId === st.taskId || (!history && payload.taskId === undefined && message.type !== 'worker_done')) &&
+        (payload.taskId === st.taskId || (!strict && payload.taskId === undefined && message.type !== 'worker_done')) &&
         (payload.attempt === undefined || payload.attempt === st.attempt) &&
         (payload.stepId === undefined || payload.stepId === stepId) &&
-        (messageRun === runId || (!history && messageRun == null)) &&
-        (to === 'run:' + runId || to === handle || (!history && to == null)) &&
+        (messageRun === runId || (!strict && messageRun == null)) &&
+        (to === 'run:' + runId || to === handle || former || (!strict && to == null)) &&
         (from === 'dispatch:' + st.dispatchId || from === st.dispatchId || (from && from === st.terminal) ||
-          (!history && from == null));
+          (!strict && from == null));
     }
 
     function applyReport(st, report) {
@@ -1523,7 +1561,7 @@ export async function runCoordinator({
       st.agentWait = undefined;
     }
 
-    async function handleMessages(messages) {
+    async function handleMessages(messages, recovering = false) {
       let changed = false;
       const nowIso = new Date().toISOString();
 
@@ -1625,7 +1663,7 @@ export async function runCoordinator({
           continue;
         }
 
-        if (!matchesMessage(message, st)) {
+        if (!matchesMessage(message, st, recovering ? 'journal' : 'live')) {
           store.appendEvent(workflowId, {
             type: 'message_ignored', runId, messageId: message.id, dispatchId: msgDispatchId,
             stepId: routedStepId, payload: { reason: 'message identity mismatch' },
@@ -1958,7 +1996,7 @@ export async function runCoordinator({
 
       if (['step_awaiting_acceptance', 'step_accepted', 'step_failed'].includes(ev.type) && ev.messageId) {
         const message = recordedMessages.get(ev.messageId);
-        if (message && matchesMessage(message, st)) {
+        if (message && matchesMessage(message, st, 'journal')) {
           applyReport(st, parseReport(message.body));
         }
       }
@@ -2053,7 +2091,27 @@ export async function runCoordinator({
       }
     }
 
-    async function reconcilePendingIntents(pendingIntents) {
+    async function loadTakeoverInbox(pendingIntents) {
+      if (pendingIntents.size === 0 && activeSteps().length === 0) {
+        return [];
+      }
+      for (let attempt = 1; attempt <= INBOX_ATTEMPTS; attempt += 1) {
+        try {
+          return await orca.inbox({ run: runId, limit: INBOX_LIMIT });
+        } catch (error) {
+          if (attempt === INBOX_ATTEMPTS) {
+            store.appendEvent(workflowId, {
+              type: 'takeover_failed', runId,
+              payload: { reason: `Orca inbox history could not be read: ${error.message}. Take over again to retry recovery.` },
+            });
+            return null;
+          }
+          await sleep(INBOX_RETRY_MS);
+        }
+      }
+    }
+
+    async function reconcilePendingIntents(pendingIntents, inboxMessages) {
       if (pendingIntents.size === 0 && activeSteps().length === 0) {
         return { settled: null, changed: false };
       }
@@ -2067,13 +2125,6 @@ export async function runCoordinator({
             claimedDispatches.add(old.dispatchId);
           }
         }
-      }
-
-      let inboxMessages = [];
-      try {
-        inboxMessages = await orca.inbox({ run: runId, limit: INBOX_LIMIT });
-      } catch {
-        inboxMessages = [];
       }
 
       let changed = false;
@@ -2090,7 +2141,8 @@ export async function runCoordinator({
         } else if (intent.specFile) {
           for (const msg of inboxMessages) {
             const payload = msg.payload;
-            if (msg.runId === runId && msg.to === 'run:' + runId && payload?.specFile === intent.specFile &&
+            if (msg.runId === runId && (msg.to === 'run:' + runId || msg.to === handle || formerRecipients.has(msg.to)) &&
+                payload?.specFile === intent.specFile &&
                 (payload.stepId === undefined || payload.stepId === intent.stepId) &&
                 (payload.attempt === undefined || payload.attempt === intent.attempt) &&
                 normalizeHandle(payload.taskId) && !claimedDispatches.has(payload.dispatchId)) {
@@ -2114,7 +2166,7 @@ export async function runCoordinator({
           }
           const matching = inboxMessages.some((msg) =>
             msg.payload?.specFile === intent.specFile &&
-            matchesMessage(msg, { dispatchId, terminal, taskId, attempt: intent.attempt }, true, intent.stepId));
+            matchesMessage(msg, { dispatchId, terminal, taskId, attempt: intent.attempt }, 'inbox', intent.stepId));
           if (intent.taskId || matching) {
             candidates.set(dispatchId, { dispatchId, taskId, terminal, window: 'open' });
           }
@@ -2199,9 +2251,9 @@ export async function runCoordinator({
       const recovered = [...recordedMessages.values(), ...unseenHistory].filter((message) => {
         const st = stepStates.get(dispatchToStepId.get(message.payload?.dispatchId));
         return st && ACTIVE_STEP_STATUSES.has(st.status) && !appliedMessageIds.has(message.id) &&
-          matchesMessage(message, st, !recordedMessages.has(message.id));
+          matchesMessage(message, st, recordedMessages.has(message.id) ? 'journal' : 'inbox');
       });
-      if (await handleMessages(recovered)) {
+      if (await handleMessages(recovered, true)) {
         changed = true;
       }
 
@@ -2217,6 +2269,53 @@ export async function runCoordinator({
       }
 
       return { settled: null, changed };
+    }
+
+    function recoverSettlement(events, snapshot) {
+      const lastRetrySeq = events.findLast((ev) => ev.type === 'step_retried')?.seq ?? 0;
+      const result = store.readLatestResult(workflowId);
+      const journal = result?.settlement;
+      const currentResult = journal?.runId === runId && Number.isSafeInteger(journal.afterSeq) &&
+        journal.afterSeq >= lastRetrySeq && journal.afterSeq <= events.length;
+      const afterSeq = currentResult ? journal.afterSeq : lastRetrySeq;
+      let settled = events.findLast((ev) => ev.type === 'settled' && ev.seq > afterSeq);
+      if (!settled && !currentResult) {
+        return null;
+      }
+      if (!result || (journal !== undefined && !currentResult) || (settled && (
+        (settled.runId ?? null) !== runId || result.status !== settled.payload.status ||
+        (settled.payload.version !== undefined && result.version !== settled.payload.version)
+      ))) {
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed', runId: runId ?? undefined, payload: { reason: 'Settlement and result identity mismatch.' },
+        });
+        return { workflowId, status: 'unknown', runId, result: null };
+      }
+
+      settled ??= appendSettlement(result);
+      restoreSettlementReceipts(result);
+      const finalized = snapshot?.lastSeq >= settled.seq;
+      const stopped = journal?.receipts.some((receipt) => receipt.action === 'stop' && receipt.outcome === 'applied');
+      if (finalized && ((result.status === 'unknown' && !stopped) || awaitControlActive ||
+          readUnhandledRequests().some((req) => req.action === 'retry'))) {
+        return null;
+      }
+      rejectRemainingRequests('workflow already settled');
+      if (!finalized) {
+        const recovered = snapshotFor(result.status);
+        for (const [id, entry] of Object.entries(result.steps)) {
+          recovered.steps[id] = { ...recovered.steps[id], ...entry, reason: entry.reasons?.join('; ') || null, question: null, stalled: false };
+        }
+        store.writeSnapshot(workflowId, recovered);
+      }
+      if (!events.some((ev) => ev.type === 'settlement_recovered' && ev.seq > settled.seq &&
+          ev.payload?.version === result.version && ev.payload?.coordinatorTerminal === handle)) {
+        store.appendEvent(workflowId, {
+          type: 'settlement_recovered', ...(runId !== null ? { runId } : {}),
+          payload: { coordinatorTerminal: handle, version: result.version, status: result.status },
+        });
+      }
+      return { workflowId, status: result.status, runId, result };
     }
 
     if (takeover) {
@@ -2236,7 +2335,21 @@ export async function runCoordinator({
       const { events } = store.readEvents(workflowId);
       const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
 
-      runId = snapshot?.runId ?? null;
+      runId = events.findLast((ev) => ev.type === 'run_bound' && normalizeHandle(ev.payload?.runId))?.payload.runId ??
+        snapshot?.runId ?? events.find((ev) => normalizeHandle(ev.runId))?.runId ?? null;
+      for (const ev of events) {
+        if (ev.runId === runId && ['run_bound', 'run_taken_over'].includes(ev.type)) {
+          if (normalizeHandle(ev.payload?.coordinatorTerminal)) {
+            formerRecipients.add(ev.payload.coordinatorTerminal);
+          }
+          if (ev.type === 'run_taken_over' && normalizeHandle(ev.payload?.previousTerminal)) {
+            formerRecipients.add(ev.payload.previousTerminal);
+          }
+        }
+      }
+      if (snapshot?.runId === runId && normalizeHandle(snapshot.coordinatorTerminal)) {
+        formerRecipients.add(snapshot.coordinatorTerminal);
+      }
       workflowStartedAt = snapshot?.startedAt ?? workflowStartedAt;
       paused = snapshot?.paused === true;
 
@@ -2284,38 +2397,6 @@ export async function runCoordinator({
         }
       }
 
-      if (!handle) {
-        const reason = 'Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      if (source?.submitterTerminal && handle === source.submitterTerminal) {
-        const reason = 'Coordinator terminal handle matches submitter terminal handle.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
-      }
-
-      try {
-        const argv = resolveOrcaArgv(env);
-        orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
-      } catch (error) {
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          ...(runId ? { runId } : {}),
-          payload: { reason: error.message },
-        });
-        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
-      }
-
       for (let i = 0; i < events.length; i += 1) {
         if (events[i].seq !== i + 1) {
           const gapReason = `Unexplained event sequence gap: expected seq ${i + 1}, got ${events[i].seq}.`;
@@ -2340,12 +2421,6 @@ export async function runCoordinator({
 
       const pendingIntents = new Map();
       for (const ev of events) {
-        if (typeof ev.runId === 'string' && ev.runId.length > 0 && runId === null) {
-          runId = ev.runId;
-        }
-        if (ev.type === 'run_bound' && typeof ev.payload?.runId === 'string') {
-          runId = ev.payload.runId;
-        }
         if (ev.type === 'submitted' && typeof ev.time === 'string') {
           workflowStartedAt = ev.time;
         }
@@ -2390,14 +2465,25 @@ export async function runCoordinator({
         }
       }
 
-      if (!runId) {
-        const reason = 'Cannot take over workflow without a bound runId.';
-        store.appendEvent(workflowId, {
-          type: 'takeover_failed',
-          payload: { reason },
-        });
-        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: [buildCleanupEntry(null)] });
+      for (const [id, st] of stepStates) {
+        if (st.status !== 'accepted' || st.attachments !== undefined || !st.dispatchId) {
+          continue;
+        }
+        const evidence = events.findLast((ev) => ev.runId === runId && ev.messageId && ev.stepId === id && ev.attempt === st.attempt &&
+          ev.dispatchId === st.dispatchId && ['step_awaiting_acceptance', 'step_accepted'].includes(ev.type));
+        const message = recordedMessages.get(evidence?.messageId);
+        const attachments = message?.type === 'worker_done' && message.payload?.taskId === st.taskId && matchesMessage(message, st, 'journal')
+          ? parseReport(message.body)?.attachments
+          : undefined;
+        if (attachments !== undefined) {
+          st.attachments = attachments;
+          if (st.summary !== null) {
+            rememberAccepted(id, st);
+          }
+        }
       }
+
+      restoreControlReceipts(events);
 
       const heldLocks = source?.workspaceRoot && plan.steps.some((step) => step.access === 'write')
         ? writeLocks.list({ workspaceRoot: source.workspaceRoot }).filter((lock) => lock.workflowId === workflowId)
@@ -2406,27 +2492,50 @@ export async function runCoordinator({
         st.lockHeld = heldLocks.some((lock) => lock.stepId === id);
       }
 
-      const settlement = events.findLast((ev) => ev.seq > snapshotSeq && ev.type === 'settled');
-      if (settlement && !events.some((ev) => ev.seq > settlement.seq && ev.type === 'step_retried')) {
-        const result = store.readLatestResult(workflowId);
-        if (!result || result.status !== settlement.payload.status || settlement.runId !== runId ||
-            (settlement.payload.version !== undefined && result.version !== settlement.payload.version)) {
-          store.appendEvent(workflowId, {
-            type: 'takeover_failed', runId, payload: { reason: 'Settlement and result identity mismatch.' },
-          });
-          writeNonTerminalSnapshot('unknown');
-          return { workflowId, status: 'unknown', runId, result: null };
-        }
-        const steps = snapshotFor(result.status).steps;
-        for (const [id, entry] of Object.entries(result.steps)) {
-          steps[id] = { ...steps[id], ...entry, reason: entry.reasons?.join('; ') || null, question: null, stalled: false };
-        }
-        store.writeSnapshot(workflowId, { ...snapshotFor(result.status), steps });
+      const recoveredSettlement = recoverSettlement(events, snapshot);
+      if (recoveredSettlement) {
+        return recoveredSettlement;
+      }
+
+      if (!handle) {
+        const reason = 'Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.';
         store.appendEvent(workflowId, {
-          type: 'settlement_recovered', runId,
-          payload: { coordinatorTerminal: handle, version: result.version, status: result.status },
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason },
         });
-        return { workflowId, status: result.status, runId, result };
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      if (source?.submitterTerminal && handle === source.submitterTerminal) {
+        const reason = 'Coordinator terminal handle matches submitter terminal handle.';
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      try {
+        const argv = resolveOrcaArgv(env);
+        orca = createOrcaClient({ argv, cwd: source?.workspaceRoot, env });
+      } catch (error) {
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          ...(runId ? { runId } : {}),
+          payload: { reason: error.message },
+        });
+        return settle({ status: 'unknown', reasons: [error.message], pendingCleanup: collectActivePendingCleanup() });
+      }
+
+      if (!runId) {
+        const reason = 'Cannot take over workflow without a bound runId.';
+        store.appendEvent(workflowId, {
+          type: 'takeover_failed',
+          payload: { reason },
+        });
+        return settle({ status: 'unknown', reasons: [reason], pendingCleanup: [buildCleanupEntry(null)] });
       }
 
       let useResult;
@@ -2474,6 +2583,11 @@ export async function runCoordinator({
         return settle({ status: 'unknown', reasons: [reason], pendingCleanup: collectActivePendingCleanup() });
       }
 
+      const inboxMessages = await loadTakeoverInbox(pendingIntents);
+      if (inboxMessages === null) {
+        return { workflowId, status: 'unknown', runId, result: null };
+      }
+
       store.appendEvent(workflowId, {
         type: 'run_taken_over',
         runId,
@@ -2488,7 +2602,7 @@ export async function runCoordinator({
         awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
       }
 
-      const reconciled = await reconcilePendingIntents(pendingIntents);
+      const reconciled = await reconcilePendingIntents(pendingIntents, inboxMessages);
       if (reconciled.settled !== null) {
         return reconciled.settled;
       }
