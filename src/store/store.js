@@ -364,15 +364,21 @@ export function createStore(root) {
         continue;
       }
       const metaPath = path.join(workflowsRoot, entry.name, META_FILE);
-      const meta = readJsonObjectOrNull(metaPath, 'CORRUPT_METADATA', `${entry.name}/${META_FILE}`);
-      if (meta === null) {
-        continue;
+      let meta;
+      try {
+        meta = readJsonObjectOrNull(metaPath, 'CORRUPT_METADATA', `${entry.name}/${META_FILE}`);
+      } catch (error) {
+        if (error?.code === 'CORRUPT_METADATA') {
+          continue;
+        }
+        throw error;
       }
-      if (typeof meta.createdAt !== 'string') {
-        throw createStoreError(
-          'CORRUPT_METADATA',
-          `${entry.name}/${META_FILE} is missing a string createdAt field.`,
-        );
+      if (
+        meta === null ||
+        typeof meta.createdAt !== 'string' ||
+        Number.isNaN(Date.parse(meta.createdAt))
+      ) {
+        continue;
       }
       workflows.push({
         workflowId: entry.name,

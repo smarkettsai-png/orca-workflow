@@ -118,3 +118,37 @@ test('ownership never performs automatic timeout-based takeover', () => {
     temp.cleanup();
   }
 });
+
+test('acquireOwnership leaves no owner.json or temp file when writeSync fails', (t) => {
+  const temp = makeTempHome();
+  const before = snapshotRepo();
+  try {
+    const store = createStore(temp.home);
+    const id = initSampleWorkflow(store);
+    const wfDir = path.join(temp.home, 'workflows', id);
+    const ownerPath = path.join(wfDir, 'owner.json');
+
+    const writeMock = t.mock.method(fs, 'writeSync', () => {
+      throw Object.assign(new Error('simulated write failure'), { code: 'ENOSPC' });
+    });
+
+    assert.throws(
+      () => store.acquireOwnership(id, { owner: 'coord-1' }),
+      /simulated write failure/,
+    );
+    assert.equal(fs.existsSync(ownerPath), false);
+    assert.equal(store.readOwnership(id), null);
+    assert.equal(
+      fs.readdirSync(wfDir).some((name) => name.includes('.tmp-')),
+      false,
+    );
+
+    writeMock.mock.restore();
+    const token = store.acquireOwnership(id, { owner: 'coord-1' });
+    assert.equal(token.owner, 'coord-1');
+    assert.equal(store.readOwnership(id).generation, token.generation);
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});

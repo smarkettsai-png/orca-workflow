@@ -60,24 +60,10 @@ export function serializeJson(value, label) {
   return json;
 }
 
-export function writeExclusiveFile(filePath, content, existsErrorCode, existsMessage) {
-  const buffer = Buffer.from(content, 'utf8');
-  let fd;
-  try {
-    fd = fs.openSync(filePath, 'wx', FILE_MODE);
-  } catch (cause) {
-    if (cause?.code === 'EEXIST') {
-      throw createStoreError(existsErrorCode, existsMessage, { cause });
-    }
-    throw cause;
-  }
-  try {
-    writeAllSync(fd, buffer);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  syncDirIfSupported(path.dirname(filePath));
+function makeTempPath(filePath) {
+  const dir = path.dirname(filePath);
+  const tempName = `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  return path.join(dir, tempName);
 }
 
 function removeTempFileQuietly(tempPath) {
@@ -88,16 +74,52 @@ function removeTempFileQuietly(tempPath) {
   }
 }
 
-export function writeFileAtomic(filePath, content) {
+export function writeExclusiveFile(filePath, content, existsErrorCode, existsMessage) {
   const dir = path.dirname(filePath);
-  const tempName = `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-  const tempPath = path.join(dir, tempName);
+  const tempPath = makeTempPath(filePath);
   const buffer = Buffer.from(content, 'utf8');
   let fd;
+  let tempCreated = false;
+
+  try {
+    fd = fs.openSync(tempPath, 'wx', FILE_MODE);
+    tempCreated = true;
+    writeAllSync(fd, buffer);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    try {
+      fs.linkSync(tempPath, filePath);
+    } catch (cause) {
+      if (cause?.code === 'EEXIST') {
+        throw createStoreError(existsErrorCode, existsMessage, { cause });
+      }
+      throw cause;
+    }
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+    if (tempCreated) {
+      removeTempFileQuietly(tempPath);
+    }
+  }
+
+  syncDirIfSupported(dir);
+}
+
+export function writeFileAtomic(filePath, content) {
+  const dir = path.dirname(filePath);
+  const tempPath = makeTempPath(filePath);
+  const buffer = Buffer.from(content, 'utf8');
+  let fd;
+  let tempCreated = false;
   let renamed = false;
 
   try {
     fd = fs.openSync(tempPath, 'wx', FILE_MODE);
+    tempCreated = true;
     writeAllSync(fd, buffer);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
@@ -110,7 +132,7 @@ export function writeFileAtomic(filePath, content) {
     if (fd !== undefined) {
       fs.closeSync(fd);
     }
-    if (!renamed) {
+    if (tempCreated && !renamed) {
       removeTempFileQuietly(tempPath);
     }
   }
@@ -228,11 +250,24 @@ export function readJsonlObjects(filePath, label) {
 
 export function appendJsonlLine(filePath, jsonLine) {
   const buffer = Buffer.from(`${jsonLine}\n`, 'utf8');
-  const fd = fs.openSync(filePath, 'a', FILE_MODE);
+  let created = false;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'ax', FILE_MODE);
+    created = true;
+  } catch (cause) {
+    if (cause?.code !== 'EEXIST') {
+      throw cause;
+    }
+    fd = fs.openSync(filePath, 'a', FILE_MODE);
+  }
   try {
     writeAllSync(fd, buffer);
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+  if (created) {
+    syncDirIfSupported(path.dirname(filePath));
   }
 }

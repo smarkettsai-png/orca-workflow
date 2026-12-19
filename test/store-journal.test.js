@@ -355,6 +355,16 @@ test('listWorkflows returns initialized workflows newest first and ignores unrel
     fs.writeFileSync(path.join(wfRoot, 'stray-file.txt'), 'ignore', 'utf8');
     fs.mkdirSync(path.join(wfRoot, 'Invalid_Dir_Name'));
     fs.mkdirSync(path.join(wfRoot, 'uninitialized-id'));
+    const corruptId = newWorkflowId();
+    fs.mkdirSync(path.join(wfRoot, corruptId));
+    fs.writeFileSync(path.join(wfRoot, corruptId, 'meta.json'), '{broken', 'utf8');
+    const badDateId = newWorkflowId();
+    fs.mkdirSync(path.join(wfRoot, badDateId));
+    fs.writeFileSync(
+      path.join(wfRoot, badDateId, 'meta.json'),
+      JSON.stringify({ schemaVersion: 1, workflowId: badDateId }),
+      'utf8',
+    );
 
     const listed = store.listWorkflows();
     assert.deepEqual(

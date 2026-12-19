@@ -147,3 +147,64 @@ test('writeResult creates immutable sequential result-<version>.json and readLat
     temp.cleanup();
   }
 });
+
+test('writeSnapshot preserves previous snapshot and cleans temp file when renameSync fails', (t) => {
+  const temp = makeTempHome();
+  const before = snapshotRepo();
+  try {
+    const store = createStore(temp.home);
+    const id = initSampleWorkflow(store);
+    const wfDir = path.join(temp.home, 'workflows', id);
+    const previous = store.writeSnapshot(id, { status: 'running', lastSeq: 1 });
+
+    t.mock.method(fs, 'renameSync', () => {
+      throw Object.assign(new Error('simulated rename failure'), { code: 'EIO' });
+    });
+
+    assert.throws(
+      () => store.writeSnapshot(id, { status: 'succeeded', lastSeq: 2 }),
+      /simulated rename failure/,
+    );
+    assert.deepEqual(store.readSnapshot(id), previous);
+    assert.equal(
+      fs.readdirSync(wfDir).some((name) => name.includes('.tmp-')),
+      false,
+    );
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('writeResult leaves no final or temp file when fsyncSync fails', (t) => {
+  const temp = makeTempHome();
+  const before = snapshotRepo();
+  try {
+    const store = createStore(temp.home);
+    const id = initSampleWorkflow(store);
+    const wfDir = path.join(temp.home, 'workflows', id);
+
+    const fsyncMock = t.mock.method(fs, 'fsyncSync', () => {
+      throw Object.assign(new Error('simulated enospc'), { code: 'ENOSPC' });
+    });
+
+    assert.throws(
+      () => store.writeResult(id, { status: 'succeeded' }),
+      /simulated enospc/,
+    );
+    assert.equal(fs.existsSync(path.join(wfDir, 'result-1.json')), false);
+    assert.equal(store.readLatestResult(id), null);
+    assert.equal(
+      fs.readdirSync(wfDir).some((name) => name.includes('.tmp-')),
+      false,
+    );
+
+    fsyncMock.mock.restore();
+    const saved = store.writeResult(id, { status: 'succeeded' });
+    assert.equal(saved.version, 1);
+    assert.deepEqual(store.readLatestResult(id), saved);
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
