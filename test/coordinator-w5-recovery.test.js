@@ -573,6 +573,140 @@ test('retry on a settled workflow takes over, produces result version 2, preserv
   }
 });
 
+for (const [failure, legacy] of [['run-use failure', false], ['run-current mismatch', true]]) {
+  test(`fix4 retry survives ${failure} (${legacy ? 'legacy' : 'current'} result)`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const runId = 'run_retry_binding';
+    const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+      version: 1, steps: [{ id: 'a', agent: 'antigravity', task: 'Try again.', access: 'read', accept: 'report' }],
+    });
+    const oldStep = { status: 'failed', attempt: 1, dispatchId: 'ctx_old', taskId: 'task_original', terminal: 'term_ctx_old', window: 'released' };
+    const bound = store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    const v1 = store.writeResult(workflowId, {
+      status: 'failed', steps: { a: oldStep }, reasons: ['Attempt 1 failed'], pendingCleanup: [],
+      ...(legacy ? {} : { settlement: { runId, afterSeq: bound.seq, receipts: [] } }),
+    });
+    store.appendEvent(workflowId, { type: 'settled', runId, payload: { status: 'failed', version: 1 } });
+    const oldSnapshot = store.writeSnapshot(workflowId, {
+      status: 'failed', runId, coordinatorTerminal: 'term_old', steps: { a: oldStep },
+    });
+    function terminalRules(handle) {
+      return [
+        { match: ['terminal', 'show'], stdout: { ok: true, result: { terminal: { handle: 'term_old', state: 'closed' } } } },
+        { match: ['terminal', 'create'], spawnCommand: true, env: { ORCA_TERMINAL_HANDLE: handle }, stdout: { ok: true, result: { terminal: { handle } } } },
+        { match: ['terminal', 'close'], stdout: { ok: true, result: {} } },
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_old'], stdout: workerShowFixture(runId, 'ctx_old', 'task_original', { state: 'failed' }) },
+      ];
+    }
+    const failed = makeFakeOrca([
+      ...terminalRules('term_failed'),
+      failure === 'run-use failure'
+        ? { match: ['orchestration', 'run-use'], exitCode: 1 }
+        : { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_failed' } } },
+      ...bindRules('run_wrong'),
+    ], { env: temp.env });
+    t.after(failed.cleanup);
+    const retry = (env) => submitControl({ store, workflowId, action: 'retry', stepId: 'a', home: temp.home, env });
+    await assert.rejects(() => retry(failed.env), { code: 'TAKEOVER_FAILED' });
+    assert.deepEqual(store.readLatestResult(workflowId), v1);
+    assert.deepEqual(store.readSnapshot(workflowId), oldSnapshot);
+    assert.deepEqual(store.readControlRequests(workflowId).requests, []);
+    const failureEvents = store.readEvents(workflowId).events;
+    assert.equal(failureEvents.at(-1).type, 'takeover_failed');
+    assert.equal(failureEvents.some(({ type }) => ['run_taken_over', 'settlement_recovered'].includes(type)), false);
+    assert.equal(failed.readCalls().some(({ argv }) => argv[1] === 'worker-start'), false);
+
+    const recovered = makeFakeOrca([
+      ...terminalRules('term_recovered'),
+      { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_recovered' } } },
+      ...bindRules(runId),
+      workerStartRule(runId, 'ctx_new', 'task_original'),
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [
+        doneMessage({ id: 'msg_new', dispatchId: 'ctx_new', taskId: 'task_original', report: { summary: 'Retried', evidence: ['ok:1'], checks: [], blockers: [] } }),
+      ] } } },
+    ], { env: temp.env });
+    t.after(recovered.cleanup);
+    const { requestId } = await retry(recovered.env);
+    const result = await waitForCondition(() => store.readResult(workflowId, 2), 'successful retry result');
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.steps.a.attempt, 2);
+    assert.deepEqual(store.readResult(workflowId, 1), v1);
+    assert.ok(store.readControlReceipts(workflowId).receipts.some((r) => r.requestId === requestId && r.outcome === 'applied'));
+    assert.equal(recovered.readCalls().filter(({ argv }) => argv[1] === 'worker-start').length, 1);
+    await waitForCondition(() => store.readOwnership(workflowId) === null, 'retry coordinator exited');
+  });
+}
+
+for (const action of ['stop', 'resume']) {
+  test(`fix4 two takeovers recover a partial ${action} receipt`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const runId = 'run_receipt_tail';
+    const { store, workflowId } = initWorkflow(temp.home, temp.home, {
+      version: 1, steps: [{ id: 'a', agent: 'antigravity', task: 'Do not start.', access: 'read', accept: 'report' }],
+    });
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    if (action === 'resume') {
+      store.writeSnapshot(workflowId, { ...store.readSnapshot(workflowId), status: 'paused', paused: true, runId });
+    }
+    const prefix = store.appendControlReceipt(workflowId, { requestId: 'req_prefix', action: 'pause', outcome: 'rejected', reason: 'prefix' });
+    const requestId = 'req_torn';
+    store.appendControlRequest(workflowId, { requestId, action });
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId } } },
+      ...bindRules(runId),
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_recover' } });
+    t.after(fake.cleanup);
+    const opts = { workflowId, home: temp.home, env: fake.env, takeover: true };
+    const writeSync = fs.writeSync;
+    const torn = t.mock.method(fs, 'writeSync', (fd, buffer, ...args) => {
+      const text = Buffer.isBuffer(buffer) ? buffer.toString('utf8') : '';
+      if (text.startsWith(`{"requestId":"${requestId}","action":"${action}","outcome":"applied"`)) {
+        writeSync(fd, buffer.subarray(0, 19));
+        fs.fsyncSync(fd);
+        throw new Error('simulated torn receipt');
+      }
+      return writeSync(fd, buffer, ...args);
+    });
+    try {
+      await assert.rejects(() => runCoordinator(opts), /simulated torn receipt/);
+    } finally {
+      torn.mock.restore();
+    }
+    const dir = path.join(store.root, 'workflows', workflowId);
+    const receiptsPath = path.join(dir, 'control-receipts.jsonl');
+    const tornBytes = fs.readFileSync(receiptsPath);
+    const validPrefix = tornBytes.subarray(0, tornBytes.indexOf(10) + 1);
+    assert.deepEqual(store.readControlReceipts(workflowId), { receipts: [prefix], tailCorrupt: true });
+    if (action === 'resume') {
+      store.appendControlRequest(workflowId, { requestId: 'req_stop_after_resume', action: 'stop' });
+    }
+    const requestsPath = path.join(dir, 'control-requests.jsonl');
+    const requests = fs.readFileSync(requestsPath);
+    for (let i = 0; i < 2; i += 1) {
+      const result = await runCoordinator(opts);
+      assert.equal(result.status, 'cancelled');
+      assert.equal(result.result.version, 1);
+    }
+    const { receipts, tailCorrupt } = store.readControlReceipts(workflowId);
+    assert.equal(tailCorrupt, false);
+    assert.deepEqual(receipts[0], prefix);
+    const expected = [[requestId, action, 'applied']];
+    if (action === 'resume') expected.push(['req_stop_after_resume', 'stop', 'applied']);
+    assert.deepEqual(receipts.slice(1).map((r) => [r.requestId, r.action, r.outcome]), expected);
+    assert.deepEqual(fs.readFileSync(receiptsPath).subarray(0, validPrefix.length), validPrefix);
+    const quarantined = fs.readdirSync(dir).filter((name) => name.startsWith('control-receipts.corrupt-'));
+    assert.equal(quarantined.length, 1);
+    assert.deepEqual(fs.readFileSync(path.join(dir, quarantined[0])), tornBytes.subarray(validPrefix.length));
+    assert.deepEqual(fs.readFileSync(requestsPath), requests);
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter(({ type }) => type === 'settled').length, 1);
+    assert.equal(events.filter(({ type }) => type === 'resumed').length, action === 'resume' ? 1 : 0);
+    assert.equal(fake.readCalls().some(({ argv }) => argv[1] === 'worker-start'), false);
+  });
+}
+
 test('retry of a running or unproven step is rejected', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
