@@ -13,6 +13,12 @@ const CONTROL_POLL_INTERVAL_MS = 50;
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 const CLOSED_TERMINAL_ACTION = 'closed_agent_terminal';
 const ACTIVE_STEP_STATUSES = new Set(['dispatching', 'running', 'waiting_human']);
+const WRITE_HOLDING_STATUSES = new Set([
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+]);
 const SKIP_DIRECT_STATUSES = new Set(['pending', 'awaiting_acceptance', 'failed']);
 const UNSUPPORTED_YET_ACTIONS = new Set(['retry', 'reply']);
 
@@ -225,7 +231,13 @@ export async function runCoordinator({
       return reasons;
     }
 
-    function settle({ status, reasons = null, pendingCleanup = [] }) {
+    function rejectRemainingRequests(reason = 'workflow already settled') {
+      for (const req of readUnhandledRequests()) {
+        writeReceipt(req, 'rejected', reason);
+      }
+    }
+
+    function settle({ status, reasons = null, pendingCleanup = [], receipts = [] }) {
       const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
       const blockedMap = blockedMapFromSchedule(schedule);
       workflowStatus = status;
@@ -283,6 +295,10 @@ export async function runCoordinator({
         }
       }
       store.appendEvent(workflowId, settledEvent);
+      for (const entry of receipts) {
+        writeReceipt(entry.req, entry.outcome, entry.reason);
+      }
+      rejectRemainingRequests('workflow already settled');
       store.writeSnapshot(workflowId, snapshotFor(status, blockedMap));
       return { workflowId, status, runId, result };
     }
@@ -302,11 +318,25 @@ export async function runCoordinator({
         return false;
       }
       for (const peerId of peers) {
-        if (ACTIVE_STEP_STATUSES.has(stepStates.get(peerId).status)) {
+        if (WRITE_HOLDING_STATUSES.has(stepStates.get(peerId).status)) {
           return true;
         }
       }
       return false;
+    }
+
+    function dispatchableSchedulerState() {
+      const steps = {};
+      for (const [id, st] of stepStates) {
+        const step = stepById.get(id);
+        const masked =
+          st.status === 'pending' && step.access === 'write' && hasActiveWriteConflict(id);
+        steps[id] = {
+          status: masked ? 'awaiting_acceptance' : st.status,
+          attempt: st.attempt,
+        };
+      }
+      return { steps };
     }
 
     function activeSteps() {
@@ -364,7 +394,8 @@ export async function runCoordinator({
         return { settleStatus: null, status: 'paused', schedule, blockedMap };
       }
 
-      const hasDispatchableNow = schedule.ready.some((id) => !hasActiveWriteConflict(id));
+      const hasDispatchableNow =
+        nextDispatchable(plan, dispatchableSchedulerState(), plan.maxParallel).ready.length > 0;
       if (!hasRunningOrDispatching && !hasDispatchableNow && hasHumanWait) {
         return { settleStatus: null, status: 'waiting', schedule, blockedMap };
       }
@@ -389,12 +420,24 @@ export async function runCoordinator({
       return st;
     }
 
-    function settleRemainingAfterStop(remainingRequests, reason) {
+    function buildStopReceipts(req, remainingRequests, stopReceiptReason) {
+      const receipts = [{ req, outcome: 'applied', reason: stopReceiptReason }];
       for (const extra of remainingRequests) {
         if (extra.action === 'stop') {
-          writeReceipt(extra, 'applied', reason);
+          receipts.push({ req: extra, outcome: 'applied', reason: stopReceiptReason });
         } else {
-          writeReceipt(extra, 'rejected', 'workflow stopped');
+          receipts.push({ req: extra, outcome: 'rejected', reason: 'workflow stopped' });
+        }
+      }
+      return receipts;
+    }
+
+    function cancelUnfinishedSteps(stopReason) {
+      for (const st of stepStates.values()) {
+        if (st.status === 'pending' || st.status === 'awaiting_acceptance') {
+          st.status = 'cancelled';
+          st.reason = stopReason;
+          st.reasons = [stopReason];
         }
       }
     }
@@ -402,16 +445,12 @@ export async function runCoordinator({
     async function handleStop(req, remainingRequests, stopReason) {
       const active = activeSteps();
       if (active.length === 0) {
-        for (const st of stepStates.values()) {
-          if (st.status === 'pending') {
-            st.status = 'cancelled';
-            st.reason = stopReason;
-            st.reasons = [stopReason];
-          }
-        }
-        writeReceipt(req, 'applied', null);
-        settleRemainingAfterStop(remainingRequests, null);
-        return settle({ status: 'cancelled', reasons: [stopReason] });
+        cancelUnfinishedSteps(stopReason);
+        return settle({
+          status: 'cancelled',
+          reasons: [stopReason],
+          receipts: buildStopReceipts(req, remainingRequests, null),
+        });
       }
 
       workflowStatus = 'stopping';
@@ -447,24 +486,19 @@ export async function runCoordinator({
       }
 
       if (pendingCleanup.length === 0) {
-        for (const st of stepStates.values()) {
-          if (st.status === 'pending') {
-            st.status = 'cancelled';
-            st.reason = stopReason;
-            st.reasons = [stopReason];
-          }
-        }
-        writeReceipt(req, 'applied', null);
-        settleRemainingAfterStop(remainingRequests, null);
-        return settle({ status: 'cancelled', reasons: [stopReason] });
+        cancelUnfinishedSteps(stopReason);
+        return settle({
+          status: 'cancelled',
+          reasons: [stopReason],
+          receipts: buildStopReceipts(req, remainingRequests, null),
+        });
       }
 
-      writeReceipt(req, 'applied', 'stop not proven');
-      settleRemainingAfterStop(remainingRequests, 'stop not proven');
       return settle({
         status: 'unknown',
         reasons: ['stop not proven', ...stopErrors],
         pendingCleanup,
+        receipts: buildStopReceipts(req, remainingRequests, 'stop not proven'),
       });
     }
 
@@ -686,17 +720,18 @@ export async function runCoordinator({
     }
 
     async function dispatchReadySteps() {
-      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
       let changed = false;
 
-      for (const stepId of schedule.ready) {
+      while (true) {
+        const schedule = nextDispatchable(plan, dispatchableSchedulerState(), plan.maxParallel);
+        if (schedule.ready.length === 0) {
+          break;
+        }
+        const stepId = schedule.ready[0];
         const step = stepById.get(stepId);
         const st = stepStates.get(stepId);
 
         if (step.access === 'write') {
-          if (hasActiveWriteConflict(stepId)) {
-            continue;
-          }
           const pathDiagnostics = checkWritePaths({ steps: [step] }, source?.workspaceRoot);
           if (pathDiagnostics.length > 0) {
             const reasons = pathDiagnostics.map((entry) => entry.message);

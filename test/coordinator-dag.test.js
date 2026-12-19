@@ -278,6 +278,15 @@ test('SPEC 4.1 DAG runs config and tests in parallel, handles reverse duplicate 
     assert.equal(receipts.length, 1);
     assert.equal(receipts[0].requestId, 'req_accept_summary');
     assert.equal(receipts[0].outcome, 'applied');
+    const { events } = store.readEvents(workflowId);
+    assert.equal(
+      events.filter((e) => e.type === 'step_accepted' && e.stepId === 'config').length,
+      1,
+    );
+    assert.equal(
+      events.filter((e) => e.type === 'step_accepted' && e.stepId === 'tests').length,
+      1,
+    );
     assert.equal(store.readOwnership(workflowId), null);
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -371,7 +380,7 @@ test('maxParallel 1 never has two active dispatches for independent steps', asyn
   }
 });
 
-test('two independent write steps with overlapping paths are never active at the same time', async () => {
+test('overlapping write step waits for first writer accept and is never active concurrently', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
   const { store, workflowId } = initWorkflow(temp.home, workspace, {
@@ -402,13 +411,6 @@ test('two independent write steps with overlapping paths are never active at the
       ...bindRules('run_wconf'),
       workerStartRule('run_wconf', 'ctx_w1', 'task_w1'),
       workerStartRule('run_wconf', 'ctx_w2', 'task_w2'),
-      {
-        match: ['orchestration', 'check'],
-        once: true,
-        delayMs: 80,
-        stdout: { ok: true, result: { messages: [] } },
-        exitCode: 0,
-      },
       {
         match: ['orchestration', 'check'],
         once: true,
@@ -445,52 +447,58 @@ test('two independent write steps with overlapping paths are never active at the
         },
         exitCode: 0,
       },
-      {
-        match: ['orchestration', 'check'],
-        delayMs: 100,
-        stdout: { ok: true, result: { messages: [] } },
-        exitCode: 0,
-      },
     ],
     { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_wconf' } },
   );
 
   try {
     const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
-    await waitForCondition(() => {
+    const w1WaitSnap = await waitForCondition(() => {
       const snap = store.readSnapshot(workflowId);
-      return (
-        snap?.steps?.w1?.status === 'awaiting_acceptance' &&
-        snap?.steps?.w2?.status === 'awaiting_acceptance'
-      );
-    }, 'both write steps awaiting_acceptance');
+      return snap?.steps?.w1?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'w1 awaiting_acceptance');
 
-    const names = fake.readCalls().map((c) => c.argv.slice(0, 2).join(' '));
-    const starts = names
-      .map((name, idx) => (name === 'orchestration worker-start' ? idx : -1))
-      .filter((idx) => idx !== -1);
-    const checks = names
-      .map((name, idx) => (name === 'orchestration check' ? idx : -1))
-      .filter((idx) => idx !== -1);
-    assert.equal(starts.length, 2);
-    assert.ok(starts[0] < checks[0]);
-    assert.ok(checks[1] < starts[1]);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_probe_while_w1_review',
+      action: 'resume',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: w1WaitSnap.lastSeq,
+      params: {},
+    });
+    await waitForCondition(() => {
+      const { receipts } = store.readControlReceipts(workflowId);
+      return receipts.some((r) => r.requestId === 'req_probe_while_w1_review');
+    }, 'probe receipt while w1 awaiting_acceptance');
 
-    const snap = store.readSnapshot(workflowId);
+    const heldSnap = store.readSnapshot(workflowId);
+    assert.equal(heldSnap.status, 'waiting');
+    assert.equal(heldSnap.steps.w2.status, 'pending');
+    assert.equal(heldSnap.steps.w2.attempt, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
+
     store.appendControlRequest(workflowId, {
       requestId: 'req_acc_w1',
       action: 'accept',
       stepId: 'w1',
       expectedAttempt: 1,
-      snapshotSeq: snap.lastSeq,
+      snapshotSeq: heldSnap.lastSeq,
       params: {},
     });
+
+    const w2WaitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.w2?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'w2 awaiting_acceptance after w1 accepted');
+
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 2);
+
     store.appendControlRequest(workflowId, {
       requestId: 'req_acc_w2',
       action: 'accept',
       stepId: 'w2',
       expectedAttempt: 1,
-      snapshotSeq: snap.lastSeq,
+      snapshotSeq: w2WaitSnap.lastSeq,
       params: {},
     });
 
@@ -915,9 +923,11 @@ test('stale expectedAttempt, retry, reply, and resume when not paused each get e
   }
 });
 
-test('pause stops new dispatches while an active step completes and resume continues', async () => {
+test('pause stops new dispatches deterministically while s1 worker_done is held until pause receipt exists', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const pauseQueuedGate = path.join(temp.home, 'pause-queued.flag');
+  const releaseS1DoneGate = path.join(temp.home, 'release-s1-done.flag');
   const { store, workflowId } = initWorkflow(temp.home, workspace, {
     version: 1,
     maxParallel: 1,
@@ -935,13 +945,14 @@ test('pause stops new dispatches while an active step completes and resume conti
       {
         match: ['orchestration', 'check'],
         once: true,
-        delayMs: 180,
+        waitForFile: pauseQueuedGate,
         stdout: { ok: true, result: { messages: [] } },
         exitCode: 0,
       },
       {
         match: ['orchestration', 'check'],
         once: true,
+        waitForFile: releaseS1DoneGate,
         stdout: {
           ok: true,
           result: {
@@ -994,16 +1005,38 @@ test('pause stops new dispatches while an active step completes and resume conti
       snapshotSeq: runSnap.lastSeq,
       params: {},
     });
+    fs.writeFileSync(pauseQueuedGate, 'go', 'utf8');
+
+    const pauseReceipt = await waitForCondition(() => {
+      const { receipts } = store.readControlReceipts(workflowId);
+      return receipts.find((r) => r.requestId === 'req_pause') ?? null;
+    }, 'pause receipt');
+    assert.equal(pauseReceipt.outcome, 'applied');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
+
+    fs.writeFileSync(releaseS1DoneGate, 'go', 'utf8');
 
     const pausedAfterS1 = await waitForCondition(() => {
       const snap = store.readSnapshot(workflowId);
       return snap?.status === 'paused' && snap?.steps?.s1?.status === 'accepted' ? snap : null;
     }, 'paused after s1 accepted');
 
-    assert.equal(pausedAfterS1.paused, true);
-    assert.equal(pausedAfterS1.steps.s2.status, 'pending');
-    assert.equal(pausedAfterS1.steps.s2.attempt, 0);
-    await sleep(120);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_probe_paused',
+      action: 'retry',
+      stepId: 's1',
+      expectedAttempt: 1,
+      snapshotSeq: pausedAfterS1.lastSeq,
+      params: {},
+    });
+    await waitForCondition(() => {
+      const { receipts } = store.readControlReceipts(workflowId);
+      return receipts.some((r) => r.requestId === 'req_probe_paused');
+    }, 'probe receipt while paused');
+
+    assert.equal(store.readSnapshot(workflowId).paused, true);
+    assert.equal(store.readSnapshot(workflowId).steps.s2.status, 'pending');
+    assert.equal(store.readSnapshot(workflowId).steps.s2.attempt, 0);
     assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
 
     store.appendControlRequest(workflowId, {
@@ -1011,7 +1044,7 @@ test('pause stops new dispatches while an active step completes and resume conti
       action: 'resume',
       stepId: null,
       expectedAttempt: null,
-      snapshotSeq: pausedAfterS1.lastSeq,
+      snapshotSeq: store.readSnapshot(workflowId).lastSeq,
       params: {},
     });
 
@@ -1020,9 +1053,10 @@ test('pause stops new dispatches while an active step completes and resume conti
     assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 2);
 
     const { receipts } = store.readControlReceipts(workflowId);
-    assert.equal(receipts.length, 2);
-    assert.equal(receipts[0].outcome, 'applied');
-    assert.equal(receipts[1].outcome, 'applied');
+    const byId = new Map(receipts.map((r) => [r.requestId, r]));
+    assert.equal(byId.get('req_pause').outcome, 'applied');
+    assert.equal(byId.get('req_probe_paused').outcome, 'rejected');
+    assert.equal(byId.get('req_resume').outcome, 'applied');
   } finally {
     fake.cleanup();
     temp.cleanup();
@@ -1339,6 +1373,847 @@ test('write path re-check failure right before dispatch fails step without dispa
     assert.equal(result.steps.edit.attempt, 0);
     assert.ok(result.reasons.some((r) => r.includes('edit') && r.includes('escapes')));
     assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 0);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('request appended while workflow settles succeeded gets workflow already settled receipt and result precedes terminal snapshot', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const releaseDoneGate = path.join(temp.home, 'release-done.flag');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'only', agent: 'antigravity', task: 'Single step.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_settle_req'),
+      workerStartRule('run_settle_req', 'ctx_only', 'task_only'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        waitForFile: releaseDoneGate,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_only',
+                dispatchId: 'ctx_only',
+                taskId: 'task_only',
+                report: { summary: 'Done', evidence: ['a.js:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_settle_req' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForCondition(
+      () => fake.readCalls().some((c) => c.argv[1] === 'check'),
+      'check in flight',
+    );
+    const runSnap = store.readSnapshot(workflowId);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_during_settle_ok',
+      action: 'pause',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: runSnap.lastSeq,
+      params: {},
+    });
+    fs.writeFileSync(releaseDoneGate, 'go', 'utf8');
+
+    const terminalSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.status === 'succeeded' ? snap : null;
+    }, 'terminal succeeded snapshot');
+    const resultAtTerminal = store.readLatestResult(workflowId);
+    assert.notEqual(resultAtTerminal, null);
+    assert.equal(resultAtTerminal.status, terminalSnap.status);
+
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+
+    const { receipts } = store.readControlReceipts(workflowId);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].requestId, 'req_during_settle_ok');
+    assert.equal(receipts[0].outcome, 'rejected');
+    assert.equal(receipts[0].reason, 'workflow already settled');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('request appended during dispatch_failed unknown settle gets workflow already settled receipt', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const releaseStartFailGate = path.join(temp.home, 'release-start-fail.flag');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'only', agent: 'antigravity', task: 'Fail dispatch.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_settle_df'),
+      {
+        match: ['orchestration', 'worker-start'],
+        once: true,
+        waitForFile: releaseStartFailGate,
+        stderr: 'lost receipt',
+        exitCode: 1,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_settle_df' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForCondition(() => {
+      const { events } = store.readEvents(workflowId);
+      return events.some((e) => e.type === 'dispatch_intent');
+    }, 'dispatch_intent logged');
+
+    const snap = store.readSnapshot(workflowId);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_during_dispatch_fail',
+      action: 'pause',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: snap.lastSeq,
+      params: {},
+    });
+    fs.writeFileSync(releaseStartFailGate, 'go', 'utf8');
+
+    const out = await runPromise;
+    assert.equal(out.status, 'unknown');
+
+    const { receipts } = store.readControlReceipts(workflowId);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].requestId, 'req_during_dispatch_fail');
+    assert.equal(receipts[0].outcome, 'rejected');
+    assert.equal(receipts[0].reason, 'workflow already settled');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('request appended during final check_error unknown settle gets workflow already settled receipt', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const releaseThirdCheckGate = path.join(temp.home, 'release-third-check.flag');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'only', agent: 'antigravity', task: 'Check fails.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_settle_ce'),
+      workerStartRule('run_settle_ce', 'ctx_ce', 'task_ce'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stderr: 'check fail 1',
+        exitCode: 1,
+      },
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stderr: 'check fail 2',
+        exitCode: 1,
+      },
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        waitForFile: releaseThirdCheckGate,
+        stderr: 'check fail 3',
+        exitCode: 1,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_settle_ce' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForCondition(() => {
+      const { events } = store.readEvents(workflowId);
+      return events.filter((e) => e.type === 'check_error').length === 2;
+    }, 'two check errors');
+
+    const snap = store.readSnapshot(workflowId);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_during_check_err',
+      action: 'pause',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: snap.lastSeq,
+      params: {},
+    });
+    fs.writeFileSync(releaseThirdCheckGate, 'go', 'utf8');
+
+    const out = await runPromise;
+    assert.equal(out.status, 'unknown');
+
+    const { receipts } = store.readControlReceipts(workflowId);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].requestId, 'req_during_check_err');
+    assert.equal(receipts[0].outcome, 'rejected');
+    assert.equal(receipts[0].reason, 'workflow already settled');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop receipt is written only after result.json exists', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const releaseCheckGate = path.join(temp.home, 'release-stop-order.flag');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'only', agent: 'antigravity', task: 'Stop me.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_stop_order'),
+      workerStartRule('run_stop_order', 'ctx_so', 'task_so'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        waitForFile: releaseCheckGate,
+        stdout: { ok: true, result: { messages: [] } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-stop'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_so',
+            state: 'stopped',
+            processAction: 'closed_agent_terminal',
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_order' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const runSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.only?.status === 'running' ? snap : null;
+    }, 'only running');
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_order',
+      action: 'stop',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: runSnap.lastSeq,
+      params: {},
+    });
+    fs.writeFileSync(releaseCheckGate, 'go', 'utf8');
+
+    let observedResultWhenReceiptAppeared = null;
+    let observedReceipt = null;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const { receipts } = store.readControlReceipts(workflowId);
+      const found = receipts.find((r) => r.requestId === 'req_stop_order');
+      if (found) {
+        observedReceipt = found;
+        observedResultWhenReceiptAppeared = store.readLatestResult(workflowId);
+        break;
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    assert.notEqual(observedReceipt, null);
+    assert.equal(observedReceipt.outcome, 'applied');
+    assert.notEqual(observedResultWhenReceiptAppeared, null);
+    assert.equal(observedResultWhenReceiptAppeared.status, 'cancelled');
+    assert.ok(Date.parse(observedReceipt.time) >= Date.parse(observedResultWhenReceiptAppeared.createdAt));
+
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('fully proven stop cancels awaiting_acceptance steps so cancelled workflow has none', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const releaseCheckGate = path.join(temp.home, 'release-stop-rev.flag');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    maxParallel: 2,
+    steps: [
+      { id: 'rev', agent: 'antigravity', task: 'Review step.', access: 'read', accept: 'review' },
+      { id: 'other', agent: 'antigravity', task: 'Other running step.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_stop_rev'),
+      workerStartRule('run_stop_rev', 'ctx_sr_rev', 'task_sr_rev'),
+      workerStartRule('run_stop_rev', 'ctx_sr_other', 'task_sr_other'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_sr_rev',
+                dispatchId: 'ctx_sr_rev',
+                taskId: 'task_sr_rev',
+                report: { summary: 'Awaiting', evidence: ['rev.md:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        waitForFile: releaseCheckGate,
+        stdout: { ok: true, result: { messages: [] } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-stop'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_sr_other',
+            state: 'stopped',
+            processAction: 'closed_agent_terminal',
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_rev' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const revWaitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.rev?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'rev awaiting_acceptance');
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_with_rev',
+      action: 'stop',
+      stepId: null,
+      expectedAttempt: null,
+      snapshotSeq: revWaitSnap.lastSeq,
+      params: {},
+    });
+    fs.writeFileSync(releaseCheckGate, 'go', 'utf8');
+
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+
+    const result = store.readLatestResult(workflowId);
+    assert.equal(result.steps.rev.status, 'cancelled');
+    assert.equal(result.steps.other.status, 'cancelled');
+    const snap = store.readSnapshot(workflowId);
+    assert.equal(
+      Object.values(snap.steps).some((s) => s.status === 'awaiting_acceptance'),
+      false,
+    );
+    assert.equal(
+      Object.values(result.steps).some((s) => s.status === 'awaiting_acceptance'),
+      false,
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('independent ready step is dispatched in the same iteration while a conflicting writer waits', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    maxParallel: 2,
+    steps: [
+      {
+        id: 'w1',
+        agent: 'antigravity',
+        task: 'Write shared first.',
+        access: 'write',
+        paths: ['src/shared.js'],
+        accept: 'review',
+      },
+      {
+        id: 'w2',
+        agent: 'antigravity',
+        task: 'Write shared second.',
+        access: 'write',
+        paths: ['src'],
+        accept: 'review',
+      },
+      {
+        id: 'r1',
+        agent: 'antigravity',
+        task: 'Independent read.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_starve'),
+      workerStartRule('run_starve', 'ctx_st_w1', 'task_st_w1'),
+      workerStartRule('run_starve', 'ctx_st_r1', 'task_st_r1'),
+      workerStartRule('run_starve', 'ctx_st_w2', 'task_st_w2'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_st_w1',
+                dispatchId: 'ctx_st_w1',
+                taskId: 'task_st_w1',
+                report: { summary: 'W1 done', evidence: ['src/shared.js:1'], checks: [], blockers: [] },
+              }),
+              doneMessage({
+                id: 'msg_st_r1',
+                dispatchId: 'ctx_st_r1',
+                taskId: 'task_st_r1',
+                report: { summary: 'R1 done', evidence: ['README.md:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_st_w2',
+                dispatchId: 'ctx_st_w2',
+                taskId: 'task_st_w2',
+                report: { summary: 'W2 done', evidence: ['src/shared.js:2'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_starve' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const w1WaitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return (
+        snap?.steps?.w1?.status === 'awaiting_acceptance' &&
+        snap?.steps?.r1?.status === 'accepted'
+      )
+        ? snap
+        : null;
+    }, 'w1 awaiting_acceptance and r1 accepted');
+
+    assert.equal(w1WaitSnap.steps.w2.status, 'pending');
+    assert.equal(w1WaitSnap.steps.w2.attempt, 0);
+
+    const calls = fake.readCalls().map((c) => c.argv);
+    const names = calls.map((argv) => argv.slice(0, 2).join(' '));
+    const firstCheckIdx = names.indexOf('orchestration check');
+    const starts = names
+      .map((name, idx) => (name === 'orchestration worker-start' ? idx : -1))
+      .filter((idx) => idx !== -1);
+    assert.equal(starts.length, 2);
+    assert.ok(starts[0] < firstCheckIdx);
+    assert.ok(starts[1] < firstCheckIdx);
+    const firstSpec = fs.readFileSync(getArgValue(calls[starts[0]], '--spec-file'), 'utf8');
+    const secondSpec = fs.readFileSync(getArgValue(calls[starts[1]], '--spec-file'), 'utf8');
+    assert.match(firstSpec, /Write shared first\./);
+    assert.match(secondSpec, /Independent read\./);
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_st_acc_w1',
+      action: 'accept',
+      stepId: 'w1',
+      expectedAttempt: 1,
+      snapshotSeq: w1WaitSnap.lastSeq,
+      params: {},
+    });
+
+    const w2WaitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.w2?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'w2 awaiting_acceptance');
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_st_acc_w2',
+      action: 'accept',
+      stepId: 'w2',
+      expectedAttempt: 1,
+      snapshotSeq: w2WaitSnap.lastSeq,
+      params: {},
+    });
+
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('dispatch_intent is journalled before the matching worker-start call', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'only', agent: 'antigravity', task: 'Check intent ordering.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_intent_order'),
+      workerStartRule('run_intent_order', 'ctx_io', 'task_io'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_io',
+                dispatchId: 'ctx_io',
+                taskId: 'task_io',
+                report: { summary: 'Done', evidence: ['a.js:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_intent' } },
+  );
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'succeeded');
+
+    const { events } = store.readEvents(workflowId);
+    const intent = events.find((e) => e.type === 'dispatch_intent' && e.stepId === 'only');
+    const dispatched = events.find((e) => e.type === 'dispatched' && e.stepId === 'only');
+    const startCall = fake.readCalls().find((c) => c.argv[1] === 'worker-start');
+    assert.ok(intent);
+    assert.ok(dispatched);
+    assert.ok(startCall);
+    assert.equal(intent.payload.specFile, getArgValue(startCall.argv, '--spec-file'));
+    assert.ok(intent.seq < dispatched.seq);
+    assert.ok(Date.parse(intent.time) <= Date.parse(startCall.time));
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('reject without params.reason and accept or reject on wrong status get rejected receipts', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'rev', agent: 'antigravity', task: 'Review.', access: 'read', accept: 'review' },
+      { id: 'later', agent: 'antigravity', dependsOn: ['rev'], task: 'Later.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_rej_reason'),
+      workerStartRule('run_rej_reason', 'ctx_rr', 'task_rr'),
+      workerStartRule('run_rej_reason', 'ctx_later', 'task_later'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_rr',
+                dispatchId: 'ctx_rr',
+                taskId: 'task_rr',
+                report: { summary: 'Ready', evidence: ['r.md:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_later',
+                dispatchId: 'ctx_later',
+                taskId: 'task_later',
+                report: { summary: 'Later done', evidence: ['l.md:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_rej_reason' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const waitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.rev?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'rev awaiting_acceptance');
+
+    const badRequests = [
+      {
+        requestId: 'req_rej_missing_reason',
+        action: 'reject',
+        stepId: 'rev',
+        expectedAttempt: 1,
+        snapshotSeq: waitSnap.lastSeq,
+        params: {},
+      },
+      {
+        requestId: 'req_rej_blank_reason',
+        action: 'reject',
+        stepId: 'rev',
+        expectedAttempt: 1,
+        snapshotSeq: waitSnap.lastSeq,
+        params: { reason: '   ' },
+      },
+      {
+        requestId: 'req_acc_wrong_status',
+        action: 'accept',
+        stepId: 'later',
+        expectedAttempt: 0,
+        snapshotSeq: waitSnap.lastSeq,
+        params: {},
+      },
+      {
+        requestId: 'req_rej_wrong_status',
+        action: 'reject',
+        stepId: 'later',
+        expectedAttempt: 0,
+        snapshotSeq: waitSnap.lastSeq,
+        params: { reason: 'too early' },
+      },
+    ];
+    for (const req of badRequests) {
+      store.appendControlRequest(workflowId, req);
+    }
+
+    await waitForCondition(() => {
+      const { receipts } = store.readControlReceipts(workflowId);
+      return receipts.length === badRequests.length;
+    }, 'all four rejected receipts');
+
+    assert.equal(store.readSnapshot(workflowId).steps.rev.status, 'awaiting_acceptance');
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_acc_rev_final',
+      action: 'accept',
+      stepId: 'rev',
+      expectedAttempt: 1,
+      snapshotSeq: store.readSnapshot(workflowId).lastSeq,
+      params: {},
+    });
+
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+
+    const { receipts } = store.readControlReceipts(workflowId);
+    const byId = new Map(receipts.map((r) => [r.requestId, r]));
+    assert.equal(byId.get('req_rej_missing_reason').outcome, 'rejected');
+    assert.equal(byId.get('req_rej_missing_reason').reason, 'reject requires params.reason');
+    assert.equal(byId.get('req_rej_blank_reason').outcome, 'rejected');
+    assert.equal(byId.get('req_rej_blank_reason').reason, 'reject requires params.reason');
+    assert.equal(byId.get('req_acc_wrong_status').outcome, 'rejected');
+    assert.match(byId.get('req_acc_wrong_status').reason, /pending/);
+    assert.equal(byId.get('req_rej_wrong_status').outcome, 'rejected');
+    assert.match(byId.get('req_rej_wrong_status').reason, /pending/);
+    assert.equal(byId.get('req_acc_rev_final').outcome, 'applied');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('skip of pending step and awaiting_acceptance step succeed without calling worker-stop', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    maxParallel: 1,
+    steps: [
+      { id: 'rev', agent: 'antigravity', task: 'Review.', access: 'read', accept: 'review' },
+      { id: 'pend', agent: 'antigravity', dependsOn: ['rev'], task: 'Pending.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  const fake = makeFakeOrca(
+    [
+      ...bindRules('run_skip_direct'),
+      workerStartRule('run_skip_direct', 'ctx_sd', 'task_sd'),
+      {
+        match: ['orchestration', 'check'],
+        once: true,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              doneMessage({
+                id: 'msg_sd',
+                dispatchId: 'ctx_sd',
+                taskId: 'task_sd',
+                report: { summary: 'Review ready', evidence: ['a.js:1'], checks: [], blockers: [] },
+              }),
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_skip_direct' } },
+  );
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const waitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.rev?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'rev awaiting_acceptance');
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_skip_pend',
+      action: 'skip',
+      stepId: 'pend',
+      expectedAttempt: 0,
+      snapshotSeq: waitSnap.lastSeq,
+      params: {},
+    });
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_skip_rev',
+      action: 'skip',
+      stepId: 'rev',
+      expectedAttempt: 1,
+      snapshotSeq: waitSnap.lastSeq,
+      params: {},
+    });
+
+    const out = await runPromise;
+    assert.equal(out.status, 'failed');
+
+    const result = store.readLatestResult(workflowId);
+    assert.equal(result.steps.pend.status, 'skipped');
+    assert.equal(result.steps.rev.status, 'skipped');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-stop').length, 0);
+
+    const { receipts } = store.readControlReceipts(workflowId);
+    const byId = new Map(receipts.map((r) => [r.requestId, r]));
+    assert.equal(byId.get('req_skip_pend').outcome, 'applied');
+    assert.equal(byId.get('req_skip_rev').outcome, 'applied');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('skipped leaf step with no dependents makes the workflow failed', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [
+      { id: 'leaf', agent: 'antigravity', task: 'Leaf step.', access: 'read', accept: 'report' },
+    ],
+  });
+
+  store.appendControlRequest(workflowId, {
+    requestId: 'req_skip_leaf',
+    action: 'skip',
+    stepId: 'leaf',
+    expectedAttempt: 0,
+    snapshotSeq: 1,
+    params: {},
+  });
+
+  const fake = makeFakeOrca(bindRules('run_skip_leaf'), {
+    env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_skip_leaf' },
+  });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'failed');
+
+    const result = store.readLatestResult(workflowId);
+    assert.equal(result.status, 'failed');
+    assert.equal(result.steps.leaf.status, 'skipped');
+    assert.ok(result.reasons.some((r) => r.includes('leaf') && r.includes('skipped')));
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-stop').length, 0);
   } finally {
     fake.cleanup();
     temp.cleanup();

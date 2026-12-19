@@ -119,6 +119,24 @@ async function main() {
     await sleep(rule.delayMs);
   }
 
+  if (typeof rule.waitForFile === 'string' && rule.waitForFile.length > 0) {
+    const timeoutMs =
+      typeof rule.waitForFileTimeoutMs === 'number' && rule.waitForFileTimeoutMs > 0
+        ? rule.waitForFileTimeoutMs
+        : 10000;
+    const deadline = Date.now() + timeoutMs;
+    while (!fs.existsSync(rule.waitForFile)) {
+      if (Date.now() >= deadline) {
+        process.stderr.write(
+          `fake-orca: timed out waiting for file "${rule.waitForFile}"\n`,
+        );
+        process.exitCode = 64;
+        return;
+      }
+      await sleep(10);
+    }
+  }
+
   if (rule.spawnCommand === true) {
     const cmdIndex = argv.indexOf('--command');
     if (cmdIndex === -1 || cmdIndex + 1 >= argv.length) {
