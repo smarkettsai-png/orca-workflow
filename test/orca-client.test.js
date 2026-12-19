@@ -352,7 +352,119 @@ test('every method sends exact argv and parses verified Orca 1.4.313 outputs', a
   }
 });
 
-test('error envelope returns OrcaError with orcaCode and exitCode', async () => {
+test('check preserves entire batch including real question without subject and malformed message', async () => {
+  const temp = makeTempHome();
+  const validDone = {
+    id: 'msg_405c11899077',
+    type: 'worker_done',
+    from: 'term_51274c20-0000-0000-0000-000000000000',
+    subject: 'Done',
+    body: 'Completed task',
+    followUp: 'Follow up text',
+    payload: {
+      taskId: 'task_d02704d1cff4',
+      dispatchId: 'ctx_d2f7c001c742',
+      outcome: 'succeeded',
+      filesModified: ['a.js'],
+    },
+  };
+  const questionNoSubject = {
+    id: 'msg_747749d994ea',
+    type: 'question',
+    payload: {
+      taskId: 'task_d02704d1cff4',
+      dispatchId: 'ctx_d2f7c001c742',
+      options: [],
+    },
+  };
+  const missingId = {
+    type: 'status',
+    body: 'no id present',
+  };
+  const fake = makeFakeOrca(
+    [
+      {
+        match: ['orchestration', 'check'],
+        stdout: {
+          ok: true,
+          result: { messages: [validDone, questionNoSubject, missingId] },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+  const before = snapshotRepo();
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    const messages = await client.check({ run: 'run_1bf0ab3d7f98', terminal: 'term_coord' });
+    assert.deepEqual(messages, [
+      validDone,
+      questionNoSubject,
+      { malformed: true, raw: missingId },
+    ]);
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('workerStart and send accept relaxed optional fields and preserve arbitrary delivery', async () => {
+  const temp = makeTempHome();
+  const minimalStart = {
+    dispatchId: 'ctx_d2f7c001c742',
+    taskId: 'task_d02704d1cff4',
+    runId: 'run_1bf0ab3d7f98',
+    state: 'ready',
+    agent: 'antigravity',
+    mode: 'terminal',
+    terminal: 'term_1',
+    workspace: 'ws_1',
+  };
+  const minimalSend = {
+    delivery: 'custom_delivery',
+    dispatchId: 'ctx_de69d9254a34',
+  };
+  const fake = makeFakeOrca(
+    [
+      { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: minimalStart }, exitCode: 0 },
+      { match: ['orchestration', 'send'], stdout: { ok: true, result: minimalSend }, exitCode: 0 },
+    ],
+    { env: temp.env },
+  );
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    const started = await client.workerStart({
+      agent: 'antigravity',
+      specFile: path.join(temp.home, 'spec.md'),
+      worktree: 'current',
+    });
+    assert.deepEqual(started, minimalStart);
+
+    const sent = await client.send({
+      dispatch: 'ctx_d2f7c001c742',
+      subject: 'Ping',
+      bodyFile: path.join(temp.home, 'body.md'),
+    });
+    assert.deepEqual(sent, minimalSend);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('error envelope and exit code mapping cover all branches', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca(
     [
@@ -360,6 +472,32 @@ test('error envelope returns OrcaError with orcaCode and exitCode', async () => 
         match: ['orchestration', 'worker-start'],
         stdout: ERROR_ENVELOPE_FIXTURE,
         stderr: 'diag error\n',
+        exitCode: 1,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: ERROR_ENVELOPE_FIXTURE,
+        stderr: 'exit zero error envelope\n',
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: { ok: false, error: { bad: true } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: { ok: false, error: { bad: true } },
+        exitCode: 1,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: WORKER_START_FIXTURE,
+        stderr: 'nonzero with ok true\n',
         exitCode: 1,
       },
       {
@@ -378,24 +516,54 @@ test('error envelope returns OrcaError with orcaCode and exitCode', async () => 
       cwd: temp.home,
       env: fake.env,
     });
+    const callStart = () =>
+      client.workerStart({
+        agent: 'antigravity',
+        specFile: path.join(temp.home, 'spec.md'),
+        worktree: 'current',
+      });
 
-    await assert.rejects(
-      () =>
-        client.workerStart({
-          agent: 'antigravity',
-          specFile: path.join(temp.home, 'spec.md'),
-          worktree: 'current',
-        }),
-      (error) => {
-        assert.ok(error instanceof OrcaError);
-        assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
-        assert.equal(error.orcaCode, 'runtime_error');
-        assert.equal(error.message, 'Orca runtime rejected request.');
-        assert.equal(error.exitCode, 1);
-        assert.equal(error.stderr, 'diag error\n');
-        return true;
-      },
-    );
+    await assert.rejects(callStart, (error) => {
+      assert.ok(error instanceof OrcaError);
+      assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
+      assert.equal(error.orcaCode, 'runtime_error');
+      assert.equal(error.message, 'Orca runtime rejected request.');
+      assert.equal(error.exitCode, 1);
+      assert.equal(error.stderr, 'diag error\n');
+      return true;
+    });
+
+    await assert.rejects(callStart, (error) => {
+      assert.ok(error instanceof OrcaError);
+      assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
+      assert.equal(error.orcaCode, 'runtime_error');
+      assert.equal(error.exitCode, 0);
+      return true;
+    });
+
+    await assert.rejects(callStart, (error) => {
+      assert.ok(error instanceof OrcaError);
+      assert.equal(error.code, ORCA_ERROR_CODES.INVALID_OUTPUT);
+      assert.equal(error.orcaCode, null);
+      assert.equal(error.exitCode, 0);
+      return true;
+    });
+
+    await assert.rejects(callStart, (error) => {
+      assert.ok(error instanceof OrcaError);
+      assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
+      assert.equal(error.orcaCode, null);
+      assert.equal(error.exitCode, 1);
+      return true;
+    });
+
+    await assert.rejects(callStart, (error) => {
+      assert.ok(error instanceof OrcaError);
+      assert.equal(error.code, ORCA_ERROR_CODES.COMMAND_FAILED);
+      assert.equal(error.orcaCode, null);
+      assert.equal(error.exitCode, 1);
+      return true;
+    });
 
     await assert.rejects(
       () => client.check({ run: 'run_1' }),
@@ -417,7 +585,7 @@ test('error envelope returns OrcaError with orcaCode and exitCode', async () => 
   }
 });
 
-test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', async () => {
+test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT and side-effect errors preserve result', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca(
     [
@@ -430,7 +598,16 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
       },
       {
         match: ['orchestration', 'worker-start'],
-        stdout: { ok: true, result: { dispatchId: 'ctx_1' } },
+        stdout: { ok: true, result: { dispatchId: 'ctx_start_partial' } },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: {
+          ok: true,
+          result: { ...WORKER_START_FIXTURE.result, keptOpen: 'yes' },
+        },
         exitCode: 0,
       },
       {
@@ -442,10 +619,7 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
         match: ['orchestration', 'send'],
         stdout: {
           ok: true,
-          result: {
-            ...SEND_FOLLOW_UP_FIXTURE.result,
-            followUpOf: undefined,
-          },
+          result: { dispatchId: 'ctx_send_partial' },
         },
         exitCode: 0,
       },
@@ -483,7 +657,7 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
         stdout: {
           ok: true,
           result: {
-            dispatchId: 'ctx_1',
+            dispatchId: 'ctx_release_retained',
             state: 'retained',
             processAction: 'none',
             archive: 'terminal [unavailable]',
@@ -497,7 +671,7 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
         stdout: {
           ok: true,
           result: {
-            dispatchId: 'ctx_1',
+            dispatchId: 'ctx_release_mystery',
             state: 'mystery',
             processAction: 'none',
             archive: 'terminal [unavailable]',
@@ -533,7 +707,16 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
           specFile: path.join(temp.home, 'spec.md'),
           worktree: 'current',
         }),
-      isInvalidOutput,
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_start_partial',
+    );
+    await assert.rejects(
+      () =>
+        client.workerStart({
+          agent: 'antigravity',
+          specFile: path.join(temp.home, 'spec.md'),
+          worktree: 'current',
+        }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_d2f7c001c742',
     );
     await assert.rejects(() => client.check({ run: 'run_1' }), isInvalidOutput);
     await assert.rejects(
@@ -543,13 +726,19 @@ test('non-JSON stdout and invalid shapes throw ORCA_INVALID_OUTPUT OrcaError', a
           subject: 'Hi',
           bodyFile: path.join(temp.home, 'body.md'),
         }),
-      isInvalidOutput,
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_send_partial',
     );
     await assert.rejects(() => client.workerShow({ dispatch: 'ctx_1' }), isInvalidOutput);
     await assert.rejects(() => client.workerShow({ dispatch: 'ctx_1' }), isInvalidOutput);
     await assert.rejects(() => client.workerShow({ dispatch: 'ctx_1' }), isInvalidOutput);
-    await assert.rejects(() => client.workerRelease({ dispatch: 'ctx_1' }), isInvalidOutput);
-    await assert.rejects(() => client.workerRelease({ dispatch: 'ctx_1' }), isInvalidOutput);
+    await assert.rejects(
+      () => client.workerRelease({ dispatch: 'ctx_1' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_release_retained',
+    );
+    await assert.rejects(
+      () => client.workerRelease({ dispatch: 'ctx_1' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_release_mystery',
+    );
 
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -599,8 +788,6 @@ test('timeout and missing executable throw ORCA_TIMEOUT and ORCA_UNAVAILABLE Orc
       },
     );
 
-    // Per-call timeoutMs is forwarded as --timeout-ms and runOrca gets timeoutMs + 15000ms,
-    // so a 250ms reply completes even when client default (120ms) and timeoutMs (50ms) are shorter.
     const messages = await slowClient.check({ run: 'run_1', wait: true, timeoutMs: 50 });
     assert.deepEqual(messages, CHECK_FIXTURE.result.messages);
 
@@ -635,14 +822,27 @@ test('timeout and missing executable throw ORCA_TIMEOUT and ORCA_UNAVAILABLE Orc
 test('client validates arguments before spawning Orca', async () => {
   const temp = makeTempHome();
   const fake = makeFakeOrca([], { env: temp.env });
+  const isInvalidArg = (error) =>
+    error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT;
+
   try {
-    assert.throws(
-      () => createOrcaClient({ argv: [], env: fake.env }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
-    );
+    assert.throws(() => createOrcaClient({ argv: [], env: fake.env }), isInvalidArg);
     assert.throws(
       () => createOrcaClient({ argv: [process.execPath], timeoutMs: -1, env: fake.env }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      isInvalidArg,
+    );
+    assert.throws(
+      () => createOrcaClient({ argv: [process.execPath], timeoutMs: 1.5, env: fake.env }),
+      isInvalidArg,
+    );
+    assert.throws(
+      () =>
+        createOrcaClient({
+          argv: [process.execPath],
+          timeoutMs: Number.MAX_SAFE_INTEGER + 1,
+          env: fake.env,
+        }),
+      isInvalidArg,
     );
 
     const client = createOrcaClient({ argv: resolveOrcaArgv(fake.env), env: fake.env });
@@ -654,7 +854,26 @@ test('client validates arguments before spawning Orca', async () => {
           specFile: 'spec.md',
           worktree: 'new-child',
         }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () =>
+        client.workerStart({
+          agent: '-bad-agent',
+          specFile: 'spec.md',
+          worktree: 'current',
+        }),
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () =>
+        client.workerStart({
+          agent: 'antigravity',
+          specFile: 'spec.md',
+          worktree: 'new-child',
+          name: '-bad-name',
+        }),
+      isInvalidArg,
     );
     await assert.rejects(
       () =>
@@ -663,7 +882,7 @@ test('client validates arguments before spawning Orca', async () => {
           spec: 'inline text rejected',
           worktree: 'current',
         }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      isInvalidArg,
     );
     await assert.rejects(
       () =>
@@ -672,28 +891,37 @@ test('client validates arguments before spawning Orca', async () => {
           specFile: 'spec.md',
           worktree: 'other',
         }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      isInvalidArg,
     );
-    await assert.rejects(
-      () => client.check({}),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
-    );
-    await assert.rejects(
-      () => client.check({ run: 'run_1', types: [] }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
-    );
+    await assert.rejects(() => client.check({}), isInvalidArg);
+    await assert.rejects(() => client.check({ run: '-bad-run' }), isInvalidArg);
+    await assert.rejects(() => client.check({ terminal: 'bad term' }), isInvalidArg);
+    await assert.rejects(() => client.check({ run: 'run_1', types: [] }), isInvalidArg);
+    await assert.rejects(() => client.check({ run: 'run_1', timeoutMs: 2.5 }), isInvalidArg);
     await assert.rejects(
       () => client.send({ dispatch: 'ctx_1', subject: 'Hi', body: 'inline text rejected' }),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      isInvalidArg,
     );
     await assert.rejects(
-      () => client.workerShow({}),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      () => client.send({ dispatch: '-ctx_1', subject: 'Hi', bodyFile: 'body.md' }),
+      isInvalidArg,
     );
     await assert.rejects(
-      () => client.workerRelease({}),
-      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT,
+      () => client.send({ dispatch: 'ctx_1', subject: '-flag', bodyFile: 'body.md' }),
+      isInvalidArg,
     );
+    await assert.rejects(
+      () => client.send({ dispatch: 'ctx_1', subject: 'line1\nline2', bodyFile: 'body.md' }),
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () => client.send({ dispatch: 'ctx_1', subject: 'a'.repeat(201), bodyFile: 'body.md' }),
+      isInvalidArg,
+    );
+    await assert.rejects(() => client.workerShow({}), isInvalidArg);
+    await assert.rejects(() => client.workerShow({ dispatch: '-ctx_1' }), isInvalidArg);
+    await assert.rejects(() => client.workerRelease({}), isInvalidArg);
+    await assert.rejects(() => client.workerRelease({ dispatch: '-ctx_1' }), isInvalidArg);
 
     assert.equal(fake.readCalls().length, 0);
   } finally {

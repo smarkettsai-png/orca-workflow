@@ -1,8 +1,5 @@
 import { resolveOrcaArgv, runOrca } from './command.js';
 
-/**
- * Error codes produced by {@link OrcaError}.
- */
 export const ORCA_ERROR_CODES = Object.freeze({
   INVALID_ARGUMENT: 'ORCA_INVALID_ARGUMENT',
   UNAVAILABLE: 'ORCA_UNAVAILABLE',
@@ -13,6 +10,9 @@ export const ORCA_ERROR_CODES = Object.freeze({
 
 const VALID_WORKTREES = new Set(['current', 'new-child']);
 const VALID_RELEASE_STATES = new Set(['released', 'retained']);
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:.-]*$/;
+const LINE_BREAK_PATTERN = /[\r\n]/;
+const MAX_SUBJECT_LENGTH = 200;
 const WORKER_START_STRING_FIELDS = [
   'dispatchId',
   'taskId',
@@ -23,15 +23,7 @@ const WORKER_START_STRING_FIELDS = [
   'terminal',
   'workspace',
 ];
-const SEND_STRING_FIELDS = [
-  'delivery',
-  'dispatchId',
-  'taskId',
-  'runId',
-  'state',
-  'terminal',
-  'workspace',
-];
+const SEND_REQUIRED_FIELDS = ['delivery', 'dispatchId'];
 const WORKER_RELEASE_STRING_FIELDS = ['dispatchId', 'state', 'processAction', 'archive'];
 const WORKER_SHOW_REQUIRED_FIELDS = [
   'dispatchId',
@@ -48,29 +40,20 @@ const WORKER_SHOW_OPTIONAL_FIELDS = [
   'terminalState',
   'waitingOnHuman',
 ];
+const CHECK_MESSAGE_OPTIONAL_STRING_FIELDS = ['from', 'subject', 'body', 'followUp'];
 const CHECK_PROCESS_TIMEOUT_GRACE_MS = 15000;
 
-/**
- * Structured error thrown by Orca client methods on validation, spawn, timeout,
- * error-envelope, or invalid-output failures.
- */
 export class OrcaError extends Error {
-  /**
-   * @param {object} details
-   * @param {string} details.code Client error code from ORCA_ERROR_CODES.
-   * @param {string} details.message Human-readable error description.
-   * @param {number|null} [details.exitCode=null] Child exit code when available.
-   * @param {string} [details.stderr=''] Captured stderr text.
-   * @param {string|null} [details.orcaCode=null] Orca error envelope code when returned.
-   * @param {unknown} [details.cause] Underlying error cause when available.
-   */
-  constructor({ code, message, exitCode = null, stderr = '', orcaCode = null, cause } = {}) {
+  constructor({ code, message, exitCode = null, stderr = '', orcaCode = null, result, cause } = {}) {
     super(message, cause !== undefined ? { cause } : undefined);
     this.name = 'OrcaError';
     this.code = code;
     this.exitCode = exitCode;
     this.stderr = typeof stderr === 'string' ? stderr : '';
     this.orcaCode = orcaCode ?? null;
+    if (result !== undefined) {
+      this.result = result;
+    }
   }
 }
 
@@ -89,13 +72,14 @@ function invalidArg(message) {
   });
 }
 
-function invalidOutput(message, runResult) {
+function invalidOutput(message, runResult, result) {
   return new OrcaError({
     code: ORCA_ERROR_CODES.INVALID_OUTPUT,
     message,
     exitCode: runResult.exitCode,
     stderr: runResult.stderr,
     orcaCode: null,
+    result,
   });
 }
 
@@ -106,19 +90,42 @@ function requireNonEmptyString(value, fieldName) {
   return value;
 }
 
-function validateOptionalString(value, fieldName) {
+function requireIdentifier(value, fieldName) {
+  if (typeof value !== 'string' || !ID_PATTERN.test(value)) {
+    throw invalidArg(`${fieldName} must match ${ID_PATTERN}.`);
+  }
+  return value;
+}
+
+function validateOptionalIdentifier(value, fieldName) {
   if (value === undefined || value === null) {
     return null;
   }
-  return requireNonEmptyString(value, fieldName);
+  return requireIdentifier(value, fieldName);
+}
+
+function requireSubject(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length < 1 ||
+    value.length > MAX_SUBJECT_LENGTH ||
+    value.trim().length === 0 ||
+    LINE_BREAK_PATTERN.test(value) ||
+    value.startsWith('-')
+  ) {
+    throw invalidArg(
+      `subject must be 1-${MAX_SUBJECT_LENGTH} characters, non-blank, single-line, and not start with "-".`,
+    );
+  }
+  return value;
 }
 
 function validateOptionalTimeout(value, fieldName) {
   if (value === undefined) {
     return undefined;
   }
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw invalidArg(`${fieldName} must be a positive finite number.`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw invalidArg(`${fieldName} must be a positive safe integer.`);
   }
   return value;
 }
@@ -162,12 +169,13 @@ function validateArgv(argv, env) {
   return [...argv];
 }
 
-function assertNonEmptyStringFields(obj, fields, label, runResult) {
+function assertNonEmptyStringFields(obj, fields, label, runResult, errorResult) {
   for (const field of fields) {
     if (!isNonEmptyString(obj[field])) {
       throw invalidOutput(
         `Orca returned unexpected shape for ${label}: missing string field "${field}".`,
         runResult,
+        errorResult,
       );
     }
   }
@@ -276,20 +284,40 @@ function parseInstalledAgents(result, runResult) {
 }
 
 function parseWorkerStart(result, runResult) {
-  assertNonEmptyStringFields(result, WORKER_START_STRING_FIELDS, 'worker-start', runResult);
-  if (typeof result.keptOpen !== 'boolean') {
+  assertNonEmptyStringFields(result, WORKER_START_STRING_FIELDS, 'worker-start', runResult, result);
+  if (result.keptOpen !== undefined && typeof result.keptOpen !== 'boolean') {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-start: keptOpen must be a boolean.',
       runResult,
+      result,
     );
   }
   if (result.next !== undefined && typeof result.next !== 'string') {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-start: next must be a string.',
       runResult,
+      result,
     );
   }
   return { ...result };
+}
+
+function isValidCheckMessage(message) {
+  if (!isPlainObject(message)) {
+    return false;
+  }
+  if (!isNonEmptyString(message.id) || !isNonEmptyString(message.type)) {
+    return false;
+  }
+  for (const field of CHECK_MESSAGE_OPTIONAL_STRING_FIELDS) {
+    if (message[field] !== undefined && message[field] !== null && typeof message[field] !== 'string') {
+      return false;
+    }
+  }
+  if (message.payload !== undefined && message.payload !== null && !isPlainObject(message.payload)) {
+    return false;
+  }
+  return true;
 }
 
 function parseCheck(result, runResult) {
@@ -299,56 +327,16 @@ function parseCheck(result, runResult) {
       runResult,
     );
   }
-  return result.messages.map((message, index) => {
-    if (
-      !isPlainObject(message) ||
-      !isNonEmptyString(message.id) ||
-      !isNonEmptyString(message.type) ||
-      !isNonEmptyString(message.from) ||
-      typeof message.subject !== 'string' ||
-      typeof message.body !== 'string'
-    ) {
-      throw invalidOutput(
-        `Orca returned unexpected shape for check: invalid message entry at index ${index}.`,
-        runResult,
-      );
-    }
-    if (message.followUp !== undefined && message.followUp !== null && typeof message.followUp !== 'string') {
-      throw invalidOutput(
-        `Orca returned unexpected shape for check: invalid followUp at index ${index}.`,
-        runResult,
-      );
-    }
-    if (message.payload !== undefined && message.payload !== null && !isPlainObject(message.payload)) {
-      throw invalidOutput(
-        `Orca returned unexpected shape for check: invalid payload at index ${index}.`,
-        runResult,
-      );
+  return result.messages.map((message) => {
+    if (!isValidCheckMessage(message)) {
+      return { malformed: true, raw: message };
     }
     return { ...message };
   });
 }
 
 function parseSend(result, runResult) {
-  assertNonEmptyStringFields(result, SEND_STRING_FIELDS, 'send', runResult);
-  if (result.delivery === 'follow_up' && !isNonEmptyString(result.followUpOf)) {
-    throw invalidOutput(
-      'Orca returned unexpected shape for send: missing string field "followUpOf".',
-      runResult,
-    );
-  }
-  if (result.followUpOf !== undefined && !isNonEmptyString(result.followUpOf)) {
-    throw invalidOutput(
-      'Orca returned unexpected shape for send: followUpOf must be a non-empty string.',
-      runResult,
-    );
-  }
-  if (result.next !== undefined && typeof result.next !== 'string') {
-    throw invalidOutput(
-      'Orca returned unexpected shape for send: next must be a string.',
-      runResult,
-    );
-  }
+  assertNonEmptyStringFields(result, SEND_REQUIRED_FIELDS, 'send', runResult, result);
   return { ...result };
 }
 
@@ -366,40 +354,37 @@ function parseWorkerShow(result, runResult) {
 }
 
 function parseWorkerRelease(result, runResult) {
-  assertNonEmptyStringFields(result, WORKER_RELEASE_STRING_FIELDS, 'worker-release', runResult);
+  assertNonEmptyStringFields(
+    result,
+    WORKER_RELEASE_STRING_FIELDS,
+    'worker-release',
+    runResult,
+    result,
+  );
   if (!VALID_RELEASE_STATES.has(result.state)) {
     throw invalidOutput(
       `Orca returned unexpected shape for worker-release: invalid state "${result.state}".`,
       runResult,
+      result,
     );
   }
   if (result.state === 'retained' && !isNonEmptyString(result.reason)) {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-release: retained result requires string "reason".',
       runResult,
+      result,
     );
   }
   if (result.reason !== undefined && !isNonEmptyString(result.reason)) {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-release: reason must be a non-empty string.',
       runResult,
+      result,
     );
   }
   return { ...result };
 }
 
-/**
- * Create a client wrapping verified public Orca CLI commands.
- *
- * Unverified commands (stop, takeover, history, focus, run-create) are
- * intentionally omitted.
- *
- * @param {object} [options]
- * @param {string[]} [options.argv] Orca executable argv prefix; defaults to resolveOrcaArgv(env).
- * @param {string} [options.cwd] Working directory passed to child processes.
- * @param {NodeJS.ProcessEnv} [options.env] Environment passed to child processes.
- * @param {number} [options.timeoutMs] Default timeout in milliseconds for each CLI call.
- */
 export function createOrcaClient(options = {}) {
   if (!isPlainObject(options)) {
     throw invalidArg('options must be an object.');
@@ -426,10 +411,6 @@ export function createOrcaClient(options = {}) {
   }
 
   return {
-    /**
-     * Read the Orca CLI version string from `orca --version`.
-     * @returns {Promise<string>}
-     */
     async version() {
       const res = await exec(['--version']);
       throwForProcessFailure(res, '--version');
@@ -441,10 +422,6 @@ export function createOrcaClient(options = {}) {
       return version;
     },
 
-    /**
-     * List installed agents for the current local worktree.
-     * @returns {Promise<Array<{ id: string, name: string, default: boolean }>>}
-     */
     async installedAgents() {
       const res = await exec([
         'agent',
@@ -459,32 +436,21 @@ export function createOrcaClient(options = {}) {
       return parseInstalledAgents(result, res);
     },
 
-    /**
-     * Start a worker using a specification file (never inline text).
-     * @param {object} params
-     * @param {string} params.agent Agent ID (e.g. "antigravity").
-     * @param {string} params.specFile Path to the task specification file.
-     * @param {'current'|'new-child'} params.worktree Target worktree mode.
-     * @param {string} [params.name] Worktree name (required when worktree is "new-child").
-     * @param {string} [params.run] Target run ID.
-     * @param {boolean} [params.keepOpen] Whether to keep the worker terminal open.
-     * @returns {Promise<object>} Parsed worker-start receipt.
-     */
     async workerStart(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('workerStart params must be an object.');
       }
-      const agent = requireNonEmptyString(params.agent, 'agent');
+      const agent = requireIdentifier(params.agent, 'agent');
       const specFile = requireNonEmptyString(params.specFile, 'specFile');
       const worktree = params.worktree;
       if (!VALID_WORKTREES.has(worktree)) {
         throw invalidArg('worktree must be "current" or "new-child".');
       }
-      const name = validateOptionalString(params.name, 'name');
+      const name = validateOptionalIdentifier(params.name, 'name');
       if (worktree === 'new-child' && name === null) {
         throw invalidArg('name is required when worktree is "new-child".');
       }
-      const run = validateOptionalString(params.run, 'run');
+      const run = validateOptionalIdentifier(params.run, 'run');
       if (params.keepOpen !== undefined && typeof params.keepOpen !== 'boolean') {
         throw invalidArg('keepOpen must be a boolean.');
       }
@@ -517,22 +483,12 @@ export function createOrcaClient(options = {}) {
       return parseWorkerStart(result, res);
     },
 
-    /**
-     * Check orchestration messages for the specified run and/or terminal.
-     * @param {object} params
-     * @param {string} [params.run] Run ID.
-     * @param {string} [params.terminal] Terminal ID.
-     * @param {boolean} [params.wait] Wait for incoming messages (--wait).
-     * @param {string|string[]} [params.types] Optional wake-up message type filter.
-     * @param {number} [params.timeoutMs] Orca --timeout-ms wait limit; runOrca gets timeoutMs + 15000ms.
-     * @returns {Promise<Array<object>>} Parsed messages array.
-     */
     async check(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('check params must be an object.');
       }
-      const run = validateOptionalString(params.run, 'run');
-      const terminal = validateOptionalString(params.terminal, 'terminal');
+      const run = validateOptionalIdentifier(params.run, 'run');
+      const terminal = validateOptionalIdentifier(params.terminal, 'terminal');
       if (run === null && terminal === null) {
         throw invalidArg('check requires at least one of "run" or "terminal".');
       }
@@ -567,20 +523,12 @@ export function createOrcaClient(options = {}) {
       return parseCheck(result, res);
     },
 
-    /**
-     * Send a message to a dispatch using a body file (never inline text).
-     * @param {object} params
-     * @param {string} params.dispatch Target dispatch ID.
-     * @param {string} params.subject Message subject.
-     * @param {string} params.bodyFile Path to the message body file.
-     * @returns {Promise<object>} Parsed send receipt.
-     */
     async send(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('send params must be an object.');
       }
-      const dispatch = requireNonEmptyString(params.dispatch, 'dispatch');
-      const subject = requireNonEmptyString(params.subject, 'subject');
+      const dispatch = requireIdentifier(params.dispatch, 'dispatch');
+      const subject = requireSubject(params.subject);
       const bodyFile = requireNonEmptyString(params.bodyFile, 'bodyFile');
 
       const args = [
@@ -602,17 +550,11 @@ export function createOrcaClient(options = {}) {
       return parseSend(result, res);
     },
 
-    /**
-     * Inspect a worker dispatch record.
-     * @param {object} params
-     * @param {string} params.dispatch Target dispatch ID.
-     * @returns {Promise<object>} Parsed worker record.
-     */
     async workerShow(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('workerShow params must be an object.');
       }
-      const dispatch = requireNonEmptyString(params.dispatch, 'dispatch');
+      const dispatch = requireIdentifier(params.dispatch, 'dispatch');
 
       const res = await exec([
         'orchestration',
@@ -627,17 +569,11 @@ export function createOrcaClient(options = {}) {
       return parseWorkerShow(result, res);
     },
 
-    /**
-     * Release a settled worker dispatch terminal.
-     * @param {object} params
-     * @param {string} params.dispatch Target dispatch ID.
-     * @returns {Promise<object>} Parsed worker-release receipt.
-     */
     async workerRelease(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('workerRelease params must be an object.');
       }
-      const dispatch = requireNonEmptyString(params.dispatch, 'dispatch');
+      const dispatch = requireIdentifier(params.dispatch, 'dispatch');
 
       const res = await exec([
         'orchestration',
