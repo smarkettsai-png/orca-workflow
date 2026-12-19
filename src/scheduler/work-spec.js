@@ -19,37 +19,66 @@ function computeFence(content, minLength = 3) {
   return '`'.repeat(maxRun + 1);
 }
 
+function pickUpstreamItem(item) {
+  return {
+    stepId: item.stepId,
+    summary: item.summary,
+    evidence: Array.isArray(item.evidence) ? [...item.evidence] : item.evidence,
+    attachments: item.attachments === undefined ? [] : structuredClone(item.attachments),
+  };
+}
+
 function resolveUpstreamItems(step, upstream) {
   const dependsOn = Array.isArray(step.dependsOn) ? step.dependsOn : [];
+  let rawItems;
 
   if (upstream === undefined || upstream === null) {
     if (dependsOn.length > 0) {
-      throw new Error(
+      throw new TypeError(
         `Cannot build work spec for "${step.id}": missing upstream data for [${dependsOn.join(', ')}].`,
       );
     }
-    return [];
-  }
-
-  if (Array.isArray(upstream)) {
-    return upstream;
-  }
-
-  if (isPlainObject(upstream)) {
+    rawItems = [];
+  } else if (Array.isArray(upstream)) {
+    rawItems = upstream;
+  } else if (isPlainObject(upstream)) {
     if (upstream.ok === false) {
       const missingIds = Array.isArray(upstream.missing)
         ? upstream.missing.map((item) => item?.stepId ?? 'unknown').join(', ')
         : 'unknown';
-      throw new Error(
+      throw new TypeError(
         `Cannot build work spec for "${step.id}": missing upstream data (${missingIds}).`,
       );
     }
     if (upstream.ok === true && Array.isArray(upstream.items)) {
-      return upstream.items;
+      rawItems = upstream.items;
+    } else {
+      throw new TypeError('upstream must be an array, { ok: true, items }, or omitted.');
+    }
+  } else {
+    throw new TypeError('upstream must be an array, { ok: true, items }, or omitted.');
+  }
+
+  for (const item of rawItems) {
+    if (!isPlainObject(item) || !isNonEmptyString(item.stepId)) {
+      throw new TypeError(
+        `Cannot build work spec for "${step.id}": each upstream item must be an object with a non-empty stepId.`,
+      );
     }
   }
 
-  throw new TypeError('upstream must be an array, { ok: true, items }, or omitted.');
+  const actualIds = rawItems.map((item) => item.stepId);
+  const matchesDependsOn =
+    actualIds.length === dependsOn.length &&
+    actualIds.every((id, index) => id === dependsOn[index]);
+
+  if (!matchesDependsOn) {
+    throw new TypeError(
+      `Cannot build work spec for "${step.id}": upstream stepIds [${actualIds.join(', ')}] do not match dependsOn [${dependsOn.join(', ')}].`,
+    );
+  }
+
+  return rawItems.map(pickUpstreamItem);
 }
 
 function formatScopeSection(step) {

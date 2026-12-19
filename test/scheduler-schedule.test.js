@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildUpstreamInput, nextDispatchable } from '../src/scheduler/index.js';
-import { makeTempHome, snapshotRepo } from './helpers/index.js';
 
 function deepFreeze(value) {
   if (value !== null && typeof value === 'object') {
@@ -55,90 +54,82 @@ function makeSpec41Plan(overrides = {}) {
 }
 
 test('SPEC 4.1 DAG runs through a complete schedule sequence with reverse completion', () => {
-  const temp = makeTempHome();
-  const before = snapshotRepo();
-  try {
-    const plan = makeSpec41Plan();
+  const plan = makeSpec41Plan();
 
-    assert.deepEqual(
-      nextDispatchable(
-        plan,
-        {
-          steps: {
-            config: { status: 'pending', attempt: 0 },
-            tests: { status: 'pending', attempt: 0 },
-            summary: { status: 'pending', attempt: 0 },
-          },
+  assert.deepEqual(
+    nextDispatchable(
+      plan,
+      {
+        steps: {
+          config: { status: 'pending', attempt: 0 },
+          tests: { status: 'pending', attempt: 0 },
+          summary: { status: 'pending', attempt: 0 },
         },
-        4,
-      ),
-      { ready: ['config', 'tests'], blocked: [] },
-    );
+      },
+      4,
+    ),
+    { ready: ['config', 'tests'], blocked: [] },
+  );
 
-    assert.deepEqual(
-      nextDispatchable(
-        plan,
-        {
-          steps: {
-            config: { status: 'running', attempt: 1 },
-            tests: { status: 'accepted', attempt: 1 },
-            summary: { status: 'pending', attempt: 0 },
-          },
+  assert.deepEqual(
+    nextDispatchable(
+      plan,
+      {
+        steps: {
+          config: { status: 'running', attempt: 1 },
+          tests: { status: 'accepted', attempt: 1 },
+          summary: { status: 'pending', attempt: 0 },
         },
-        4,
-      ),
-      { ready: [], blocked: [] },
-    );
+      },
+      4,
+    ),
+    { ready: [], blocked: [] },
+  );
 
-    assert.deepEqual(
-      nextDispatchable(
-        plan,
-        {
-          steps: {
-            config: { status: 'awaiting_acceptance', attempt: 1 },
-            tests: { status: 'accepted', attempt: 1 },
-            summary: { status: 'pending', attempt: 0 },
-          },
+  assert.deepEqual(
+    nextDispatchable(
+      plan,
+      {
+        steps: {
+          config: { status: 'awaiting_acceptance', attempt: 1 },
+          tests: { status: 'accepted', attempt: 1 },
+          summary: { status: 'pending', attempt: 0 },
         },
-        4,
-      ),
-      { ready: [], blocked: [] },
-    );
+      },
+      4,
+    ),
+    { ready: [], blocked: [] },
+  );
 
-    assert.deepEqual(
-      nextDispatchable(
-        plan,
-        {
-          steps: {
-            config: { status: 'accepted', attempt: 1 },
-            tests: { status: 'accepted', attempt: 1 },
-            summary: { status: 'pending', attempt: 0 },
-          },
+  assert.deepEqual(
+    nextDispatchable(
+      plan,
+      {
+        steps: {
+          config: { status: 'accepted', attempt: 1 },
+          tests: { status: 'accepted', attempt: 1 },
+          summary: { status: 'pending', attempt: 0 },
         },
-        4,
-      ),
-      { ready: ['summary'], blocked: [] },
-    );
+      },
+      4,
+    ),
+    { ready: ['summary'], blocked: [] },
+  );
 
-    assert.deepEqual(
-      nextDispatchable(
-        plan,
-        {
-          steps: {
-            config: { status: 'accepted', attempt: 1 },
-            tests: { status: 'accepted', attempt: 1 },
-            summary: { status: 'accepted', attempt: 1 },
-          },
+  assert.deepEqual(
+    nextDispatchable(
+      plan,
+      {
+        steps: {
+          config: { status: 'accepted', attempt: 1 },
+          tests: { status: 'accepted', attempt: 1 },
+          summary: { status: 'accepted', attempt: 1 },
         },
-        4,
-      ),
-      { ready: [], blocked: [] },
-    );
-
-    assert.deepEqual(snapshotRepo(), before);
-  } finally {
-    temp.cleanup();
-  }
+      },
+      4,
+    ),
+    { ready: [], blocked: [] },
+  );
 });
 
 test('nextDispatchable enforces min(capacity, plan.maxParallel) and plan.order', () => {
@@ -247,13 +238,10 @@ test('failed, skipped, and cancelled dependencies block direct and transitive de
     2,
   );
   assert.deepEqual(singleFail.ready, []);
-  assert.equal(singleFail.blocked.length, 2);
-  assert.equal(singleFail.blocked[0].stepId, 'c');
-  assert.match(singleFail.blocked[0].reason, /a/);
-  assert.match(singleFail.blocked[0].reason, /failed/);
-  assert.equal(singleFail.blocked[1].stepId, 'd');
-  assert.match(singleFail.blocked[1].reason, /c/);
-  assert.match(singleFail.blocked[1].reason, /a/);
+  assert.deepEqual(singleFail.blocked, [
+    { stepId: 'c', reason: 'Dependency "a" failed.' },
+    { stepId: 'd', reason: 'Dependency "c" is blocked (dependency "a" failed).' },
+  ]);
 
   const multiBlock = nextDispatchable(
     plan,
@@ -268,9 +256,10 @@ test('failed, skipped, and cancelled dependencies block direct and transitive de
     2,
   );
   assert.deepEqual(multiBlock.ready, []);
-  assert.equal(multiBlock.blocked[0].stepId, 'c');
-  assert.match(multiBlock.blocked[0].reason, /a.*skipped/);
-  assert.match(multiBlock.blocked[0].reason, /b.*cancelled/);
+  assert.deepEqual(multiBlock.blocked, [
+    { stepId: 'c', reason: 'Blocked by dependencies: "a" (skipped); "b" (cancelled).' },
+    { stepId: 'd', reason: 'Dependency "c" is blocked (dependency "a" skipped).' },
+  ]);
 });
 
 test('buildUpstreamInput orders items by dependsOn and clones data safely', () => {

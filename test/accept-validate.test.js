@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateReport } from '../src/accept/index.js';
-import { makeTempHome, snapshotRepo } from './helpers/index.js';
 
 function makeStep(overrides = {}) {
   return {
@@ -20,10 +19,10 @@ function makeStep(overrides = {}) {
 function makeReceipt(overrides = {}) {
   return {
     type: 'worker_done',
-    outcome: 'succeeded',
+    taskId: 'task_100',
     dispatchId: 'ctx_100',
-    agent: 'antigravity',
-    stepId: 'config',
+    outcome: 'succeeded',
+    filesModified: [],
     ...overrides,
   };
 }
@@ -41,38 +40,62 @@ function makeReport(overrides = {}) {
   };
 }
 
-test('validateReport returns passed for report mode and needs_review for review mode', () => {
-  const temp = makeTempHome();
-  const before = snapshotRepo();
-  try {
-    const passed = validateReport(
-      makeStep({ accept: 'report' }),
-      makeReceipt(),
-      makeReport(),
-      { dispatchId: 'ctx_100' },
-    );
-    assert.deepEqual(passed, { verdict: 'passed', reasons: [] });
+test('validateReport returns passed for report mode and needs_review for review mode with matching expected dispatch', () => {
+  const passed = validateReport(
+    makeStep({ accept: 'report' }),
+    makeReceipt(),
+    makeReport(),
+    { dispatchId: 'ctx_100' },
+  );
+  assert.deepEqual(passed, { verdict: 'passed', reasons: [] });
 
-    const review = validateReport(
-      makeStep({ accept: 'review', dispatchId: 'ctx_100' }),
-      makeReceipt(),
-      makeReport(),
-    );
-    assert.deepEqual(review, { verdict: 'needs_review', reasons: [] });
-
-    assert.deepEqual(snapshotRepo(), before);
-  } finally {
-    temp.cleanup();
-  }
+  const review = validateReport(
+    makeStep({ accept: 'review' }),
+    makeReceipt({ dispatchId: 'ctx_200', filesModified: ['src/config.js'] }),
+    makeReport(),
+    { dispatchId: 'ctx_200' },
+  );
+  assert.deepEqual(review, { verdict: 'needs_review', reasons: [] });
 });
 
-test('validateReport allows minimal receipt without optional agent/stepId fields', () => {
-  const result = validateReport(
-    makeStep({ requiredChecks: [] }),
-    { type: 'worker_done', outcome: 'succeeded', dispatchId: 'ctx_min' },
-    makeReport({ checks: [] }),
+test('validateReport fails closed when expected dispatch is missing or empty', () => {
+  const omitted = validateReport(
+    makeStep({ dispatchId: 'ctx_100' }),
+    makeReceipt(),
+    makeReport(),
   );
-  assert.deepEqual(result, { verdict: 'passed', reasons: [] });
+  assert.equal(omitted.verdict, 'failed');
+  assert.ok(omitted.reasons.some((r) => /Expected dispatch/.test(r)));
+
+  const nullExpected = validateReport(makeStep(), makeReceipt(), makeReport(), null);
+  assert.equal(nullExpected.verdict, 'failed');
+  assert.ok(nullExpected.reasons.some((r) => /Expected dispatch/.test(r)));
+
+  const emptyObject = validateReport(makeStep(), makeReceipt(), makeReport(), {});
+  assert.equal(emptyObject.verdict, 'failed');
+  assert.ok(emptyObject.reasons.some((r) => /Expected dispatchId/.test(r)));
+
+  const blankDispatch = validateReport(
+    makeStep(),
+    makeReceipt(),
+    makeReport(),
+    { dispatchId: '   ' },
+  );
+  assert.equal(blankDispatch.verdict, 'failed');
+  assert.ok(blankDispatch.reasons.some((r) => /Expected dispatchId/.test(r)));
+});
+
+test('validateReport rejects mismatched dispatchId from an older dispatch', () => {
+  const result = validateReport(
+    makeStep(),
+    makeReceipt({ dispatchId: 'ctx_old' }),
+    makeReport(),
+    { dispatchId: 'ctx_new' },
+  );
+  assert.equal(result.verdict, 'failed');
+  assert.deepEqual(result.reasons, [
+    'Receipt dispatchId "ctx_old" does not match expected dispatch "ctx_new".',
+  ]);
 });
 
 test('validateReport rejects receipt identity and outcome violations', () => {
@@ -94,11 +117,12 @@ test('validateReport rejects receipt identity and outcome violations', () => {
     makeStep(),
     makeReceipt({ dispatchId: '' }),
     makeReport(),
+    { dispatchId: 'ctx_100' },
   );
   assert.equal(missingDispatch.verdict, 'failed');
   assert.ok(missingDispatch.reasons.some((r) => /dispatchId/.test(r)));
 
-  const nonObjectReceipt = validateReport(makeStep(), null, makeReport());
+  const nonObjectReceipt = validateReport(makeStep(), null, makeReport(), { dispatchId: 'ctx_100' });
   assert.equal(nonObjectReceipt.verdict, 'failed');
   assert.ok(nonObjectReceipt.reasons.some((r) => /Receipt must be an object/.test(r)));
 });
@@ -118,6 +142,7 @@ test('validateReport collects every report violation at once', () => {
       ],
       blockers: ['waiting for token', { reason: 'missing fixture' }],
     },
+    { dispatchId: 'ctx_100' },
   );
 
   assert.equal(result.verdict, 'failed');
@@ -145,6 +170,7 @@ test('validateReport rejects duplicate check entries, empty evidence, and malfor
         { name: 'config-paths', status: 'failed', evidence: 'later failed' },
       ],
     }),
+    { dispatchId: 'ctx_100' },
   );
   assert.equal(dup.verdict, 'failed');
   assert.ok(dup.reasons.some((r) => /Duplicate check entry for "config-paths"/.test(r)));
@@ -154,13 +180,14 @@ test('validateReport rejects duplicate check entries, empty evidence, and malfor
     makeStep({ requiredChecks: [] }),
     makeReceipt(),
     { summary: 'ok', evidence: [], checks: 'bad', blockers: 'bad' },
+    { dispatchId: 'ctx_100' },
   );
   assert.equal(emptyArrays.verdict, 'failed');
   assert.ok(emptyArrays.reasons.some((r) => /evidence must not be empty/.test(r)));
   assert.ok(emptyArrays.reasons.some((r) => /checks must be an array/.test(r)));
   assert.ok(emptyArrays.reasons.some((r) => /blockers must be an array/.test(r)));
 
-  const badTop = validateReport({ accept: 'auto' }, makeReceipt(), null);
+  const badTop = validateReport({ accept: 'auto' }, makeReceipt(), null, { dispatchId: 'ctx_100' });
   assert.equal(badTop.verdict, 'failed');
   assert.ok(badTop.reasons.some((r) => /accept mode/.test(r)));
   assert.ok(badTop.reasons.some((r) => /Report must be an object/.test(r)));

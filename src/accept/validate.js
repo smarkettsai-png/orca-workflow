@@ -17,6 +17,15 @@ function formatBlocker(blocker) {
 }
 
 function validateReceipt(step, receipt, expected, reasons) {
+  let expectedDispatchId = null;
+  if (!isPlainObject(expected)) {
+    reasons.push('Expected dispatch binding must be an object with a non-empty dispatchId.');
+  } else if (!isNonEmptyString(expected.dispatchId)) {
+    reasons.push('Expected dispatchId must be a non-empty string.');
+  } else {
+    expectedDispatchId = expected.dispatchId;
+  }
+
   if (!isPlainObject(receipt)) {
     reasons.push('Receipt must be an object.');
     return;
@@ -36,18 +45,10 @@ function validateReceipt(step, receipt, expected, reasons) {
 
   if (!isNonEmptyString(receipt.dispatchId)) {
     reasons.push('Receipt is missing a non-empty dispatchId.');
-  } else {
-    const expectedDispatchId =
-      expected?.dispatchId !== undefined ? expected.dispatchId : step?.dispatchId;
-    if (expectedDispatchId !== undefined) {
-      if (!isNonEmptyString(expectedDispatchId)) {
-        reasons.push('Expected dispatchId must be a non-empty string.');
-      } else if (receipt.dispatchId !== expectedDispatchId) {
-        reasons.push(
-          `Receipt dispatchId "${receipt.dispatchId}" does not match expected dispatch "${expectedDispatchId}".`,
-        );
-      }
-    }
+  } else if (expectedDispatchId !== null && receipt.dispatchId !== expectedDispatchId) {
+    reasons.push(
+      `Receipt dispatchId "${receipt.dispatchId}" does not match expected dispatch "${expectedDispatchId}".`,
+    );
   }
 
   const expectedAgent = expected?.agent !== undefined ? expected.agent : step?.agent;
@@ -162,7 +163,7 @@ function validateReportPayload(step, report, reasons) {
   }
 }
 
-export function validateReport(step, receipt, report, expected = {}) {
+export function validateReport(step, receipt, report, expected) {
   const reasons = [];
 
   if (!isPlainObject(step)) {
