@@ -1,0 +1,44 @@
+# AGY 派工分波
+
+本檔把 `execution-plan.md` 切成交給 AGY 工作者的單元。每個單元在獨立的
+Orca `new-child` worktree 實作，主代理跑 gate、審查、提交並合併後移除該 worktree。
+
+## 共用規則
+
+- 只用 Node.js 內建模組，ESM，零 npm 執行期相依，LF 換行。
+- 測試用 `node:test` 與 `node:assert/strict`，`npm test` 即 `node --test`。
+- 每個測試在系統暫存目錄建立獨立 `ORCA_WORKFLOW_HOME`，不寫入倉庫與個人狀態。
+- 工作者不做 Git 寫入；主代理審查後才在該 worktree 提交。
+- Gate：`npm test` 結束碼 0、`git diff --check` 乾淨、pi-lens 對變更檔回報 0 個錯誤、
+  `package.json` 無 `dependencies`。不過關就把失敗訊息送回同一個 Dispatch 修正。
+
+## 模組與擁有者
+
+| 路徑 | 內容 | 單元 |
+|---|---|---|
+| `bin/orca-workflow.js` | CLI 入口與命令分派 | W0 建骨架，W2 擴充 |
+| `src/cli/output.js` | JSON 外殼與結束碼（決策 13） | W0 |
+| `src/state/home.js` | 狀態根目錄解析（決策 10） | W0 |
+| `src/orca/command.js` | Orca 執行檔解析與子程序呼叫 | W0 |
+| `test/fake-orca/` | 假 Orca CLI（唯一測試接縫） | W0 |
+| `test/helpers/` | 暫存 home、工作區、假 Orca 設定 | W0 |
+| `src/plan/` | Plan 驗證、正規化 DAG、路徑規則（決策 2、3） | W1-A |
+| `src/store/` | State Store 與 Journal（決策 10） | W1-B |
+| `src/orca/` 其餘檔案 | Orca 介面操作與收據解析（決策 4） | W1-C |
+| `src/scheduler/`、`src/accept/` | 排程器、工作規格與驗收器（決策 7、8） | W1-D |
+| `src/coordinator/` | 提交、協調者、收件、狀態結算（決策 5、6、9） | W2-A |
+| `src/cli/` 其餘檔案 | 11 個 CLI 命令（決策 13、14） | W2-B |
+| `src/pi/` | Pi Adapter 與最終交付（決策 15、16） | W3 |
+
+## 分波
+
+1. **W0 地基**：單一工作者。完成上表 W0 列，`orca-workflow --version` 與
+   `doctor --json` 透過假 Orca 可跑。
+2. **W1 核心模組**：W1-A、W1-B、W1-C、W1-D 四個並行，皆只依賴 W0。
+3. **W2 最小端到端**：W2-A 依賴 W1 全部；W2-B 依賴 W1-B、W1-C 與 W2-A 的協調者啟動介面。
+   退出條件：用假 Orca 跑完單步 `run`→`status`→`result`。
+4. **W3 Pi 體驗**：依賴 W2。之後的 DAG 控制、復原與其他宿主依 `execution-plan.md`
+   Phase 3、4 再切。
+
+真實 Orca、AGY 與 Pi 的 P01–P11 實機驗證由使用者執行，不交給工作者。
+Linux 上的 AGY 執行檔名稱待查，Phase 1 的 Linux 部分暫緩。
