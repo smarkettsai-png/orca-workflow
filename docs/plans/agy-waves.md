@@ -68,5 +68,18 @@ DWF 路由由主代理更新；P01–P11 的兩平台實機驗收由使用者執
   `expectedAttempt` 不等於目前嘗試時回 `rejected`，理由為 `stale attempt`。
   W4 的協調者對 `retry`、`reply` 回 `rejected`，理由為 `not supported yet`，W5-A 補上。
 
+### W5 共用契約
+
+W5-A 擁有 `src/coordinator/`、`src/orca/`、`src/store/`、`src/control/`、`src/cli/`、`bin/`；W5-B 擁有 `src/pi/`、`extensions/`、`skills/`、`package.json` 的 `pi` 欄位。W5-B 只呼叫下列介面，不改它們的實作。
+
+- 快照的步驟另加：`startedAt`、`endedAt`（ISO 字串或 `null`）、`lastActivityAt`、`stalled`（布林）、
+  `question`（`{ messageId, text }` 或 `null`）、`window`（`open`、`retained`、`released`、`recycled`、`unknown`）、
+  `attempts`（舊嘗試清單，每筆 `{ attempt, dispatchId, status, reason }`）。流程另加 `startedAt`。
+- Orca 用戶端另加：`workerRead({ dispatchId, maxBytes })` → `{ text }`；`terminalSwitch({ terminal })`；
+  `workerKeepOpen({ dispatchId })`；`runUse({ runId })`；`reply({ messageId, text })`。失敗一律丟 `OrcaError`。
+- 控制介面：`availableActions` 對已確認結束的失敗步驟提供 `retry`，對 `waiting_human` 且有 `question` 的步驟提供 `reply`。
+  `submitControl` 對已結算流程的 `retry` 會先依 W5-A 的接管流程啟動新協調者，再寫入要求。
+  W5-B 的畫面與 CLI 呼叫同一組 `availableActions`、`submitControl`、`controlOutcome`、`describeStep`、`affectedDownstream`。
+
 真實 Orca、AGY 與 Pi 的 P01–P11 實機驗證由使用者執行，不交給工作者。
 Linux 上的 AGY 執行檔名稱待查，Phase 1 的 Linux 部分暫緩。
