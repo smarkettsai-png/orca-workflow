@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { resolveHome } from '../state/home.js';
 import { createStore, isValidWorkflowId } from '../store/index.js';
 import {
@@ -95,10 +96,16 @@ export function statusFromSnapshot(snapshot) {
   return 'unknown';
 }
 
+const CLI_PATH = fileURLToPath(new URL('../../bin/orca-workflow.js', import.meta.url));
+
+export function formatCliCommand(args) {
+  return `node "${CLI_PATH}" ${args}`;
+}
+
 export function formatStatusCommand(workflowId) {
-  return `orca-workflow status ${workflowId} --json`;
+  return formatCliCommand(`status ${workflowId} --json`);
 }
 
 export function formatStopConfirmCommand(workflowId) {
-  return `orca-workflow stop ${workflowId} --yes --json`;
+  return formatCliCommand(`stop ${workflowId} --yes --json`);
 }

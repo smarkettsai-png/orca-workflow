@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildAgentPlan, createOrcaWorkflowExtension } from '../src/pi/index.js';
 import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
+
+const CLI = 'node "' + fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url)) + '"';
 
 const INSTALLED_AGENTS_OK = {
   ok: true,
@@ -250,7 +253,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     assert.equal(typeof workflowId, 'string');
     assert.ok(workflowId.length > 0);
     assert.match(response.content[0].text, new RegExp(workflowId));
-    assert.match(response.content[0].text, new RegExp(`orca-workflow status ${workflowId} --json`));
+    assert.ok(response.content[0].text.includes(`Manual check: ${CLI} status ${workflowId} --json`));
 
     const store = createStore(temp.home);
     const source = store.readSource(workflowId);
@@ -274,7 +277,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     assert.match(delivered.message.content, /succeeded/);
     assert.match(
       delivered.message.content,
-      new RegExp(`Full result: orca-workflow result ${workflowId} --json$`),
+      new RegExp(`Full result: ${CLI.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} result ${workflowId} --json$`),
     );
 
     const statusKey = `orca-workflow:${workflowId}`;
@@ -337,7 +340,7 @@ test('intent receipt without delivered does not send and notifies once with retr
 
     assert.equal(pi.messages.length, 0);
     assert.equal(ctx.notices.length, 1);
-    assert.match(ctx.notices[0].text, new RegExp(`orca-workflow result ${workflowId} --json`));
+    assert.ok(ctx.notices[0].text.includes(`${CLI} result ${workflowId} --json`));
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
       ['intent'],
@@ -369,7 +372,7 @@ test('workflow already settled at session_start and never delivered does not sen
     assert.equal(ctx.notices.length, 1);
     assert.equal(
       ctx.notices[0].text,
-      `orca-workflow ${workflowId} settled (failed); retrieve with: orca-workflow result ${workflowId} --json`,
+      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
     );
     assert.equal(ctx.statuses.length, 0);
     assert.deepEqual(store.readDeliveryReceipts(workflowId).receipts, []);

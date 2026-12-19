@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { formatCliCommand, formatStatusCommand } from '../cli/args.js';
 import { submitWorkflow } from '../coordinator/index.js';
 import { resolveHome } from '../state/home.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
@@ -35,7 +36,7 @@ function statusKeyFor(workflowId) {
 }
 
 function settledNoticeFor(workflowId, status) {
-  return `orca-workflow ${workflowId} settled (${status}); retrieve with: orca-workflow result ${workflowId} --json`;
+  return `orca-workflow ${workflowId} settled (${status}); retrieve with: ${formatCliCommand(`result ${workflowId} --json`)}`;
 }
 
 function matchesSession(source, sessionId) {
@@ -204,7 +205,7 @@ export function createOrcaWorkflowExtension({
                 text: [
                   `Workflow ${submitted.workflowId} submitted (${submitted.status}).`,
                   'The result arrives as a message when it settles; do not poll.',
-                  `Manual check: orca-workflow status ${submitted.workflowId} --json`,
+                  `Manual check: ${formatStatusCommand(submitted.workflowId)}`,
                 ].join('\n'),
               },
             ],

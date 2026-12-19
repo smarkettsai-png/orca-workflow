@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import defaultExtension from '../extensions/orca-workflow.js';
 import { validatePlan } from '../src/plan/index.js';
 import {
@@ -116,7 +117,8 @@ test('formatResultMessage includes summary, reasons, evidence, cleanup hints, an
       line.includes('orca orchestration worker-show --dispatch ctx_1 --json'),
     ),
   );
-  assert.equal(lines[lines.length - 1], 'Full result: orca-workflow result wf-abc --json');
+  const cli = 'node "' + fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url)) + '"';
+  assert.equal(lines[lines.length - 1], 'Full result: ' + cli + ' result wf-abc --json');
 });
 
 test('deliverResult handles none, delivered, already, unconfirmed, and send failure', () => {

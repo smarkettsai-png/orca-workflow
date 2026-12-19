@@ -1,3 +1,5 @@
+import { formatCliCommand } from '../cli/args.js';
+
 const DONE_STATUSES = new Set(['accepted', 'skipped']);
 const RUNNING_STATUSES = new Set(['dispatching', 'running', 'awaiting_acceptance']);
 
@@ -82,6 +84,6 @@ export function formatResultMessage(workflowId, result) {
     }
   }
 
-  lines.push(`Full result: orca-workflow result ${workflowId} --json`);
+  lines.push(`Full result: ${formatCliCommand(`result ${workflowId} --json`)}`);
   return lines.join('\n');
 }

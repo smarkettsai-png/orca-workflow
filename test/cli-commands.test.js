@@ -8,6 +8,7 @@ import { createStore } from '../src/store/index.js';
 import { makeTempHome, snapshotRepo } from './helpers/index.js';
 
 const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
+const CLI = 'node "' + BIN_PATH + '"';
 
 function runCli(args, { cwd, env }) {
   return new Promise((resolve) => {
@@ -330,7 +331,7 @@ test('result handles settled, unsettled, --version and bad versions', async () =
         settled: false,
         status: 'waiting',
         result: null,
-        nextAction: 'orca-workflow status wf-unsettled --json',
+        nextAction: CLI + ' status wf-unsettled --json',
       },
       error: null,
     });
@@ -439,7 +440,7 @@ test('stop requires --yes, rejects terminal workflows, and appends stop request 
       data: {
         workflowId: 'wf-active',
         status: 'running',
-        nextAction: 'orca-workflow stop wf-active --yes --json',
+        nextAction: CLI + ' stop wf-active --yes --json',
       },
       error: {
         code: 'CONFIRMATION_REQUIRED',
@@ -458,7 +459,7 @@ test('stop requires --yes, rejects terminal workflows, and appends stop request 
     assert.equal(acceptedEnv.ok, true);
     assert.equal(acceptedEnv.data.workflowId, 'wf-active');
     assert.equal(acceptedEnv.data.status, 'pending');
-    assert.equal(acceptedEnv.data.nextAction, 'orca-workflow status wf-active --json');
+    assert.equal(acceptedEnv.data.nextAction, CLI + ' status wf-active --json');
     assert.match(acceptedEnv.data.requestId, /^req_/);
 
     const { requests } = store.readControlRequests('wf-active');
@@ -500,7 +501,7 @@ test('stop requires --yes, rejects terminal workflows, and appends stop request 
       assert.equal(settledEnv.error.code, 'ALREADY_SETTLED');
       assert.equal(settledEnv.data.workflowId, id);
       assert.equal(settledEnv.data.status, status);
-      assert.equal(settledEnv.data.nextAction, `orca-workflow status ${id} --json`);
+      assert.equal(settledEnv.data.nextAction, CLI + ` status ${id} --json`);
       assert.deepEqual(store.readControlRequests(id).requests, []);
     }
 
