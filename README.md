@@ -4,7 +4,7 @@
 
 - 不需安裝任何 npm 套件，只要 Node.js。
 - 主要工作者是 AGY（`antigravity`）；Copilot CLI（`copilot`）為實驗性支援。
-- 主要宿主是 Pi，有完整支援；其他環境（例如 Claude Code）透過 CLI 使用。
+- 主要宿主是 Pi，有完整支援；其他環境（例如 Claude Code）目前可以直接呼叫 CLI，專用 Skill 在 Phase 4。
 
 ## 能做到什麼
 
@@ -25,17 +25,22 @@
 | 查進度與取回 | 隨時用 CLI 查狀態、取結果；結果保留歷史版本，取回不會刪除 |
 | 取消 | `stop` 停止進行中的流程與工作者 |
 | 自動收分頁 | 流程結束後關閉協調者分頁；異常結束時保留分頁供查錯 |
-| 不限宿主 | Pi 以外的環境（例如 Claude Code）用 CLI 送出與取回 |
+| 不限宿主 | Pi 以外的環境（例如 Claude Code）可直接呼叫 CLI 送出與取回 |
 
-### 目前做不到
+### 開發進度
 
-以下功能已寫在 [SPEC.md](SPEC.md)，尚未實作：
+首版的完整範圍寫在 [SPEC.md](SPEC.md)，實作順序見 [docs/plans/execution-plan.md](docs/plans/execution-plan.md)。目前完成到 Phase 2。
 
-- 一個流程只能有 1 個步驟：還不支援多步驟、平行或依賴後彙整。
-- 只能唯讀：工作者不能改檔，要改檔請直接用 Orca 派工。
-- 沒有人工審查（`accept: "review"`）、暫停、跳過、重試。
-- Pi 裡沒有管理畫面或 `/` 指令，只有 `OrcaAgent` 工具與狀態列進度。
-- 驗收只看格式，不判斷內容對錯。
+| 階段 | 內容 | 狀態 |
+| --- | --- | --- |
+| Phase 1 | 平台可行性 | Windows 完成；Linux 待驗 |
+| Phase 2 | 單步唯讀流程、7 個 CLI 指令、`OrcaAgent`、結果送回 Pi | 完成 |
+| Phase 3 | 多步驟與平行、依賴與彙整、寫入工作與人工審查（`review`）、`pause`／`resume`／`retry`／`skip`／`inspect`、`OrcaWorkflow` 工具、`/orca-workflow` 管理畫面、人工等待、復原 | 未完成 |
+| Phase 4 | Claude Code 專用 Skill、Copilot CLI 契約測試 | 未完成 |
+
+在 Phase 3 完成前，計畫檔只接受 1 個唯讀步驟，其他設定在送出前就會被拒絕。
+
+不論哪個階段，驗收都只檢查回報格式，不判斷內容對錯。
 
 ## 需求
 
@@ -127,12 +132,12 @@ orca-workflow result <workflowId> --json
 | 欄位 | 規則 |
 | --- | --- |
 | `version` | 固定為 `1` |
-| `steps` | 非空陣列；目前只接受 1 個步驟 |
+| `steps` | 非空陣列；Phase 3 前只接受 1 個步驟 |
 | `id` | 流程內唯一，不可包含路徑分隔字元 |
 | `agent` | `antigravity` 或 `copilot` |
 | `task` | 非空字串，內容必須能獨立執行 |
-| `access` | 目前只接受 `read` |
-| `accept` | 目前只接受 `report` |
+| `access` | `read` 或 `write`；Phase 3 前只接受 `read` |
+| `accept` | `report` 或 `review`，寫入一律要 `review`；Phase 3 前只接受 `report` |
 | `requiredChecks` | 選填。列出檢查名稱，工作者回報中每一項都必須是 `passed` |
 
 計畫檔裡出現未知欄位，會被直接拒絕。
