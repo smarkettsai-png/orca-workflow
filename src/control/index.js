@@ -1,0 +1,433 @@
+import crypto from 'node:crypto';
+import {
+  TERMINAL_STATUSES,
+  statusFromSnapshot,
+} from '../cli/args.js';
+import {
+  EXIT_INPUT_ERROR,
+  EXIT_STATE_CONFLICT,
+} from '../cli/output.js';
+import { isValidWorkflowId } from '../store/index.js';
+
+export const WORKFLOW_ACTIONS = Object.freeze(['pause', 'resume', 'stop']);
+export const STEP_ACTIONS = Object.freeze(['accept', 'reject', 'reply', 'skip', 'retry']);
+export const CONTROL_ACTIONS = Object.freeze([...WORKFLOW_ACTIONS, ...STEP_ACTIONS]);
+
+const WORKFLOW_ACTION_SET = new Set(WORKFLOW_ACTIONS);
+const STEP_ACTION_SET = new Set(STEP_ACTIONS);
+const CONTROL_ACTION_SET = new Set(CONTROL_ACTIONS);
+
+const SKIPPABLE_STEP_STATUSES = new Set([
+  'pending',
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+  'failed',
+]);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function createControlError(code, exitCode, message, details = {}) {
+  const error = new Error(message);
+  error.name = 'ControlError';
+  error.code = code;
+  error.exitCode = exitCode;
+  error.details = details;
+  return error;
+}
+
+function getRawStepEntry(snapshot, stepId) {
+  if (!isPlainObject(snapshot?.steps)) {
+    return null;
+  }
+  if (!Object.hasOwn(snapshot.steps, stepId)) {
+    return null;
+  }
+  const entry = snapshot.steps[stepId];
+  return isPlainObject(entry) ? entry : null;
+}
+
+function getStepStatus(snapshot, stepId) {
+  const entry = getRawStepEntry(snapshot, stepId);
+  if (entry && typeof entry.status === 'string' && entry.status.length > 0) {
+    return entry.status;
+  }
+  return 'pending';
+}
+
+function normalizeStepEntry(rawStep) {
+  if (rawStep === null) {
+    return null;
+  }
+  return {
+    ...rawStep,
+    status: typeof rawStep.status === 'string' && rawStep.status.length > 0 ? rawStep.status : 'pending',
+    attempt:
+      typeof rawStep.attempt === 'number' && Number.isInteger(rawStep.attempt) && rawStep.attempt >= 0
+        ? rawStep.attempt
+        : 0,
+    dispatchId: rawStep.dispatchId ?? null,
+    taskId: rawStep.taskId ?? null,
+    reason: rawStep.reason ?? null,
+    verdict: rawStep.verdict ?? null,
+    summary: rawStep.summary ?? null,
+    evidence: Array.isArray(rawStep.evidence) ? [...rawStep.evidence] : [],
+    specFile: rawStep.specFile ?? null,
+  };
+}
+
+function ensureWorkflowExists(store, workflowId) {
+  if (!store || typeof store.listWorkflows !== 'function') {
+    throw createControlError('INVALID_ARGUMENT', EXIT_INPUT_ERROR, 'A valid store is required.');
+  }
+  if (!isValidWorkflowId(workflowId)) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      `Invalid workflowId: ${workflowId}`,
+      { workflowId },
+    );
+  }
+  const exists = store.listWorkflows().some((entry) => entry.workflowId === workflowId);
+  if (!exists) {
+    throw createControlError(
+      'NOT_FOUND',
+      EXIT_INPUT_ERROR,
+      `Workflow "${workflowId}" was not found.`,
+      { workflowId },
+    );
+  }
+}
+
+function findPlanStep(store, workflowId, stepId) {
+  const plan = store.readPlan(workflowId);
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  const stepDef = steps.find((entry) => isPlainObject(entry) && entry.id === stepId) ?? null;
+  if (stepDef === null) {
+    throw createControlError(
+      'NOT_FOUND',
+      EXIT_INPUT_ERROR,
+      `Step "${stepId}" was not found in workflow "${workflowId}".`,
+      { workflowId, stepId },
+    );
+  }
+  return { plan, stepDef };
+}
+
+export function availableActions(snapshot, stepId = null) {
+  const workflowStatus = statusFromSnapshot(snapshot);
+  const settled = TERMINAL_STATUSES.has(workflowStatus);
+
+  if (stepId === null || stepId === undefined) {
+    if (settled) {
+      return [];
+    }
+    const paused =
+      workflowStatus === 'paused' ||
+      ((workflowStatus === 'running' || workflowStatus === 'waiting') && snapshot?.paused === true);
+    if (paused) {
+      return ['resume', 'stop'];
+    }
+    if (workflowStatus === 'running' || workflowStatus === 'waiting') {
+      return ['pause', 'stop'];
+    }
+    return ['stop'];
+  }
+
+  const stepStatus = getStepStatus(snapshot, stepId);
+  if (settled) {
+    return stepStatus === 'failed' ? ['retry'] : [];
+  }
+
+  const actions = [];
+  if (stepStatus === 'awaiting_acceptance') {
+    actions.push('accept', 'reject');
+  }
+  if (stepStatus === 'waiting_human') {
+    actions.push('reply');
+  }
+  if (SKIPPABLE_STEP_STATUSES.has(stepStatus)) {
+    actions.push('skip');
+  }
+  if (stepStatus === 'failed') {
+    actions.push('retry');
+  }
+  return actions;
+}
+
+export function affectedDownstream(plan, stepId) {
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  const dependents = new Map();
+  const fallbackOrder = [];
+
+  for (const step of steps) {
+    if (!isPlainObject(step) || typeof step.id !== 'string') {
+      continue;
+    }
+    fallbackOrder.push(step.id);
+    if (!dependents.has(step.id)) {
+      dependents.set(step.id, []);
+    }
+  }
+
+  for (const step of steps) {
+    if (!isPlainObject(step) || typeof step.id !== 'string' || !Array.isArray(step.dependsOn)) {
+      continue;
+    }
+    for (const depId of step.dependsOn) {
+      if (!dependents.has(depId)) {
+        dependents.set(depId, []);
+      }
+      dependents.get(depId).push(step.id);
+    }
+  }
+
+  const visited = new Set([stepId]);
+  const queue = [stepId];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const nextId of dependents.get(current) ?? []) {
+      if (!visited.has(nextId)) {
+        visited.add(nextId);
+        queue.push(nextId);
+      }
+    }
+  }
+  visited.delete(stepId);
+
+  const orderedIds = Array.isArray(plan?.order) ? plan.order : fallbackOrder;
+  const affected = [];
+  const seen = new Set();
+  for (const id of orderedIds) {
+    if (visited.has(id) && !seen.has(id)) {
+      seen.add(id);
+      affected.push(id);
+    }
+  }
+  for (const id of visited) {
+    if (!seen.has(id)) {
+      affected.push(id);
+    }
+  }
+  return affected;
+}
+
+function normalizeControlParams(action, params) {
+  if (params === undefined || params === null) {
+    if (action === 'reject') {
+      throw createControlError(
+        'INVALID_ARGUMENT',
+        EXIT_INPUT_ERROR,
+        'Action "reject" requires a non-empty params.reason string.',
+      );
+    }
+    if (action === 'reply') {
+      throw createControlError(
+        'INVALID_ARGUMENT',
+        EXIT_INPUT_ERROR,
+        'Action "reply" requires a non-empty params.text string.',
+      );
+    }
+    return {};
+  }
+
+  if (!isPlainObject(params)) {
+    throw createControlError('INVALID_ARGUMENT', EXIT_INPUT_ERROR, 'Control params must be an object.');
+  }
+
+  if (action === 'reject') {
+    if (typeof params.reason !== 'string' || params.reason.trim().length === 0) {
+      throw createControlError(
+        'INVALID_ARGUMENT',
+        EXIT_INPUT_ERROR,
+        'Action "reject" requires a non-empty params.reason string.',
+      );
+    }
+    return { reason: params.reason };
+  }
+
+  if (action === 'reply') {
+    if (typeof params.text !== 'string' || params.text.trim().length === 0) {
+      throw createControlError(
+        'INVALID_ARGUMENT',
+        EXIT_INPUT_ERROR,
+        'Action "reply" requires a non-empty params.text string.',
+      );
+    }
+    return { text: params.text };
+  }
+
+  return {};
+}
+
+export function submitControl({ store, workflowId, action, stepId = null, params = {} }) {
+  if (typeof action !== 'string' || !CONTROL_ACTION_SET.has(action)) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      `Unknown control action: ${String(action)}`,
+      { workflowId, action },
+    );
+  }
+
+  if (WORKFLOW_ACTION_SET.has(action) && stepId !== null && stepId !== undefined) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      `Workflow action "${action}" does not accept a stepId.`,
+      { workflowId, action, stepId },
+    );
+  }
+
+  if (STEP_ACTION_SET.has(action) && (typeof stepId !== 'string' || stepId.trim().length === 0)) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      `Step action "${action}" requires a non-empty stepId.`,
+      { workflowId, action },
+    );
+  }
+
+  const normalizedStepId = WORKFLOW_ACTION_SET.has(action) ? null : stepId;
+
+  ensureWorkflowExists(store, workflowId);
+
+  if (normalizedStepId !== null) {
+    findPlanStep(store, workflowId, normalizedStepId);
+  }
+
+  const snapshot = store.readSnapshot(workflowId);
+  const workflowStatus = statusFromSnapshot(snapshot);
+  const allowed = availableActions(snapshot, normalizedStepId);
+
+  if (!allowed.includes(action)) {
+    if (TERMINAL_STATUSES.has(workflowStatus)) {
+      const message =
+        normalizedStepId === null
+          ? `Workflow "${workflowId}" is already settled with status "${workflowStatus}".`
+          : `Workflow "${workflowId}" is already settled with status "${workflowStatus}"; action "${action}" is not allowed on step "${normalizedStepId}".`;
+      throw createControlError('ALREADY_SETTLED', EXIT_STATE_CONFLICT, message, {
+        workflowId,
+        stepId: normalizedStepId,
+        status: workflowStatus,
+        action,
+      });
+    }
+
+    const target =
+      normalizedStepId === null
+        ? `workflow "${workflowId}" in status "${workflowStatus}"`
+        : `step "${normalizedStepId}" in status "${getStepStatus(snapshot, normalizedStepId)}" (workflow "${workflowStatus}")`;
+    throw createControlError(
+      'ACTION_NOT_AVAILABLE',
+      EXIT_STATE_CONFLICT,
+      `Action "${action}" is not available for ${target}.`,
+      {
+        workflowId,
+        stepId: normalizedStepId,
+        status: workflowStatus,
+        stepStatus: normalizedStepId === null ? null : getStepStatus(snapshot, normalizedStepId),
+        action,
+        availableActions: allowed,
+      },
+    );
+  }
+
+  const normalizedParams = normalizeControlParams(action, params);
+  const expectedAttempt =
+    normalizedStepId === null
+      ? null
+      : (normalizeStepEntry(getRawStepEntry(snapshot, normalizedStepId))?.attempt ?? 0);
+  const snapshotSeq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : 0;
+  const requestId = `req_${crypto.randomUUID()}`;
+
+  store.appendControlRequest(workflowId, {
+    requestId,
+    action,
+    stepId: normalizedStepId,
+    expectedAttempt,
+    snapshotSeq,
+    params: normalizedParams,
+  });
+
+  return {
+    requestId,
+    snapshotSeq,
+    expectedAttempt,
+  };
+}
+
+export function outcomeFromReceipt(receipt) {
+  if (receipt && (receipt.outcome === 'applied' || receipt.outcome === 'rejected')) {
+    return {
+      state: receipt.outcome,
+      reason: receipt.reason ?? null,
+    };
+  }
+  return {
+    state: 'pending',
+    reason: null,
+  };
+}
+
+export function controlOutcome({ store, workflowId, requestId }) {
+  if (typeof requestId !== 'string' || requestId.trim().length === 0) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      'controlOutcome requires a non-empty requestId.',
+      { workflowId, requestId },
+    );
+  }
+
+  ensureWorkflowExists(store, workflowId);
+
+  const { receipts } = store.readControlReceipts(workflowId);
+  let matched = null;
+  for (const receipt of receipts) {
+    if (receipt && receipt.requestId === requestId) {
+      matched = receipt;
+    }
+  }
+  return outcomeFromReceipt(matched);
+}
+
+export function describeStep({ store, workflowId, stepId }) {
+  if (typeof stepId !== 'string' || stepId.trim().length === 0) {
+    throw createControlError(
+      'INVALID_ARGUMENT',
+      EXIT_INPUT_ERROR,
+      'describeStep requires a non-empty stepId.',
+      { workflowId, stepId },
+    );
+  }
+
+  ensureWorkflowExists(store, workflowId);
+  const { stepDef } = findPlanStep(store, workflowId, stepId);
+  const snapshot = store.readSnapshot(workflowId);
+  const normalizedStep = normalizeStepEntry(getRawStepEntry(snapshot, stepId));
+  const latestResult = store.readLatestResult(workflowId);
+  const resultEntry =
+    isPlainObject(latestResult?.steps) && Object.hasOwn(latestResult.steps, stepId)
+      ? latestResult.steps[stepId]
+      : null;
+
+  return {
+    workflowId,
+    workflowStatus: statusFromSnapshot(snapshot),
+    id: stepDef.id,
+    agent: stepDef.agent,
+    access: stepDef.access,
+    accept: stepDef.accept,
+    dependsOn: Array.isArray(stepDef.dependsOn) ? [...stepDef.dependsOn] : [],
+    paths: Array.isArray(stepDef.paths) ? [...stepDef.paths] : [],
+    task: stepDef.task,
+    snapshot: normalizedStep,
+    result: resultEntry,
+    specFile: normalizedStep?.specFile ?? null,
+    availableActions: availableActions(snapshot, stepId),
+  };
+}

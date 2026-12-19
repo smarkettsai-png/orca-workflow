@@ -1,3 +1,4 @@
+import { outcomeFromReceipt } from '../../control/index.js';
 import {
   checkExistingWorkflow,
   failInvalidArgument,
@@ -41,11 +42,13 @@ function buildControls(requests, receipts) {
 
   return requests.map((request) => {
     const receipt = receiptByRequestId.get(request.requestId) ?? null;
+    const { state, reason } = outcomeFromReceipt(receipt);
     return {
       requestId: request.requestId,
       action: request.action,
-      outcome: receipt ? receipt.outcome : null,
-      reason: receipt ? (receipt.reason ?? null) : null,
+      stepId: request.stepId ?? null,
+      state,
+      reason,
     };
   });
 }

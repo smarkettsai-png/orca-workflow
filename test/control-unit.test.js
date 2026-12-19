@@ -1,0 +1,441 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  affectedDownstream,
+  availableActions,
+  controlOutcome,
+  describeStep,
+  submitControl,
+} from '../src/control/index.js';
+import { createStore } from '../src/store/index.js';
+import { makeTempHome, snapshotRepo } from './helpers/index.js';
+
+const WORKFLOW_STATUSES = [
+  'starting',
+  'running',
+  'waiting',
+  'paused',
+  'stopping',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'unknown',
+];
+
+const STEP_STATUSES = [
+  'pending',
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+  'accepted',
+  'failed',
+  'skipped',
+  'cancelled',
+];
+
+const EXPECTED_WORKFLOW_ACTIONS = {
+  starting: ['stop'],
+  running: ['pause', 'stop'],
+  waiting: ['pause', 'stop'],
+  paused: ['resume', 'stop'],
+  stopping: ['stop'],
+  succeeded: [],
+  failed: [],
+  cancelled: [],
+  unknown: ['stop'],
+};
+
+const EXPECTED_ACTIVE_STEP_ACTIONS = {
+  pending: ['skip'],
+  dispatching: ['skip'],
+  running: ['skip'],
+  waiting_human: ['reply', 'skip'],
+  awaiting_acceptance: ['accept', 'reject', 'skip'],
+  accepted: [],
+  failed: ['skip', 'retry'],
+  skipped: [],
+  cancelled: [],
+};
+
+const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled']);
+
+function makeDagPlan() {
+  return {
+    version: 1,
+    maxParallel: 2,
+    order: ['a', 'b', 'c', 'd'],
+    steps: [
+      {
+        id: 'a',
+        agent: 'antigravity',
+        task: 'Read repo A',
+        access: 'read',
+        accept: 'report',
+        dependsOn: [],
+        paths: [],
+      },
+      {
+        id: 'b',
+        agent: 'antigravity',
+        task: 'Read repo B',
+        access: 'read',
+        accept: 'review',
+        dependsOn: ['a'],
+        paths: ['src/a.js'],
+      },
+      {
+        id: 'c',
+        agent: 'copilot',
+        task: 'Edit file C',
+        access: 'write',
+        accept: 'review',
+        dependsOn: ['b'],
+        paths: ['src/c.js'],
+      },
+      {
+        id: 'd',
+        agent: 'antigravity',
+        task: 'Independent step',
+        access: 'read',
+        accept: 'report',
+        dependsOn: [],
+        paths: [],
+      },
+    ],
+  };
+}
+
+test('availableActions covers every workflow status and step status', () => {
+  assert.deepEqual(availableActions(null), ['stop']);
+  assert.deepEqual(availableActions(null, 'a'), ['skip']);
+
+  for (const wfStatus of WORKFLOW_STATUSES) {
+    const wfSnapshot = { status: wfStatus, steps: {} };
+    assert.deepEqual(
+      availableActions(wfSnapshot, null),
+      EXPECTED_WORKFLOW_ACTIONS[wfStatus],
+      `workflow status ${wfStatus}`,
+    );
+    assert.deepEqual(
+      availableActions(wfSnapshot),
+      EXPECTED_WORKFLOW_ACTIONS[wfStatus],
+      `workflow status ${wfStatus} with omitted stepId`,
+    );
+
+    for (const stepStatus of STEP_STATUSES) {
+      const snapshot = {
+        status: wfStatus,
+        steps: {
+          s1: { status: stepStatus, attempt: 1 },
+        },
+      };
+      const expected = SETTLED_STATUSES.has(wfStatus)
+        ? (stepStatus === 'failed' ? ['retry'] : [])
+        : EXPECTED_ACTIVE_STEP_ACTIONS[stepStatus];
+      assert.deepEqual(
+        availableActions(snapshot, 's1'),
+        expected,
+        `workflow=${wfStatus} step=${stepStatus}`,
+      );
+    }
+
+    const expectedMissingStep = SETTLED_STATUSES.has(wfStatus) ? [] : ['skip'];
+    assert.deepEqual(
+      availableActions(wfSnapshot, 'missing-step'),
+      expectedMissingStep,
+      `workflow=${wfStatus} missing step`,
+    );
+  }
+
+  assert.deepEqual(availableActions({ status: 'running', paused: true }, null), ['resume', 'stop']);
+  assert.deepEqual(availableActions({ status: 'waiting', paused: true }, null), ['resume', 'stop']);
+  assert.deepEqual(availableActions({ status: 'stopping', paused: true }, null), ['stop']);
+  assert.deepEqual(availableActions({ status: 'succeeded', paused: true }, null), []);
+});
+
+test('affectedDownstream returns transitive dependents in plan order without self', () => {
+  const plan = makeDagPlan();
+  assert.deepEqual(affectedDownstream(plan, 'a'), ['b', 'c']);
+  assert.deepEqual(affectedDownstream(plan, 'b'), ['c']);
+  assert.deepEqual(affectedDownstream(plan, 'c'), []);
+  assert.deepEqual(affectedDownstream(plan, 'd'), []);
+
+  const diamond = {
+    order: ['root', 'left', 'right', 'join'],
+    steps: [
+      { id: 'root', dependsOn: [] },
+      { id: 'left', dependsOn: ['root'] },
+      { id: 'right', dependsOn: ['root'] },
+      { id: 'join', dependsOn: ['left', 'right'] },
+    ],
+  };
+  assert.deepEqual(affectedDownstream(diamond, 'root'), ['left', 'right', 'join']);
+});
+
+test('submitControl validates inputs, writes requests with exact fields and params', () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    store.initWorkflow('wf-ctl', { plan: makeDagPlan(), source: { submittedBy: 'test' } });
+    store.appendEvent('wf-ctl', { type: 'started', payload: null });
+    store.appendEvent('wf-ctl', { type: 'step_waiting', payload: null });
+    store.writeSnapshot('wf-ctl', {
+      status: 'waiting',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      paused: false,
+      steps: {
+        a: { status: 'waiting_human', attempt: 2, dispatchId: 'ctx-a', taskId: 'task-a' },
+        b: { status: 'awaiting_acceptance', attempt: 3, dispatchId: 'ctx-b', taskId: 'task-b' },
+        c: { status: 'failed', attempt: 4, dispatchId: 'ctx-c', taskId: 'task-c' },
+        d: { status: 'accepted', attempt: 1, dispatchId: 'ctx-d', taskId: 'task-d' },
+      },
+    });
+
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'bogus' }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'BAD!', action: 'pause' }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-missing', action: 'pause' }),
+      (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause', stepId: 'a' }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: null }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'nope' }),
+      (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'resume' }),
+      (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'd' }),
+      (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'reject', stepId: 'b', params: {} }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'reply', stepId: 'a', params: { text: '   ' } }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+
+    assert.deepEqual(store.readControlRequests('wf-ctl').requests, []);
+
+    const replyText = '中文回覆 "引號" \'單引號\'\n第二行內容';
+    const replyRes = submitControl({
+      store,
+      workflowId: 'wf-ctl',
+      action: 'reply',
+      stepId: 'a',
+      params: { text: replyText },
+    });
+    assert.match(replyRes.requestId, /^req_/);
+    assert.equal(replyRes.snapshotSeq, 2);
+    assert.equal(replyRes.expectedAttempt, 2);
+
+    const rejectReason = '缺少驗證\n請補充 "evidence"';
+    const rejectRes = submitControl({
+      store,
+      workflowId: 'wf-ctl',
+      action: 'reject',
+      stepId: 'b',
+      params: { reason: rejectReason },
+    });
+    assert.equal(rejectRes.expectedAttempt, 3);
+
+    const pauseRes = submitControl({ store, workflowId: 'wf-ctl', action: 'pause' });
+    assert.equal(pauseRes.expectedAttempt, null);
+
+    const { requests } = store.readControlRequests('wf-ctl');
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[0].params, { text: replyText });
+    assert.equal(requests[0].stepId, 'a');
+    assert.equal(requests[0].expectedAttempt, 2);
+    assert.deepEqual(requests[1].params, { reason: rejectReason });
+    assert.equal(requests[1].stepId, 'b');
+    assert.equal(requests[1].expectedAttempt, 3);
+    assert.deepEqual(requests[2].params, {});
+    assert.equal(requests[2].stepId, null);
+    assert.equal(requests[2].expectedAttempt, null);
+
+    store.writeSnapshot('wf-ctl', {
+      status: 'failed',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      paused: false,
+      steps: {
+        c: { status: 'failed', attempt: 4, dispatchId: 'ctx-c', taskId: 'task-c' },
+        d: { status: 'accepted', attempt: 1, dispatchId: 'ctx-d', taskId: 'task-d' },
+      },
+    });
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'stop' }),
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c' }),
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+    );
+    const retryRes = submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' });
+    assert.equal(retryRes.expectedAttempt, 4);
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('controlOutcome reports pending, applied and rejected states', () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    store.initWorkflow('wf-out', { plan: makeDagPlan(), source: { submittedBy: 'test' } });
+    store.writeSnapshot('wf-out', {
+      status: 'running',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      steps: {},
+    });
+
+    const submitted = submitControl({ store, workflowId: 'wf-out', action: 'pause' });
+    assert.deepEqual(
+      controlOutcome({ store, workflowId: 'wf-out', requestId: submitted.requestId }),
+      { state: 'pending', reason: null },
+    );
+
+    store.appendControlReceipt('wf-out', {
+      requestId: submitted.requestId,
+      action: 'pause',
+      outcome: 'applied',
+      reason: 'paused now',
+    });
+    assert.deepEqual(
+      controlOutcome({ store, workflowId: 'wf-out', requestId: submitted.requestId }),
+      { state: 'applied', reason: 'paused now' },
+    );
+
+    store.appendControlReceipt('wf-out', {
+      requestId: 'req_rej',
+      action: 'skip',
+      outcome: 'rejected',
+      reason: 'stale attempt',
+    });
+    assert.deepEqual(
+      controlOutcome({ store, workflowId: 'wf-out', requestId: 'req_rej' }),
+      { state: 'rejected', reason: 'stale attempt' },
+    );
+
+    assert.throws(
+      () => controlOutcome({ store, workflowId: 'wf-out', requestId: '' }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => controlOutcome({ store, workflowId: 'wf-none', requestId: 'req_1' }),
+      (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
+    );
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('describeStep handles full snapshot, legacy snapshot fields and missing result', () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    store.initWorkflow('wf-desc', { plan: makeDagPlan(), source: { submittedBy: 'test' } });
+    store.writeSnapshot('wf-desc', {
+      status: 'waiting',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      steps: {
+        a: {
+          status: 'accepted',
+          attempt: 1,
+          dispatchId: 'ctx-a',
+          taskId: 'task-a',
+          reason: null,
+        },
+        b: {
+          status: 'awaiting_acceptance',
+          attempt: 2,
+          dispatchId: 'ctx-b',
+          taskId: 'task-b',
+          reason: null,
+          verdict: 'review_required',
+          summary: 'Checked module B',
+          evidence: ['src/a.js:10'],
+          specFile: 'C:/tmp/specs/b.md',
+        },
+      },
+    });
+    store.writeResult('wf-desc', {
+      status: 'failed',
+      steps: {
+        a: { status: 'accepted', verdict: 'passed', summary: 'done' },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+
+    const legacy = describeStep({ store, workflowId: 'wf-desc', stepId: 'a' });
+    assert.equal(legacy.id, 'a');
+    assert.equal(legacy.agent, 'antigravity');
+    assert.equal(legacy.access, 'read');
+    assert.equal(legacy.accept, 'report');
+    assert.deepEqual(legacy.dependsOn, []);
+    assert.deepEqual(legacy.paths, []);
+    assert.equal(legacy.task, 'Read repo A');
+    assert.equal(legacy.specFile, null);
+    assert.equal(legacy.snapshot.verdict, null);
+    assert.equal(legacy.snapshot.summary, null);
+    assert.deepEqual(legacy.snapshot.evidence, []);
+    assert.equal(legacy.snapshot.specFile, null);
+    assert.deepEqual(legacy.result, { status: 'accepted', verdict: 'passed', summary: 'done' });
+    assert.deepEqual(legacy.availableActions, []);
+
+    const full = describeStep({ store, workflowId: 'wf-desc', stepId: 'b' });
+    assert.equal(full.id, 'b');
+    assert.equal(full.specFile, 'C:/tmp/specs/b.md');
+    assert.deepEqual(full.dependsOn, ['a']);
+    assert.deepEqual(full.paths, ['src/a.js']);
+    assert.equal(full.result, null);
+    assert.deepEqual(full.availableActions, ['accept', 'reject', 'skip']);
+
+    const unstarted = describeStep({ store, workflowId: 'wf-desc', stepId: 'c' });
+    assert.equal(unstarted.id, 'c');
+    assert.equal(unstarted.snapshot, null);
+    assert.equal(unstarted.specFile, null);
+    assert.equal(unstarted.result, null);
+    assert.deepEqual(unstarted.availableActions, ['skip']);
+
+    assert.throws(
+      () => describeStep({ store, workflowId: 'wf-desc', stepId: 'unknown' }),
+      (err) => err.code === 'NOT_FOUND' && err.exitCode === 2,
+    );
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
