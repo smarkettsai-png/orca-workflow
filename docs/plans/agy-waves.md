@@ -40,5 +40,33 @@ Orca `new-child` worktree 實作，主代理跑 gate、審查、提交並合併�
 4. **W3 Pi 體驗**：依賴 W2。之後的 DAG 控制、復原與其他宿主依 `execution-plan.md`
    Phase 3、4 再切。
 
+## Phase 3 分波
+
+W0–W3 完成 Phase 2。Phase 3 依 `execution-plan.md` Implementation Order 第 3 項，
+先做 DAG、依賴輸入與 `review`，再做控制、等待、重試、復原，最後接 Pi。
+單元刻意切大，每波兩個並行單元，各自在 `new-child` worktree 實作。
+
+| 單元 | 內容 | 擁有的檔案 | 依賴 |
+|---|---|---|---|
+| W4-A | 協調者跑完整 DAG：並行上限、依賴輸入、寫入步驟、`review`、流程內寫入衝突序列化；協調者處理 `stop`、`pause`、`resume`、`accept`、`reject`、`skip` | `src/coordinator/`、`src/scheduler/`、`src/accept/`、`src/plan/`、`src/store/` 與其測試 | W3 |
+| W4-B | 共用控制介面 `src/control/`；CLI 補齊 `pause`、`resume`、`retry`、`skip`、`inspect`，`stop` 改用共用介面 | `src/control/`、`src/cli/`、`bin/orca-workflow.js` 與其測試 | W3 |
+| W5-A | 重試（新嘗試、新結果版本）、協調者中斷後的接管與重播、意圖無收據的核對、回覆 `question`、停滯診斷、視窗保留與釋放、跨流程寫入互斥 | `src/coordinator/`、`src/orca/`、`src/store/` 與其測試；CLI 只改 `resume`、`retry` | W4-A、W4-B |
+| W5-B | `OrcaWorkflow` 工具、`/orca-workflow` 管理畫面與按鍵、多步驟進度、通用 Skill | `src/pi/`、`extensions/`、`skills/orca-workflow/`、`package.json` 的 `pi` 欄位 | W4-A、W4-B |
+
+DWF 路由由主代理更新；P01–P11 的兩平台實機驗收由使用者執行。
+
+### W4 共用契約
+
+- 步驟狀態沿用 `src/scheduler/schedule.js` 的 `STEP_STATUSES`。流程狀態為
+  `starting`、`running`、`waiting`、`paused`、`stopping`、`succeeded`、`failed`、`cancelled`、`unknown`。
+- 快照：`{ status, runId, coordinatorTerminal, paused, steps: { <id>: { status, attempt, dispatchId, taskId, reason, verdict, summary, evidence, specFile } } }`，
+  `lastSeq` 由 store 寫入。
+- 控制要求：`{ requestId, action, stepId, expectedAttempt, snapshotSeq, params }`。
+  `action` 為 `stop`、`pause`、`resume`、`retry`、`skip`、`accept`、`reject`、`reply`；
+  流程層操作的 `stepId` 與 `expectedAttempt` 為 `null`；`reject` 的 `params.reason`、`reply` 的 `params.text` 必填。
+- 控制回條：`{ requestId, action, outcome: 'applied' | 'rejected', reason }`。
+  `expectedAttempt` 不等於目前嘗試時回 `rejected`，理由為 `stale attempt`。
+  W4 的協調者對 `retry`、`reply` 回 `rejected`，理由為 `not supported yet`，W5-A 補上。
+
 真實 Orca、AGY 與 Pi 的 P01–P11 實機驗證由使用者執行，不交給工作者。
 Linux 上的 AGY 執行檔名稱待查，Phase 1 的 Linux 部分暫緩。
