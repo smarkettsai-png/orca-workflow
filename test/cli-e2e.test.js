@@ -83,6 +83,11 @@ function buildScenarioRules({ coordinatorHandle, runId, dispatchId, taskId, repo
       exitCode: 0,
     },
     {
+      match: ['terminal', 'close'],
+      stdout: { ok: true, result: {} },
+      exitCode: 0,
+    },
+    {
       match: ['orchestration', 'run-create'],
       stdout: { ok: true, result: { runId, objective: 'orca-workflow' } },
       exitCode: 0,
@@ -235,7 +240,15 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
 
     await waitForOwnershipRelease(temp.home, workflowId);
 
-    const callNames = fake.readCalls().map((call) => call.argv.slice(0, 2).join(' '));
+    const closeDeadline = Date.now() + 5000;
+    while (
+      !fake.readCalls().some((call) => call.argv[1] === 'close') &&
+      Date.now() < closeDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const calls = fake.readCalls();
+    const callNames = calls.map((call) => call.argv.slice(0, 2).join(' '));
     assert.deepEqual(callNames, [
       'agent installed',
       'terminal create',
@@ -244,6 +257,17 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
       'orchestration worker-start',
       'orchestration check',
       'orchestration check',
+      'terminal close',
+    ]);
+    assert.deepEqual(calls.at(-1).argv, [
+      'terminal',
+      'close',
+      '--environment',
+      'local',
+      '--terminal',
+      'term_coord_e2e_ok',
+      '--tab',
+      '--json',
     ]);
     assert.deepEqual(snapshotRepo(), before);
   } finally {

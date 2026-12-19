@@ -134,6 +134,7 @@ test('client exposes only verified methods and omits unverified commands', () =>
       'runCreate',
       'runCurrent',
       'terminalCreate',
+      'terminalClose',
       'workerStop',
     ]) {
       assert.equal(typeof client[expected], 'function');

@@ -722,5 +722,24 @@ export function createOrcaClient(options = {}) {
       const result = parseJsonResult(res, 'worker-stop');
       return parseWorkerStop(result, res);
     },
+
+    async terminalClose(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('terminalClose params must be an object.');
+      }
+      const terminal = requireIdentifier(params.terminal, 'terminal');
+
+      const res = await exec([
+        'terminal',
+        'close',
+        '--environment',
+        'local',
+        '--terminal',
+        terminal,
+        '--tab',
+        '--json',
+      ]);
+      parseJsonResult(res, 'terminal close');
+    },
   };
 }

@@ -191,6 +191,11 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
         stdout: { ok: true, result: { messages: [doneMessage()] } },
         exitCode: 0,
       },
+      {
+        match: ['terminal', 'close'],
+        stdout: { ok: true, result: {} },
+        exitCode: 0,
+      },
     ],
     { env: submitterEnv },
   );
@@ -231,6 +236,13 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
     assert.ok(eventTypes.indexOf('dispatched') < eventTypes.indexOf('message'));
     assert.ok(eventTypes.indexOf('message') < settledIdx);
 
+    const closeDeadline = Date.now() + 5000;
+    while (
+      !fake.readCalls().some((c) => c.argv[1] === 'close') &&
+      Date.now() < closeDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     const calls = fake.readCalls().map((c) => c.argv);
     const names = calls.map((argv) => argv.slice(0, 2).join(' '));
     assert.deepEqual(names, [
@@ -240,7 +252,9 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
       'orchestration run-current',
       'orchestration worker-start',
       'orchestration check',
+      'terminal close',
     ]);
+    assert.equal(getArgValue(calls[6], '--terminal'), 'term_coord_1');
 
     const startArgv = calls[4];
     const checkArgv = calls[5];
