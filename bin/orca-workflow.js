@@ -48,9 +48,9 @@ const USAGE_LINES = [
   'orca-workflow pause <workflowId> --yes [--json]',
   'orca-workflow resume <workflowId> --yes [--json]',
   'orca-workflow retry <workflowId> <stepId> --yes [--json]',
-  'orca-workflow skip <workflowId> <stepId> --yes [--json]',
+  'orca-workflow skip <workflowId> <stepId> [--attempt <n>] --yes [--json]',
   'orca-workflow inspect <workflowId> <stepId> [--json]',
-  'orca-workflow inspect <workflowId> <stepId> (--accept | --reject <reason> | --reply <text>) --yes [--json]',
+  'orca-workflow inspect <workflowId> <stepId> (--accept | --reject <reason> | --reply <text>) [--attempt <n>] --yes [--json]',
   'orca-workflow stop <workflowId> --yes [--json]',
 ];
 

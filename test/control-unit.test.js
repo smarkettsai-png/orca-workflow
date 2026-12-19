@@ -43,7 +43,7 @@ const EXPECTED_WORKFLOW_ACTIONS = {
   succeeded: [],
   failed: [],
   cancelled: [],
-  unknown: ['stop'],
+  unknown: [],
 };
 
 const EXPECTED_ACTIVE_STEP_ACTIONS = {
@@ -53,12 +53,12 @@ const EXPECTED_ACTIVE_STEP_ACTIONS = {
   waiting_human: ['reply', 'skip'],
   awaiting_acceptance: ['accept', 'reject', 'skip'],
   accepted: [],
-  failed: ['skip', 'retry'],
+  failed: ['skip'],
   skipped: [],
   cancelled: [],
 };
 
-const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled']);
+const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
 function makeDagPlan() {
   return {
@@ -126,12 +126,14 @@ test('availableActions covers every workflow status and step status', () => {
     for (const stepStatus of STEP_STATUSES) {
       const snapshot = {
         status: wfStatus,
+        paused: wfStatus === 'paused',
+        lastSeq: 1,
         steps: {
           s1: { status: stepStatus, attempt: 1 },
         },
       };
       const expected = SETTLED_STATUSES.has(wfStatus)
-        ? (stepStatus === 'failed' ? ['retry'] : [])
+        ? []
         : EXPECTED_ACTIVE_STEP_ACTIONS[stepStatus];
       assert.deepEqual(
         availableActions(snapshot, 's1'),
@@ -262,8 +264,30 @@ test('submitControl validates inputs, writes requests with exact fields and para
     const pauseRes = submitControl({ store, workflowId: 'wf-ctl', action: 'pause' });
     assert.equal(pauseRes.expectedAttempt, null);
 
+    const overrideRes = submitControl({
+      store,
+      workflowId: 'wf-ctl',
+      action: 'skip',
+      stepId: 'c',
+      expectedAttempt: 1,
+    });
+    assert.equal(overrideRes.expectedAttempt, 1);
+
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c', expectedAttempt: -1 }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause', expectedAttempt: 0 }),
+      (err) => err.code === 'INVALID_ARGUMENT' && err.exitCode === 2,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
+      (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
+    );
+
     const { requests } = store.readControlRequests('wf-ctl');
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 4);
     assert.deepEqual(requests[0].params, { text: replyText });
     assert.equal(requests[0].stepId, 'a');
     assert.equal(requests[0].expectedAttempt, 2);
@@ -273,6 +297,9 @@ test('submitControl validates inputs, writes requests with exact fields and para
     assert.deepEqual(requests[2].params, {});
     assert.equal(requests[2].stepId, null);
     assert.equal(requests[2].expectedAttempt, null);
+    assert.equal(requests[3].action, 'skip');
+    assert.equal(requests[3].stepId, 'c');
+    assert.equal(requests[3].expectedAttempt, 1);
 
     store.writeSnapshot('wf-ctl', {
       status: 'failed',
@@ -292,8 +319,33 @@ test('submitControl validates inputs, writes requests with exact fields and para
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c' }),
       (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
     );
-    const retryRes = submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' });
-    assert.equal(retryRes.expectedAttempt, 4);
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
+      (err) => err.code === 'ACTION_NOT_AVAILABLE' && err.exitCode === 4,
+    );
+
+    store.writeSnapshot('wf-ctl', {
+      status: 'unknown',
+      runId: 'run-1',
+      coordinatorTerminal: 'term-1',
+      paused: false,
+      steps: {
+        c: { status: 'running', attempt: 4, dispatchId: 'ctx-c', taskId: 'task-c' },
+      },
+    });
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'stop' }),
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'pause' }),
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+    );
+    assert.throws(
+      () => submitControl({ store, workflowId: 'wf-ctl', action: 'skip', stepId: 'c' }),
+      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+    );
+    assert.equal(store.readControlRequests('wf-ctl').requests.length, 4);
 
     assert.deepEqual(snapshotRepo(), before);
   } finally {
@@ -367,6 +419,8 @@ test('describeStep handles full snapshot, legacy snapshot fields and missing res
       status: 'waiting',
       runId: 'run-1',
       coordinatorTerminal: 'term-1',
+      paused: false,
+      lastSeq: 2,
       steps: {
         a: {
           status: 'accepted',
@@ -381,7 +435,7 @@ test('describeStep handles full snapshot, legacy snapshot fields and missing res
           dispatchId: 'ctx-b',
           taskId: 'task-b',
           reason: null,
-          verdict: 'review_required',
+          verdict: 'needs_review',
           summary: 'Checked module B',
           evidence: ['src/a.js:10'],
           specFile: 'C:/tmp/specs/b.md',

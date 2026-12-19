@@ -7,16 +7,25 @@ import {
   formatStatusCommand,
   openStore,
   readSnapshotSafe,
+  requireFlagValue,
   statusFromSnapshot,
 } from '../args.js';
 import { EXIT_OK, EXIT_STATE_CONFLICT, okResponse, writeJson } from '../output.js';
 import {
   checkExistingStep,
   failControlError,
+  parseNonNegativeIntValue,
   quoteCliArg,
 } from './control-helpers.js';
 
-const KNOWN_INSPECT_FLAGS = new Set(['--json', '--yes', '--accept', '--reject', '--reply']);
+const KNOWN_INSPECT_FLAGS = new Set([
+  '--json',
+  '--yes',
+  '--accept',
+  '--reject',
+  '--reply',
+  '--attempt',
+]);
 
 function requireTextFlagValue(args, index, flag) {
   const value = args[index + 1];
@@ -32,6 +41,7 @@ function parseInspectArgs(args) {
   let yes = false;
   let action = null;
   let params = {};
+  let attempt = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -40,6 +50,19 @@ function parseInspectArgs(args) {
     }
     if (arg === '--yes') {
       yes = true;
+      continue;
+    }
+    if (arg === '--attempt') {
+      const valueRes = requireFlagValue(args, i, '--attempt');
+      if (valueRes.error) {
+        return { error: valueRes.error };
+      }
+      const intRes = parseNonNegativeIntValue(valueRes.value, '--attempt');
+      if (intRes.error) {
+        return { error: intRes.error };
+      }
+      attempt = intRes.value;
+      i = valueRes.nextIndex;
       continue;
     }
     if (arg === '--accept') {
@@ -99,37 +122,46 @@ function parseInspectArgs(args) {
   if (yes && action === null) {
     return { error: 'Flag --yes requires one of --accept, --reject or --reply.' };
   }
+  if (attempt !== null && action === null) {
+    return { error: 'Flag --attempt requires one of --accept, --reject or --reply.' };
+  }
 
-  return { workflowId, stepId, yes, action, params };
+  return { workflowId, stepId, yes, action, params, attempt };
 }
 
-function formatInspectConfirmCommand(workflowId, stepId, action, params) {
+function formatInspectConfirmCommand(workflowId, stepId, action, params, attempt = null) {
+  const attemptFlag = attempt === null ? '' : ` --attempt ${attempt}`;
   if (action === 'accept') {
-    return formatCliCommand(`inspect ${workflowId} ${stepId} --accept --yes --json`);
+    return formatCliCommand(`inspect ${workflowId} ${stepId} --accept${attemptFlag} --yes --json`);
   }
   if (action === 'reject') {
     return formatCliCommand(
-      `inspect ${workflowId} ${stepId} --reject ${quoteCliArg(params.reason)} --yes --json`,
+      `inspect ${workflowId} ${stepId} --reject ${quoteCliArg(params.reason)}${attemptFlag} --yes --json`,
     );
   }
   return formatCliCommand(
-    `inspect ${workflowId} ${stepId} --reply ${quoteCliArg(params.text)} --yes --json`,
+    `inspect ${workflowId} ${stepId} --reply ${quoteCliArg(params.text)}${attemptFlag} --yes --json`,
   );
 }
 
-function buildFollowUpCommands(workflowId, stepId, actions) {
+function buildFollowUpCommands(workflowId, stepId, actions, attempt) {
   const commands = {};
+  const attemptFlag = ` --attempt ${attempt}`;
   for (const action of actions) {
     if (action === 'accept') {
-      commands.accept = formatCliCommand(`inspect ${workflowId} ${stepId} --accept --yes --json`);
+      commands.accept = formatCliCommand(
+        `inspect ${workflowId} ${stepId} --accept${attemptFlag} --yes --json`,
+      );
     } else if (action === 'reject') {
-      commands.reject = formatCliCommand(`inspect ${workflowId} ${stepId} --reject "<reason>" --yes --json`);
+      commands.reject = formatCliCommand(
+        `inspect ${workflowId} ${stepId} --reject "<reason>"${attemptFlag} --yes --json`,
+      );
     } else if (action === 'reply') {
-      commands.reply = formatCliCommand(`inspect ${workflowId} ${stepId} --reply "<text>" --yes --json`);
+      commands.reply = formatCliCommand(
+        `inspect ${workflowId} ${stepId} --reply "<text>"${attemptFlag} --yes --json`,
+      );
     } else if (action === 'skip') {
-      commands.skip = formatCliCommand(`skip ${workflowId} ${stepId} --yes --json`);
-    } else if (action === 'retry') {
-      commands.retry = formatCliCommand(`retry ${workflowId} ${stepId} --yes --json`);
+      commands.skip = formatCliCommand(`skip ${workflowId} ${stepId}${attemptFlag} --yes --json`);
     }
   }
   return commands;
@@ -157,7 +189,13 @@ export async function inspectCommand(args, env = process.env) {
   if (parsed.action === null) {
     try {
       const description = describeStep({ store, workflowId, stepId });
-      const commands = buildFollowUpCommands(workflowId, stepId, description.availableActions);
+      const attempt = description.snapshot?.attempt ?? 0;
+      const commands = buildFollowUpCommands(
+        workflowId,
+        stepId,
+        description.availableActions,
+        attempt,
+      );
       return writeJson(
         okResponse({
           ...description,
@@ -185,7 +223,13 @@ export async function inspectCommand(args, env = process.env) {
         workflowId,
         stepId,
         status,
-        nextAction: formatInspectConfirmCommand(workflowId, stepId, parsed.action, parsed.params),
+        nextAction: formatInspectConfirmCommand(
+          workflowId,
+          stepId,
+          parsed.action,
+          parsed.params,
+          parsed.attempt,
+        ),
       },
     );
   }
@@ -197,6 +241,7 @@ export async function inspectCommand(args, env = process.env) {
       action: parsed.action,
       stepId,
       params: parsed.params,
+      expectedAttempt: parsed.attempt ?? undefined,
     });
     return writeJson(
       okResponse({
