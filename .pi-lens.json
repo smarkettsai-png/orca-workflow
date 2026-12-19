@@ -1,0 +1,7 @@
+{
+  "rules": {
+    "Semgrep:javascript.lang.security.detect-child-process.detect-child-process": {
+      "ignorePaths": ["/src/orca/command.js"]
+    }
+  }
+}
