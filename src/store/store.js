@@ -15,7 +15,7 @@ import {
   writeExclusiveFile,
   writeFileAtomic,
 } from './files.js';
-import { isPidAlive } from './write-lock.js';
+import { withFileMutex } from './mutex.js';
 import { assertWorkflowId, isValidWorkflowId } from './workflow-id.js';
 
 export const STORE_SCHEMA_VERSION = 1;
@@ -564,96 +564,14 @@ export function createStore(root) {
     return { owner: input.owner, generation };
   }
 
-  function withTakeoverLock(dir, id, fn, timeoutMs = 1000) {
-    const lockPath = path.join(dir, OWNER_TAKEOVER_LOCK_FILE);
-    const deadline = Date.now() + Math.max(0, timeoutMs);
-    let lockFd;
-    while (true) {
-      try {
-        lockFd = fs.openSync(lockPath, 'wx', 0o600);
-        fs.writeSync(lockFd, JSON.stringify({ pid: process.pid, time: new Date().toISOString() }));
-        fs.closeSync(lockFd);
-        lockFd = undefined;
-        break;
-      } catch (error) {
-        if (lockFd !== undefined) {
-          try {
-            fs.closeSync(lockFd);
-          } catch {
-            lockFd = undefined;
-          }
-        }
-        if (error?.code !== 'EEXIST') {
-          throw error;
-        }
-        let stale = false;
-        let raw = '';
-        try {
-          raw = fs.readFileSync(lockPath, 'utf8');
-        } catch (readErr) {
-          if (readErr?.code === 'ENOENT') {
-            continue;
-          }
-          stale = true;
-        }
-        if (!stale) {
-          if (raw.trim().length === 0) {
-            stale = true;
-          } else {
-            try {
-              const parsed = JSON.parse(raw);
-              if (!parsed || typeof parsed !== 'object' || typeof parsed.pid !== 'number' || !isPidAlive(parsed.pid)) {
-                stale = true;
-              }
-            } catch {
-              stale = true;
-            }
-          }
-        }
-        if (stale) {
-          const stalePath = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-          try {
-            fs.renameSync(lockPath, stalePath);
-            try {
-              fs.unlinkSync(stalePath);
-            } catch (unlinkErr) {
-              if (unlinkErr?.code !== 'ENOENT') {
-                throw unlinkErr;
-              }
-            }
-          } catch (renameErr) {
-            if (renameErr?.code !== 'ENOENT' && Date.now() >= deadline) {
-              throw createStoreError(
-                'OWNERSHIP_HELD',
-                `Concurrent ownership takeover in progress for workflow "${id}".`,
-                { details: { workflowId: id } },
-              );
-            }
-          }
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw createStoreError(
-            'OWNERSHIP_HELD',
-            `Concurrent ownership takeover in progress for workflow "${id}".`,
-            { details: { workflowId: id } },
-          );
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-      }
-    }
-
-    try {
-      return fn();
-    } finally {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch (unlinkErr) {
-        if (unlinkErr?.code !== 'ENOENT') {
-          throw unlinkErr;
-        }
-      }
-    }
+  function withTakeoverLock(dir, id, fn) {
+    return withFileMutex(path.join(dir, OWNER_TAKEOVER_LOCK_FILE), 1000, fn, () => {
+      throw createStoreError(
+        'OWNERSHIP_HELD',
+        `Concurrent ownership takeover in progress for workflow "${id}".`,
+        { details: { workflowId: id } },
+      );
+    });
   }
 
   function takeoverOwnership(id, input) {
@@ -672,7 +590,9 @@ export function createStore(root) {
             { details: { workflowId: id } },
           );
         }
-      } else if (expected === undefined || expected === null || current.generation !== expected) {
+        return acquireOwnership(id, input);
+      }
+      if (expected === undefined || expected === null || current.generation !== expected) {
         throw createStoreError(
           'OWNERSHIP_HELD',
           `Ownership for workflow "${id}" is already held by "${current.owner}".`,
@@ -731,39 +651,41 @@ export function createStore(root) {
       );
     }
 
-    const ownerPath = path.join(dir, OWNER_FILE);
-    const current = readOwnership(id);
-    if (current === null) {
-      throw createStoreError(
-        'OWNERSHIP_NOT_HELD',
-        `Workflow "${id}" has no active ownership record to release.`,
-        { details: { workflowId: id } },
-      );
-    }
-
-    if (current.generation !== token.generation) {
-      throw createStoreError(
-        'OWNERSHIP_MISMATCH',
-        `Ownership generation mismatch for workflow "${id}".`,
-        { details: { workflowId: id, owner: current.owner } },
-      );
-    }
-
-    try {
-      fs.unlinkSync(ownerPath);
-    } catch (cause) {
-      if (cause?.code === 'ENOENT') {
+    return withTakeoverLock(dir, id, () => {
+      const ownerPath = path.join(dir, OWNER_FILE);
+      const current = readOwnership(id);
+      if (current === null) {
         throw createStoreError(
           'OWNERSHIP_NOT_HELD',
-          `Workflow "${id}" ownership record disappeared before release.`,
-          { cause, details: { workflowId: id } },
+          `Workflow "${id}" has no active ownership record to release.`,
+          { details: { workflowId: id } },
         );
       }
-      throw cause;
-    }
-    syncDirIfSupported(dir);
 
-    return { released: true, owner: current.owner, generation: current.generation };
+      if (current.generation !== token.generation) {
+        throw createStoreError(
+          'OWNERSHIP_MISMATCH',
+          `Ownership generation mismatch for workflow "${id}".`,
+          { details: { workflowId: id, owner: current.owner } },
+        );
+      }
+
+      try {
+        fs.unlinkSync(ownerPath);
+      } catch (cause) {
+        if (cause?.code === 'ENOENT') {
+          throw createStoreError(
+            'OWNERSHIP_NOT_HELD',
+            `Workflow "${id}" ownership record disappeared before release.`,
+            { cause, details: { workflowId: id } },
+          );
+        }
+        throw cause;
+      }
+      syncDirIfSupported(dir);
+
+      return { released: true, owner: current.owner, generation: current.generation };
+    });
   }
 
   return {

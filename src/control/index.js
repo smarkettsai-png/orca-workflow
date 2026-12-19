@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   TERMINAL_STATUSES,
   statusFromSnapshot,
@@ -7,7 +8,15 @@ import {
   EXIT_INPUT_ERROR,
   EXIT_STATE_CONFLICT,
 } from '../cli/output.js';
-import { startTakeoverCoordinator } from '../coordinator/takeover.js';
+import {
+  checkOwnershipLive,
+  startTakeoverCoordinator,
+} from '../coordinator/takeover.js';
+import {
+  deriveWindowState,
+  isWorkerProvenEnded,
+} from '../coordinator/window.js';
+import { createOrcaClient } from '../orca/client.js';
 import { isValidWorkflowId } from '../store/index.js';
 
 export const WORKFLOW_ACTIONS = Object.freeze(['pause', 'resume', 'stop']);
@@ -19,6 +28,19 @@ const STEP_ACTION_SET = new Set(STEP_ACTIONS);
 const CONTROL_ACTION_SET = new Set(CONTROL_ACTIONS);
 
 const SETTLED_STATUSES = new Set([...TERMINAL_STATUSES, 'unknown']);
+const ACTIVE_STOP_STATUSES = new Set([
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+]);
+const IN_FLIGHT_STEP_STATUSES = new Set([
+  'pending',
+  'dispatching',
+  'running',
+  'waiting_human',
+  'awaiting_acceptance',
+]);
 
 const SKIPPABLE_STEP_STATUSES = new Set([
   'pending',
@@ -133,6 +155,8 @@ function normalizeStepEntry(rawStep) {
     verdict: rawStep.verdict ?? null,
     summary: rawStep.summary ?? null,
     evidence: Array.isArray(rawStep.evidence) ? [...rawStep.evidence] : [],
+    checks: Array.isArray(rawStep.checks) ? [...rawStep.checks] : [],
+    attachments: Array.isArray(rawStep.attachments) ? [...rawStep.attachments] : [],
     specFile: rawStep.specFile ?? null,
     startedAt: rawStep.startedAt ?? null,
     endedAt: rawStep.endedAt ?? null,
@@ -143,6 +167,178 @@ function normalizeStepEntry(rawStep) {
     attempts,
     terminal: rawStep.terminal ?? null,
   };
+}
+
+export function computeStopScope(snapshot) {
+  const steps = snapshot?.steps ?? {};
+  const active = Object.keys(steps)
+    .filter((id) => ACTIVE_STOP_STATUSES.has(steps[id]?.status))
+    .sort()
+    .map((stepId) => ({
+      stepId,
+      attempt: steps[stepId].attempt ?? 0,
+      dispatchId: steps[stepId].dispatchId ?? null,
+    }));
+  return { lastSeq: snapshot?.lastSeq ?? 0, active };
+}
+
+function verifyDispatchMatchesStep(show, snapshot, stepEntry) {
+  if (!isPlainObject(show)) {
+    return false;
+  }
+  if (show.dispatchId !== stepEntry.dispatchId) {
+    return false;
+  }
+  if (typeof stepEntry.taskId === 'string' && stepEntry.taskId.length > 0 && show.taskId !== stepEntry.taskId) {
+    return false;
+  }
+  if (typeof snapshot?.runId === 'string' && snapshot.runId.length > 0 && show.runId !== snapshot.runId) {
+    return false;
+  }
+  return true;
+}
+
+async function readWorker(snapshot, step, env, orca) {
+  try {
+    const client = orca ?? createOrcaClient({ env });
+    const info = await client.workerShow({ dispatch: step.dispatchId });
+    return verifyDispatchMatchesStep(info, snapshot, step) ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function withRefreshedWindows(snapshot, env) {
+  if (!isPlainObject(snapshot?.steps)) return snapshot;
+  const steps = { ...snapshot.steps };
+  for (const [id, step] of Object.entries(steps)) {
+    if (!step?.dispatchId) continue;
+    const info = await readWorker(snapshot, step, env);
+    if (info) steps[id] = { ...step, window: deriveWindowState(info) };
+  }
+  return { ...snapshot, steps };
+}
+
+export async function refreshStepForControl(snapshot, stepId, { env = process.env, orca = null } = {}) {
+  const step = getRawStepEntry(snapshot, stepId);
+  if (step?.status !== 'failed' || !step.dispatchId) return snapshot;
+  const info = await readWorker(snapshot, step, env, orca);
+  const updated = {
+    ...step,
+    window: deriveWindowState(info),
+    liveness: info?.liveness ?? null,
+    ended: isWorkerProvenEnded(info),
+  };
+  return { ...snapshot, steps: { ...snapshot.steps, [stepId]: updated } };
+}
+
+export function planResumeAction({ store, workflowId, snapshot }) {
+  const status = statusFromSnapshot(snapshot);
+  let ownership = null;
+  try {
+    ownership = store.readOwnership(workflowId);
+  } catch (error) {
+    return {
+      mode: 'refuse',
+      code: 'OWNERSHIP_CORRUPT',
+      message: `Cannot resume workflow "${workflowId}": ${error.message}`,
+      status,
+    };
+  }
+  if (SETTLED_STATUSES.has(status) || checkOwnershipLive(ownership).live) {
+    return { mode: 'control', status };
+  }
+  let hasBoundRun = false;
+  try {
+    const { events } = store.readEvents(workflowId);
+    hasBoundRun = events.some((ev) => ev.type === 'run_bound' || ev.type === 'run_taken_over');
+  } catch {
+    hasBoundRun = false;
+  }
+  if (hasBoundRun) {
+    return { mode: 'takeover', status, wasPaused: status === 'paused' || snapshot?.paused === true };
+  }
+  if (ownership !== null || status === 'starting' || status === 'paused' || snapshot?.paused === true) {
+    return {
+      mode: 'refuse',
+      code: 'TAKEOVER_UNAVAILABLE',
+      message: `Cannot take over workflow "${workflowId}": no bound Run was found.`,
+      status,
+    };
+  }
+  return { mode: 'control', status };
+}
+
+export async function executeResume({
+  store,
+  workflowId,
+  env = process.env,
+  home = undefined,
+  takeoverFn = startTakeoverCoordinator,
+  submitControlFn = submitControl,
+  expectedMode,
+}) {
+  const snapshot = store.readSnapshot(workflowId);
+  const plan = planResumeAction({ store, workflowId, snapshot });
+  if (plan.mode === 'refuse') {
+    throw createControlError(plan.code, EXIT_STATE_CONFLICT, plan.message, {
+      workflowId,
+      status: plan.status,
+    });
+  }
+  if (expectedMode && plan.mode !== expectedMode) {
+    throw createControlError('STALE_RESUME', EXIT_STATE_CONFLICT, 'Coordinator changed. Confirm resume again.');
+  }
+  if (plan.mode === 'takeover') {
+    const resolvedHome = home ?? store.root;
+    const takenOver = await takeoverFn({
+      workflowId,
+      home: resolvedHome,
+      env,
+    });
+    let resumeRequestId = null;
+    if (takenOver.previousPaused) {
+      const currentSnap = store.readSnapshot(workflowId);
+      if (currentSnap?.status === 'paused' || currentSnap?.paused === true) {
+        const submitted = await submitControlFn({
+          store,
+          workflowId,
+          action: 'resume',
+          env,
+          home: resolvedHome,
+        });
+        resumeRequestId = submitted.requestId;
+      }
+    }
+    return {
+      takeover: true,
+      status: takenOver.status,
+      runId: takenOver.runId,
+      coordinatorTerminal: takenOver.coordinatorTerminal,
+      requestId: resumeRequestId,
+    };
+  }
+  const submitted = await submitControlFn({
+    store,
+    workflowId,
+    action: 'resume',
+    env,
+    home: home ?? store.root,
+  });
+  return {
+    takeover: false,
+    ...submitted,
+  };
+}
+
+export function resultMatchesCurrentAttempt(result, step) {
+  if (!isPlainObject(result) || !step) {
+    return false;
+  }
+  if (result.attempt === undefined && result.dispatchId === undefined) {
+    return (step.attempt ?? 0) <= 1 && !IN_FLIGHT_STEP_STATUSES.has(step.status) && result.status === step.status;
+  }
+  return result.attempt === step.attempt && (result.dispatchId ?? null) === (step.dispatchId ?? null);
 }
 
 function ensureWorkflowExists(store, workflowId) {
@@ -334,6 +530,13 @@ function normalizeControlParams(action, params) {
     return result;
   }
 
+  if (action === 'stop' && Object.hasOwn(params, 'stopScope')) {
+    if (!isPlainObject(params.stopScope)) {
+      throw createControlError('INVALID_ARGUMENT', EXIT_INPUT_ERROR, 'Invalid stop scope.');
+    }
+    return { stopScope: params.stopScope };
+  }
+
   return {};
 }
 
@@ -346,6 +549,7 @@ export async function submitControl({
   expectedAttempt = undefined,
   env = process.env,
   home = undefined,
+  orca = null,
 }) {
   if (typeof action !== 'string' || !CONTROL_ACTION_SET.has(action)) {
     throw createControlError(
@@ -404,7 +608,11 @@ export async function submitControl({
     findPlanStep(store, workflowId, normalizedStepId);
   }
 
-  const snapshot = store.readSnapshot(workflowId);
+  const rawSnapshot = store.readSnapshot(workflowId);
+  const snapshot =
+    action === 'retry' && normalizedStepId !== null
+      ? await refreshStepForControl(rawSnapshot, normalizedStepId, { env, orca })
+      : rawSnapshot;
   const workflowStatus = statusFromSnapshot(snapshot);
   const allowed = availableActions(snapshot, normalizedStepId);
 
@@ -441,13 +649,37 @@ export async function submitControl({
     );
   }
 
-  const normalizedParams = normalizeControlParams(action, params);
-  if (action === 'reply' && !normalizedParams.messageId) {
-    const rawStep = getRawStepEntry(snapshot, normalizedStepId);
-    const snapMsgId = rawStep?.question?.messageId;
-    if (typeof snapMsgId === 'string' && snapMsgId.trim().length > 0) {
-      normalizedParams.messageId = snapMsgId;
+  if (action === 'retry') {
+    const current = store.readSnapshot(workflowId);
+    const step = getRawStepEntry(snapshot, normalizedStepId);
+    const latest = getRawStepEntry(current, normalizedStepId);
+    if (current?.runId !== snapshot?.runId || statusFromSnapshot(current) !== workflowStatus ||
+        latest?.status !== step?.status || latest?.attempt !== step?.attempt ||
+        latest?.dispatchId !== step?.dispatchId || latest?.taskId !== step?.taskId ||
+        (expectedAttempt != null && expectedAttempt !== step?.attempt)) {
+      throw createControlError('STALE_ATTEMPT', EXIT_STATE_CONFLICT, 'Retry target changed. Inspect the step again.');
     }
+  }
+  const normalizedParams = normalizeControlParams(action, params);
+  if (action === 'stop' && normalizedParams.stopScope) {
+    const currentScope = computeStopScope(snapshot);
+    if (!isDeepStrictEqual(normalizedParams.stopScope, currentScope)) {
+      throw createControlError(
+        'STALE_STOP_SCOPE',
+        EXIT_STATE_CONFLICT,
+        'Stop confirmation is stale because workflow state or active attempts changed.',
+        {
+          workflowId,
+          expectedLastSeq: normalizedParams.stopScope.lastSeq,
+          currentLastSeq: currentScope.lastSeq,
+          expectedActive: normalizedParams.stopScope.active,
+          currentActive: currentScope.active,
+        },
+      );
+    }
+  }
+  if (action === 'reply' && !normalizedParams.messageId) {
+    normalizedParams.messageId = getRawStepEntry(snapshot, normalizedStepId).question.messageId;
   }
   const resolvedExpectedAttempt =
     normalizedStepId === null
@@ -533,7 +765,7 @@ export function controlOutcome({ store, workflowId, requestId }) {
   return outcomeFromReceipt(matched);
 }
 
-export function describeStep({ store, workflowId, stepId }) {
+export function describeStep({ store, workflowId, stepId, snapshot = undefined }) {
   if (typeof stepId !== 'string' || stepId.trim().length === 0) {
     throw createControlError(
       'INVALID_ARGUMENT',
@@ -545,13 +777,16 @@ export function describeStep({ store, workflowId, stepId }) {
 
   ensureWorkflowExists(store, workflowId);
   const { stepDef } = findPlanStep(store, workflowId, stepId);
-  const snapshot = store.readSnapshot(workflowId);
+  if (snapshot === undefined) snapshot = store.readSnapshot(workflowId);
   const normalizedStep = normalizeStepEntry(getRawStepEntry(snapshot, stepId));
   const latestResult = store.readLatestResult(workflowId);
-  const resultEntry =
+  const rawResultEntry =
     isPlainObject(latestResult?.steps) && Object.hasOwn(latestResult.steps, stepId)
       ? latestResult.steps[stepId]
       : null;
+  const resultEntry = resultMatchesCurrentAttempt(rawResultEntry, normalizedStep)
+    ? rawResultEntry
+    : null;
 
   return {
     workflowId,

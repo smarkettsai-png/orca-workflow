@@ -1,4 +1,9 @@
-import { affectedDownstream, availableActions, submitControl } from '../../control/index.js';
+import {
+  affectedDownstream,
+  availableActions,
+  refreshStepForControl,
+  submitControl,
+} from '../../control/index.js';
 import {
   TERMINAL_STATUSES,
   checkExistingWorkflow,
@@ -47,14 +52,15 @@ export async function retryCommand(args, env = process.env) {
     return failWithError(snapRes.code, snapRes.message, snapRes.exitCode, snapRes.data);
   }
 
-  const status = statusFromSnapshot(snapRes.snapshot);
+  const effectiveSnapshot = await refreshStepForControl(snapRes.snapshot, stepId, { env });
+  const status = statusFromSnapshot(effectiveSnapshot);
   const affected = affectedDownstream(stepCheck.plan, stepId);
   const stepDef = stepCheck.plan.steps.find((entry) => entry.id === stepId);
   const writePaths =
     stepDef?.access === 'write' && Array.isArray(stepDef.paths) ? [...stepDef.paths] : [];
-  const stepSnapshot = snapRes.snapshot?.steps?.[stepId] ?? null;
+  const stepSnapshot = effectiveSnapshot?.steps?.[stepId] ?? null;
   const failure = stepSnapshot?.reason ?? null;
-  const allowed = availableActions(snapRes.snapshot, stepId);
+  const allowed = availableActions(effectiveSnapshot, stepId);
 
   if (!allowed.includes('retry')) {
     const settled = TERMINAL_STATUSES.has(status) || status === 'unknown';

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { checkWritePaths, findWriteConflicts, validatePlan } from '../src/plan/index.js';
+import { absolutePathsOverlap, resolveCanonicalWritePath } from '../src/plan/paths.js';
 import { makeTempHome, snapshotRepo } from './helpers/index.js';
 
 function makeWorkspace(temp) {
@@ -441,4 +442,92 @@ test('findWriteConflicts respects win32 case-insensitivity and posix case-sensit
 
   assert.deepEqual(findWriteConflicts(plan, { platform: 'linux' }), []);
   assert.deepEqual(findWriteConflicts(plan, { platform: 'darwin' }), []);
+});
+
+test('absolutePathsOverlap respects boundaries, separators, drives, roots, UNC paths, and case rules', () => {
+  assert.equal(
+    absolutePathsOverlap('C:\\ws\\sub', 'C:\\ws\\sub2', { caseInsensitive: true, sep: '\\' }),
+    false,
+  );
+  assert.equal(
+    absolutePathsOverlap('C:\\ws\\sub', 'C:\\ws\\sub\\a.js', { caseInsensitive: true, sep: '\\' }),
+    true,
+  );
+  assert.equal(
+    absolutePathsOverlap('C:/ws/sub/a.js', 'C:\\ws\\SUB\\a.js', { caseInsensitive: true, sep: '\\' }),
+    true,
+  );
+  assert.equal(
+    absolutePathsOverlap('C:\\ws\\sub\\a.js', 'C:\\ws\\SUB\\a.js', { caseInsensitive: false, sep: '\\' }),
+    false,
+  );
+  assert.equal(
+    absolutePathsOverlap('C:\\ws\\a.js', 'D:\\ws\\a.js', { caseInsensitive: true, sep: '\\' }),
+    false,
+  );
+  assert.equal(
+    absolutePathsOverlap('C:\\', 'C:\\ws\\a.js', { caseInsensitive: true, sep: '\\' }),
+    true,
+  );
+  assert.equal(
+    absolutePathsOverlap('\\\\server\\share\\a', '\\\\server\\share\\a\\b', { caseInsensitive: true, sep: '\\' }),
+    true,
+  );
+  assert.equal(
+    absolutePathsOverlap('\\\\server\\share\\a', '\\\\server\\share\\ab', { caseInsensitive: true, sep: '\\' }),
+    false,
+  );
+  assert.equal(
+    absolutePathsOverlap('/ws/a', '/ws/ab', { caseInsensitive: false, sep: '/' }),
+    false,
+  );
+  assert.equal(
+    absolutePathsOverlap('/ws/a/', '/ws/a', { caseInsensitive: false, sep: '/' }),
+    true,
+  );
+  assert.equal(
+    absolutePathsOverlap('/', '/ws/a', { caseInsensitive: false, sep: '/' }),
+    true,
+  );
+});
+
+test('resolveCanonicalWritePath resolves ancestor real path plus new tail without conflating out-of-root checks', (t) => {
+  const temp = makeTempHome();
+  try {
+    const workspace = path.join(temp.home, 'workspace');
+    const nested = path.join(workspace, 'sub', 'inner');
+    const outside = path.join(temp.home, 'outside');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    try {
+      fs.symlinkSync(nested, path.join(workspace, 'inner-link'), linkType);
+      fs.symlinkSync(outside, path.join(workspace, 'out-link'), linkType);
+    } catch (error) {
+      if (error && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOTSUP')) {
+        t.skip(`OS refused symlink/junction creation (${error.code}).`);
+        return;
+      }
+      throw error;
+    }
+
+    const viaLink = resolveCanonicalWritePath(workspace, 'inner-link/new-dir/file.js');
+    assert.equal(viaLink.ok, true);
+    assert.equal(viaLink.resolvedPath, path.join(fs.realpathSync(nested), 'new-dir', 'file.js'));
+
+    const viaDotDot = resolveCanonicalWritePath(workspace, 'inner-link/../new.js');
+    assert.equal(viaDotDot.ok, true);
+    assert.equal(viaDotDot.resolvedPath, path.join(fs.realpathSync(path.join(workspace, 'sub')), 'new.js'));
+
+    const viaOutLink = resolveCanonicalWritePath(workspace, 'out-link/shared.txt');
+    assert.equal(viaOutLink.ok, true);
+    assert.equal(viaOutLink.resolvedPath, path.join(fs.realpathSync(outside), 'shared.txt'));
+
+    const invalid = resolveCanonicalWritePath(workspace, '../outside.txt');
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, 'PARENT_ESCAPE');
+  } finally {
+    temp.cleanup();
+  }
 });

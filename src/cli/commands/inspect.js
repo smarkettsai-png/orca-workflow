@@ -1,4 +1,4 @@
-import { describeStep, submitControl } from '../../control/index.js';
+import { describeStep, refreshStepForControl, submitControl } from '../../control/index.js';
 import { checkOwnershipLive } from '../../coordinator/takeover.js';
 import {
   deriveWindowState,
@@ -195,9 +195,13 @@ function formatInspectConfirmCommand(workflowId, stepId, action, params, attempt
   );
 }
 
-function buildFollowUpCommands(workflowId, stepId, actions, attempt) {
+function buildFollowUpCommands(workflowId, stepId, actions, attempt, messageId = null) {
   const commands = {};
   const attemptFlag = ` --attempt ${attempt}`;
+  const messageFlag =
+    typeof messageId === 'string' && messageId.trim().length > 0
+      ? ` --message-id ${quoteCliArg(messageId)}`
+      : '';
   for (const action of actions) {
     if (action === 'accept') {
       commands.accept = formatCliCommand(
@@ -209,7 +213,7 @@ function buildFollowUpCommands(workflowId, stepId, actions, attempt) {
       );
     } else if (action === 'reply') {
       commands.reply = formatCliCommand(
-        `inspect ${workflowId} ${stepId} --reply "<text>"${attemptFlag} --yes --json`,
+        `inspect ${workflowId} ${stepId} --reply "<text>"${messageFlag}${attemptFlag} --yes --json`,
       );
     } else if (action === 'skip') {
       commands.skip = formatCliCommand(`skip ${workflowId} ${stepId}${attemptFlag} --yes --json`);
@@ -357,12 +361,7 @@ async function handleRelease({ workflowId, stepId, snapshot, env }) {
       );
     }
     const released = await orca.workerRelease({ dispatch: dispatchId });
-    const nextWindow =
-      released.state === 'retained'
-        ? 'retained'
-        : released.state === 'released'
-          ? 'released'
-          : currentWindow;
+    const nextWindow = ['retained', 'released'].includes(released.state) ? released.state : currentWindow;
     return writeJson(
       okResponse({
         workflowId,
@@ -400,13 +399,15 @@ export async function inspectCommand(args, env = process.env) {
 
   if (parsed.action === null) {
     try {
-      const description = describeStep({ store, workflowId, stepId });
+      const snapshot = await refreshStepForControl(store.readSnapshot(workflowId), stepId, { env });
+      const description = describeStep({ store, workflowId, stepId, snapshot });
       const attempt = description.snapshot?.attempt ?? 0;
       const commands = buildFollowUpCommands(
         workflowId,
         stepId,
         description.availableActions,
         attempt,
+        description.snapshot?.question?.messageId ?? null,
       );
       return writeJson(
         okResponse({
@@ -426,6 +427,17 @@ export async function inspectCommand(args, env = process.env) {
   }
 
   const status = statusFromSnapshot(snapRes.snapshot);
+  const step = snapRes.snapshot?.steps?.[stepId];
+  if (parsed.action === 'reply') {
+    const messageId = step?.question?.messageId;
+    if (!messageId || (parsed.params.messageId && parsed.params.messageId !== messageId)) {
+      return failWithError('STALE_QUESTION', 'Inspect the current question before replying.', EXIT_STATE_CONFLICT, {
+        workflowId, stepId, status,
+      });
+    }
+    parsed.params.messageId = messageId;
+    parsed.attempt ??= step.attempt;
+  }
   if (!parsed.yes) {
     return failWithError(
       'CONFIRMATION_REQUIRED',
