@@ -6,6 +6,7 @@ import { runCoordinator, submitWorkflow } from '../src/coordinator/index.js';
 import { validatePlan } from '../src/plan/index.js';
 import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
+import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
@@ -455,10 +456,10 @@ test('stop while running settles cancelled when worker-stop returns closed_agent
       {
         match: ['orchestration', 'worker-show'],
         matchContains: ['--full'],
-        stdout: workerStartFixture({
-          runId: 'run_s1', dispatchId: 'ctx_stop_ok', state: 'running',
-          liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
-        }),
+        stdout: { ok: true, result: realWorkerShow({
+          runId: 'run_s1', dispatchId: 'ctx_stop_ok', taskId: 'task_worker_1',
+          terminal: 'term_worker_1', ended: false,
+        }) },
       },
       {
         match: ['orchestration', 'check'],
@@ -540,10 +541,19 @@ test('stop while running settles unknown when worker-stop fails with stop_unknow
       {
         match: ['orchestration', 'worker-show'],
         matchContains: ['--full'],
-        stdout: workerStartFixture({
-          runId: 'run_s2', dispatchId: 'ctx_stop_u', state: 'running',
-          liveness: 'alive', terminalState: 'active', observation: { exactWorker: true },
-        }),
+        stdout: { ok: true, result: realWorkerShow({
+          runId: 'run_s2', dispatchId: 'ctx_stop_u', taskId: 'task_worker_1',
+          terminal: 'term_worker_1', ended: false,
+        }) },
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['--full'],
+        stdout: { ok: true, result: realWorkerShow({
+          runId: 'run_s2', dispatchId: 'ctx_stop_u', taskId: 'task_worker_1',
+          terminal: 'term_worker_1', ended: false,
+        }) },
       },
       {
         match: ['orchestration', 'check'],
@@ -591,6 +601,153 @@ test('stop while running settles unknown when worker-stop fails with stop_unknow
     assert.equal(receipts[0].requestId, 'req_stop_u');
     assert.equal(receipts[0].outcome, 'applied');
     assert.equal(receipts[0].reason, 'stop not proven');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop keeps unknown cleanup when worker-show output stays invalid and does not call worker-stop', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const invalidShow = realWorkerShow({
+    runId: 'run_stop_invalid', dispatchId: 'ctx_stop_invalid', taskId: 'task_worker_1',
+    terminal: 'term_worker_1', ended: false,
+  });
+  invalidShow.terminal = 7;
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stop_invalid' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stop_invalid' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_stop_invalid', dispatchId: 'ctx_stop_invalid' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: true, result: invalidShow } },
+    { match: ['orchestration', 'check'], delayMs: 250, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_invalid' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForStepStatus(store, workflowId, 'scan', 'running');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_invalid', action: 'stop', stepId: null, expectedAttempt: null,
+      snapshotSeq: 2,
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'unknown');
+    const result = store.readLatestResult(workflowId);
+    assert.equal(result.steps.scan.status, 'running');
+    assert.deepEqual(result.steps.scan.reasons, ['stop not proven', 'Orca returned invalid or conflicting worker-show field "terminal".']);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-stop').length, 0);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop merges worker-stop and second worker-show errors in order without duplicates', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stop_errors' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stop_errors' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_stop_errors', dispatchId: 'ctx_stop_errors' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], once: true, stdout: { ok: true, result: realWorkerShow({ runId: 'run_stop_errors', dispatchId: 'ctx_stop_errors', taskId: 'task_worker_1', terminal: 'term_worker_1', ended: false }) } },
+    { match: ['orchestration', 'check'], delayMs: 250, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-stop'], stdout: { ok: false, error: { code: 'stop_unknown', message: 'Cannot confirm stop.' } }, exitCode: 1 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: false, error: { code: 'show_unknown', message: 'Cannot confirm stop.' } }, exitCode: 1 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_errors' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForStepStatus(store, workflowId, 'scan', 'running');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_errors', action: 'stop', stepId: null, expectedAttempt: null,
+      snapshotSeq: 2,
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'unknown');
+    const result = store.readLatestResult(workflowId);
+    assert.deepEqual(result.steps.scan.reasons, ['stop not proven', 'Cannot confirm stop.']);
+    assert.deepEqual(result.reasons, ['stop not proven', 'Cannot confirm stop.']);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-stop').length, 1);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-show').length, 2);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop accepts ended proof after an unproven worker-stop and releases the lock', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const endedShow = realWorkerShow({ runId: 'run_stop_ended', dispatchId: 'ctx_stop_ended', taskId: 'task_worker_1', terminal: 'term_worker_1', ended: true });
+  endedShow.owned = true;
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stop_ended' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stop_ended' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_stop_ended', dispatchId: 'ctx_stop_ended' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], once: true, stdout: { ok: true, result: realWorkerShow({ runId: 'run_stop_ended', dispatchId: 'ctx_stop_ended', taskId: 'task_worker_1', terminal: 'term_worker_1', ended: false }) } },
+    { match: ['orchestration', 'check'], delayMs: 250, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: 'ctx_stop_ended', state: 'running', processAction: 'still_running' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: true, result: endedShow } },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_ended' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForStepStatus(store, workflowId, 'scan', 'running');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_ended', action: 'stop', stepId: null, expectedAttempt: null,
+      snapshotSeq: 2,
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    const result = store.readLatestResult(workflowId);
+    assert.equal(result.steps.scan.status, 'cancelled');
+    assert.equal(result.steps.scan.window, 'released');
+    assert.deepEqual(result.pendingCleanup, []);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-stop').length, 1);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-show').length, 2);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('unproven stop preserves awaiting_acceptance status and write lock', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace, {
+    stepOverrides: { access: 'write', paths: ['src/a.js'], accept: 'review' },
+  });
+  const invalidShow = realWorkerShow({
+    runId: 'run_stop_waiting', dispatchId: 'ctx_stop_waiting', taskId: 'task_worker_1',
+    terminal: 'term_worker_1', ended: false,
+  });
+  invalidShow.terminal = 7;
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stop_waiting' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stop_waiting' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_stop_waiting', dispatchId: 'ctx_stop_waiting' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: true, result: invalidShow } },
+    { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ dispatchId: 'ctx_stop_waiting', taskId: 'task_worker_1' })] } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], delayMs: 250, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stop_waiting' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const waiting = await waitForStepStatus(store, workflowId, 'scan', 'awaiting_acceptance');
+    assert.equal(waiting.steps.scan.lockHeld, true);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_waiting', action: 'stop', stepId: null, expectedAttempt: null,
+      snapshotSeq: waiting.lastSeq,
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'unknown', JSON.stringify(store.readLatestResult(workflowId)));
+    const result = store.readLatestResult(workflowId);
+    assert.equal(store.readSnapshot(workflowId).steps.scan.lockHeld, true);
+    assert.deepEqual(result.steps.scan.reasons, ['stop not proven', 'Orca returned invalid or conflicting worker-show field "terminal".']);
+    assert.equal(fake.readCalls().filter((call) => call.argv[1] === 'worker-stop').length, 0);
   } finally {
     fake.cleanup();
     temp.cleanup();

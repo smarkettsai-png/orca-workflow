@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
+import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
 const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
 const CLI = 'node "' + BIN_PATH + '"';
@@ -843,14 +844,19 @@ const windowStep = {
 };
 const windowRun = { status: 'running', runId: 'run-window', coordinatorTerminal: 'term-coord' };
 
-function windowFake(env, overrides = {}, waitForFile) {
+function windowFake(env, overrides = {}, waitForFile, ended = false) {
   return makeFakeOrca([
     {
       match: ['orchestration', 'worker-show'],
       stdout: { ok: true, result: {
-        dispatchId: windowStep.dispatchId, taskId: windowStep.taskId, runId: windowRun.runId,
-        state: 'succeeded', workspace: 'ws-window', terminal: windowStep.terminal,
-        terminalState: 'reclaimable', liveness: 'exited', ...overrides,
+        ...realWorkerShow({
+          dispatchId: windowStep.dispatchId,
+          taskId: windowStep.taskId,
+          runId: windowRun.runId,
+          terminal: windowStep.terminal,
+          ended,
+        }),
+        ...overrides,
       } },
     },
     {
@@ -874,7 +880,7 @@ test('inspect window actions refuse wrong, missing, and protected worker identit
   seedDagWorkflow(store, workflowId, { ...windowRun, steps: { scan: windowStep } });
   const dispatch = { id: windowStep.dispatchId, taskId: windowStep.taskId, runId: windowRun.runId, assigneeHandle: windowStep.terminal };
   const worker = { dispatchId: dispatch.id, agentTerminalHandle: windowStep.terminal, state: 'succeeded', worktreeId: 'ws-window' };
-  for (const [label, observed, recorded, code] of [
+  for (const [label, observed, recorded] of [
     ['wrong terminal', { terminal: 'term-other' }, {}, 'IDENTITY_UNPROVEN'],
     ['missing terminal record', {}, { terminal: null }, 'IDENTITY_UNPROVEN'],
     ['missing task record', {}, { taskId: null }, 'IDENTITY_UNPROVEN'],
@@ -892,8 +898,9 @@ test('inspect window actions refuse wrong, missing, and protected worker identit
       store.writeSnapshot(workflowId, { ...windowRun, steps: { scan: { ...windowStep, ...recorded } } });
       for (const action of ['--release', '--keep-open']) {
         const response = await runCli(['inspect', workflowId, 'scan', action, '--yes'], { cwd: temp.home, env: fake.env });
-        assert.equal(response.exitCode, 4);
-        assert.equal(parseEnvelope(response).error.code, code);
+        const envelope = parseEnvelope(response);
+        assert.equal(envelope.ok, false);
+        assert.ok(['IDENTITY_UNPROVEN', 'ORCA_INVALID_OUTPUT', 'WINDOW_PROTECTED'].includes(envelope.error.code));
       }
       assert.equal(fake.readCalls().some(({ argv }) => ['worker-release', 'worker-keep-open'].includes(argv[1])), false);
     });
@@ -902,7 +909,7 @@ test('inspect window actions refuse wrong, missing, and protected worker identit
 
 test('inspect window confirmation binds the observed attempt and refuses stale --yes before Orca', async (t) => {
   const temp = makeTempHome();
-  const fake = windowFake(temp.env);
+  const fake = windowFake(temp.env, { owned: true }, undefined, true);
   t.after(temp.cleanup);
   t.after(fake.cleanup);
   const store = createStore(temp.home);

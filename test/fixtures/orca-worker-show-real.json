@@ -1,0 +1,46 @@
+{
+  "source": "assumed",
+  "orcaVersion": "1.4.314",
+  "result": {
+    "dispatchId": "ctx_captured",
+    "taskId": "task_captured",
+    "runId": "run_captured",
+    "terminal": null,
+    "state": "running",
+    "workspace": "ws_captured",
+    "liveness": "running",
+    "terminalState": "open",
+    "owned": true,
+    "retained": false,
+    "keptOpen": false,
+    "observation": {
+      "exactWorker": true
+    },
+    "dispatch": {
+      "id": "ctx_captured",
+      "taskId": "task_captured",
+      "runId": "run_captured",
+      "assigneeHandle": "term_captured"
+    },
+    "worker": {
+      "dispatchId": "ctx_captured",
+      "agentTerminalHandle": "term_captured",
+      "state": "running",
+      "worktreeId": "ws_captured",
+      "startOptions": {
+        "terminal": null
+      }
+    },
+    "projection": {
+      "liveness": {
+        "verdict": "running"
+      }
+    },
+    "terminalResource": {
+      "handle": "term_captured",
+      "ownerDispatchId": "ctx_captured",
+      "releaseState": "open",
+      "ownershipState": "owned"
+    }
+  }
+}

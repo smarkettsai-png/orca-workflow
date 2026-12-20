@@ -3,6 +3,7 @@ import test from 'node:test';
 import { deriveWindowState, isBorrowedOrUnownedWorker, isWorkerProvenEnded } from '../src/coordinator/window.js';
 import { createOrcaClient } from '../src/orca/client.js';
 import { makeFakeOrca } from './helpers/index.js';
+import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
 const invalidOutput = { code: 'ORCA_INVALID_OUTPUT' };
 const dispatch = 'ctx_1';
@@ -71,6 +72,34 @@ test('worker-show rejects ambiguous nested, terminal and flat Dispatch identity'
   for (let i = 0; i < 5; i += 1) await assert.rejects(client.workerShow({ dispatch }), invalidOutput);
 });
 
+test('worker-show normalizes terminal objects and rejects invalid terminal sources', async (t) => {
+  const base = () => realWorkerShow({
+    dispatchId: dispatch,
+    runId: 'run_1',
+    taskId: 'task_1',
+    terminal,
+    ended: true,
+  });
+  const handled = base();
+  handled.terminal = { handle: terminal };
+  const handledClient = fakeClient(t, 'worker-show', handled);
+  assert.equal((await handledClient.workerShow({ dispatch })).terminal, terminal);
+
+  const handleLess = base();
+  handleLess.terminal = {};
+  const handleLessClient = fakeClient(t, 'worker-show', handleLess);
+  assert.equal((await handleLessClient.workerShow({ dispatch })).terminal, terminal);
+
+  const differentHandle = base();
+  differentHandle.terminal = { handle: 'term_other' };
+  const differentHandleClient = fakeClient(t, 'worker-show', differentHandle);
+  await assert.rejects(differentHandleClient.workerShow({ dispatch }), invalidOutput);
+
+  const numericTerminal = base();
+  numericTerminal.terminal = 42;
+  const numericTerminalClient = fakeClient(t, 'worker-show', numericTerminal);
+  await assert.rejects(numericTerminalClient.workerShow({ dispatch }), invalidOutput);
+});
 test('live check normalizes identity aliases and isolates conflicting messages', async (t) => {
   const valid = {
     id: 'msg_1', type: 'worker_done', from_handle: terminal, to_handle: 'run:run_1', run_id: 'run_1',

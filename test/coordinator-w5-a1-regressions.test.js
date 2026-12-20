@@ -1316,7 +1316,7 @@ for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit', 'stop 
     t.after(fake.cleanup);
     const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
     assert.equal(out.status, skip ? 'failed' : proven ? 'cancelled' : 'unknown');
-    assert.equal(out.result.steps.w.status, skip ? 'skipped' : 'cancelled');
+    assert.equal(out.result.steps.w.status, skip ? 'skipped' : proven ? 'cancelled' : 'awaiting_acceptance');
     assert.deepEqual(out.result.pendingCleanup.map((entry) => entry.dispatchId), proven ? [] : [dispatchId]);
     assert.equal(locks.list({ workspaceRoot }).length, proven ? 0 : 1);
     assert.equal(store.readControlReceipts(workflowId).receipts[0].outcome, 'applied');
@@ -1327,7 +1327,7 @@ for (const scenario of ['stop mismatch', 'stop proven', 'skip then exit', 'stop 
       assert.ok(showAt >= 0);
       assert.equal(borrowed ? stopAt === -1 : stopAt > showAt, true);
     }
-    if (!proven && !borrowed) {
+    if (scenario === 'skip then exit') {
       const fresh = initWorkflow(temp.home, workspaceRoot, plan);
       const successorRun = 'run_successor';
       const successor = makeFakeOrca([

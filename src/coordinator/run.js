@@ -846,7 +846,6 @@ export async function runCoordinator({
       const pendingCleanup = [];
       const stopErrors = [];
       for (const [stepId, st] of active) {
-        const awaitingAcceptance = st.status === 'awaiting_acceptance';
         const proof = await proveWorkerEnded(orca, st, runId, { forStop: true });
         if (proof.ended) {
           cancelStep(st, stopReason);
@@ -854,26 +853,44 @@ export async function runCoordinator({
           releaseStepWriteLock(stepId);
           continue;
         }
-        let stopError;
+
+        const stepErrors = proof.error === undefined ? [] : [proof.error];
+        let stopAttempted = false;
+        let stopProvenResult = false;
         if (proof.authorizedToStop) {
+          stopAttempted = true;
           try {
             const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
-            if (stopProven(stopResult, st.dispatchId)) {
-              cancelStep(st, stopReason);
-              st.window = 'released';
-              releaseStepWriteLock(stepId);
-              continue;
-            }
+            stopProvenResult = stopProven(stopResult, st.dispatchId);
           } catch (error) {
-            stopError = error.message;
-            stopErrors.push(stopError);
+            stepErrors.push(error?.message);
           }
         }
-        if (awaitingAcceptance) {
-          cancelStep(st, 'stop not proven');
+
+        if (stopProvenResult) {
+          cancelStep(st, stopReason);
+          st.window = 'released';
+          releaseStepWriteLock(stepId);
+          continue;
         }
+
+        if (stopAttempted) {
+          const proof2 = await proveWorkerEnded(orca, st, runId, { forStop: true });
+          if (proof2.ended) {
+            cancelStep(st, stopReason);
+            st.window = proof2.window;
+            releaseStepWriteLock(stepId);
+            continue;
+          }
+          if (proof2.error !== undefined) {
+            stepErrors.push(proof2.error);
+          }
+        }
+
+        const uniqueStepErrors = [...new Set(stepErrors.filter((error) => error !== undefined))];
         st.reason = 'stop not proven';
-        st.reasons = stopError ? [st.reason, stopError] : [st.reason];
+        st.reasons = [st.reason, ...uniqueStepErrors];
+        stopErrors.push(...uniqueStepErrors);
         pendingCleanup.push(buildCleanupEntry(st.dispatchId));
       }
 
@@ -888,7 +905,7 @@ export async function runCoordinator({
 
       return settle({
         status: 'unknown',
-        reasons: ['stop not proven', ...stopErrors],
+        reasons: ['stop not proven', ...new Set(stopErrors)],
         pendingCleanup,
         receipts: buildStopReceipts(req, remainingRequests, 'stop not proven'),
       });

@@ -1596,3 +1596,190 @@ test('write lock releases on proven stop and stays held for unverifiable rejecti
     temp.cleanup();
   }
 });
+
+test('takeover terminal ownership race preserves the replacement owner and warns for unsafe mismatches', async (t) => {
+  const stderr = [];
+  const write = process.stderr.write;
+  t.mock.method(process.stderr, 'write', function capture(chunk, ...args) {
+    stderr.push(String(chunk));
+    return write.call(this, chunk, ...args);
+  });
+
+  async function runCase({ terminalBarrier, replacement }) {
+    const stderrStart = stderr.length;
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const { store, workflowId } = initWorkflow(temp.home, workspace, {
+      version: 1,
+      steps: [{ id: 's1', agent: 'antigravity', task: 'Run.', access: 'read', accept: 'report' }],
+    });
+    const runId = `run_takeover_${replacement}`;
+    const terminal = 'term_shared';
+    const oldTerminal = 'term_old';
+    const terminalBarrierPath = path.join(temp.home, 'terminal-create.barrier');
+    const coordinatorBarrierPath = path.join(temp.home, 'coordinator.barrier');
+    store.appendEvent(workflowId, {
+      type: 'run_bound',
+      runId,
+      payload: { runId, coordinatorTerminal: oldTerminal },
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      runId,
+      coordinatorTerminal: oldTerminal,
+      paused: false,
+      steps: {
+        s1: {
+          status: 'pending',
+          attempt: 0,
+          dispatchId: null,
+          taskId: null,
+          terminal: null,
+          reason: null,
+          verdict: null,
+          summary: null,
+          evidence: [],
+          specFile: null,
+          startedAt: null,
+          endedAt: null,
+          lastActivityAt: null,
+          stalled: false,
+          question: null,
+          window: 'unknown',
+          attempts: [],
+        },
+      },
+    });
+    const fake = makeFakeOrca([
+      {
+        match: ['terminal', 'show'],
+        stdout: { ok: true, result: { terminal: { handle: oldTerminal, state: 'closed' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'create'],
+        ...(terminalBarrier ? { waitForFile: terminalBarrierPath } : {}),
+        spawnCommand: replacement !== 'none',
+        env: { ORCA_TERMINAL_HANDLE: terminal },
+        stdout: { ok: true, result: { terminal: { handle: terminal } } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-use'],
+        stdout: { ok: true, result: { runId, coordinatorHandle: terminal } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-current'],
+        stdout: { ok: true, result: { runId } },
+        exitCode: 0,
+      },
+      workerStartRule(runId, 'ctx_takeover', 'task_takeover'),
+      {
+        match: ['orchestration', 'check'],
+        waitForFile: coordinatorBarrierPath,
+        stdout: { ok: true, result: { messages: [doneMessage({
+          id: 'msg_takeover',
+          dispatchId: 'ctx_takeover',
+          taskId: 'task_takeover',
+          report: { summary: 'Done', evidence: [], checks: [], blockers: [] },
+        })] } },
+        exitCode: 0,
+      },
+      { match: ['terminal', 'close'], stdout: { ok: true, result: {} }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: terminal } });
+    const ownerPath = path.join(temp.home, 'workflows', workflowId, 'owner.json');
+    const launch = startTakeoverCoordinator({
+      workflowId,
+      home: temp.home,
+      env: fake.env,
+      readyTimeoutMs: 4000,
+    });
+
+    try {
+      const launcherOwner = await waitForCondition(() => {
+        const owner = store.readOwnership(workflowId);
+        return owner?.owner.startsWith('takeover:') ? owner : null;
+      }, 'takeover owner');
+      if (replacement === 'missing') {
+        store.releaseOwnership(workflowId, launcherOwner);
+      } else if (replacement === 'different') {
+        store.takeoverOwnership(workflowId, {
+          owner: 'coordinator:replacement',
+          pid: process.pid,
+          terminal: 'term_other',
+          expectedGeneration: launcherOwner.generation,
+        });
+      } else if (replacement === 'same') {
+        store.takeoverOwnership(workflowId, {
+          owner: 'coordinator:replacement',
+          pid: process.pid,
+          terminal,
+          expectedGeneration: launcherOwner.generation,
+        });
+      }
+      const replacementBytes = fs.existsSync(ownerPath) ? fs.readFileSync(ownerPath) : null;
+      if (terminalBarrier) {
+        fs.writeFileSync(terminalBarrierPath, 'release', 'utf8');
+      }
+
+      if (replacement === 'same') {
+        store.appendEvent(workflowId, {
+          type: 'run_taken_over',
+          runId,
+          payload: { coordinatorTerminal: terminal },
+        });
+        const result = await launch;
+        assert.equal(result.workflowId, workflowId);
+        assert.equal(result.status, 'running');
+        assert.equal(store.readOwnership(workflowId).terminal, terminal);
+        assert.notEqual(store.readOwnership(workflowId).generation, launcherOwner.generation);
+        assert.equal(fs.readFileSync(ownerPath).equals(replacementBytes), true);
+        assert.equal(stderr.slice(stderrStart).some((line) => line.includes('Ownership generation mismatch')), false);
+        fs.writeFileSync(coordinatorBarrierPath, 'release', 'utf8');
+      } else if (replacement === 'none') {
+        await waitForCondition(() => store.readOwnership(workflowId)?.terminal === terminal, 'launcher terminal');
+        store.appendEvent(workflowId, {
+          type: 'run_taken_over',
+          runId,
+          payload: { coordinatorTerminal: terminal },
+        });
+        const result = await launch;
+        assert.equal(result.workflowId, workflowId);
+        assert.equal(result.status, 'running');
+        const owner = store.readOwnership(workflowId);
+        const takeoverEvent = store.readEvents(workflowId).events.find((event) => event.type === 'takeover_initiated');
+        assert.equal(owner.terminal, terminal);
+        assert.equal(owner.generation, takeoverEvent.payload.generation);
+        assert.equal(stderr.slice(stderrStart).some((line) => line.includes('Ownership generation mismatch')), false);
+        fs.writeFileSync(coordinatorBarrierPath, 'release', 'utf8');
+      } else {
+        await assert.rejects(launch);
+        assert.match(stderr.slice(stderrStart).join(''), /Could not record takeover terminal/);
+        if (replacement === 'missing') {
+          assert.equal(fs.existsSync(ownerPath), false);
+        } else {
+          const ownerBytes = fs.readFileSync(ownerPath);
+          assert.equal(JSON.parse(ownerBytes).terminal, 'term_other');
+          assert.equal(ownerBytes.equals(replacementBytes), true);
+        }
+      }
+    } finally {
+      if (terminalBarrier && !fs.existsSync(terminalBarrierPath)) {
+        fs.writeFileSync(terminalBarrierPath, 'cleanup', 'utf8');
+      }
+      if (!fs.existsSync(coordinatorBarrierPath)) {
+        fs.writeFileSync(coordinatorBarrierPath, 'cleanup', 'utf8');
+      }
+      await Promise.allSettled([launch]);
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+
+  await runCase({ terminalBarrier: true, replacement: 'same' });
+  await runCase({ terminalBarrier: true, replacement: 'missing' });
+  await runCase({ terminalBarrier: true, replacement: 'different' });
+  await runCase({ terminalBarrier: false, replacement: 'none' });
+});

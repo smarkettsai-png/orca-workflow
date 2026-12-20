@@ -1272,13 +1272,22 @@ test('stop with two active dispatches and one unproven stop settles unknown with
     ],
   });
 
+  const { realWorkerShow } = await import('./helpers/worker-show-fixture.js');
   const fake = makeFakeOrca(
     [
       ...bindRules('run_stop_half'),
       workerStartRule('run_stop_half', 'ctx_ha', 'task_ha'),
-      ownedWorkerShowRule('run_stop_half', 'ctx_ha', 'task_ha'),
+      {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['ctx_ha', '--full'],
+        stdout: { ok: true, result: realWorkerShow({ runId: 'run_stop_half', dispatchId: 'ctx_ha', taskId: 'task_ha', terminal: 'term_ctx_ha', ended: false }) },
+      },
       workerStartRule('run_stop_half', 'ctx_hb', 'task_hb'),
-      ownedWorkerShowRule('run_stop_half', 'ctx_hb', 'task_hb'),
+      {
+        match: ['orchestration', 'worker-show'],
+        matchContains: ['ctx_hb', '--full'],
+        stdout: { ok: true, result: realWorkerShow({ runId: 'run_stop_half', dispatchId: 'ctx_hb', taskId: 'task_hb', terminal: 'term_ctx_hb', ended: false }) },
+      },
       {
         match: ['orchestration', 'check'],
         delayMs: 120,
@@ -1335,13 +1344,12 @@ test('stop with two active dispatches and one unproven stop settles unknown with
     const result = store.readLatestResult(workflowId);
     assert.equal(result.status, 'unknown');
     assert.equal(result.steps.a.status, 'cancelled');
+    assert.equal(result.steps.a.window, 'released');
     assert.equal(result.steps.b.status, 'running');
-    assert.deepEqual(result.pendingCleanup, [
-      {
-        dispatchId: 'ctx_hb',
-        hint: 'orca orchestration worker-show --dispatch ctx_hb --json',
-      },
-    ]);
+    assert.equal(result.steps.b.window, 'open');
+    assert.equal(result.steps.b.reasons[0], 'stop not proven');
+    assert.match(result.steps.b.reasons[1], /Still alive\.|No fake Orca rule matched/);
+    assert.deepEqual(result.pendingCleanup.map((entry) => entry.dispatchId), ['ctx_hb']);
 
     const stopCalls = fake.readCalls().filter((c) => c.argv[1] === 'worker-stop');
     assert.equal(stopCalls.length, 2);

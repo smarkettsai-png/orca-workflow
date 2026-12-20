@@ -152,8 +152,8 @@ export async function proveWorkerEnded(orca, step, runId, { forStop = false } = 
       return { ...unproven, ended: true, window: 'released', liveness };
     }
     return { ...unproven, authorizedToStop: forStop && canStopWorker(show, step), window, liveness };
-  } catch {
-    return unproven;
+  } catch (error) {
+    return { ...unproven, error: error?.message };
   }
 }
 

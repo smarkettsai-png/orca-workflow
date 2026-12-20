@@ -270,7 +270,21 @@ export async function startTakeoverCoordinator({
   try {
     store.updateOwnershipTerminal(workflowId, token, coordinatorTerminal);
   } catch (error) {
-    process.stderr.write(`Could not record takeover terminal for ${workflowId}: ${error.message}\n`);
+    let current = null;
+    if (error?.code === 'OWNERSHIP_MISMATCH') {
+      try {
+        current = store.readOwnership(workflowId);
+      } catch {
+        current = null;
+      }
+    }
+    const ownershipWasReplaced =
+      current !== null &&
+      current.generation !== token.generation &&
+      current.terminal === coordinatorTerminal;
+    if (!ownershipWasReplaced) {
+      process.stderr.write(`Could not record takeover terminal for ${workflowId}: ${error.message}\n`);
+    }
   }
   store.appendEvent(workflowId, {
     type: 'coordinator_terminal_created',

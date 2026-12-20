@@ -350,11 +350,21 @@ function readWorkerResult(result, runResult, command, requestedDispatch) {
   const values = (...fields) => records.flatMap((record) => fields.map((field) => record?.[field]));
   const dispatchId = agree('dispatchId', [...values('dispatchId', 'dispatch_id'), dispatch?.id]);
   if (dispatchId !== requestedDispatch) reject('dispatchId');
+  const terminalSources = records.flatMap((record) => ['terminal', 'assigneeHandle', 'assignee_handle', 'agentTerminalHandle', 'terminalHandle']
+    .map((field) => ({ field, value: record?.[field] })));
+  const terminalValues = terminalSources.flatMap(({ field, value }) => {
+    if (value === undefined) return [];
+    if (typeof value === 'string') return [value];
+    if (field === 'terminal' && isPlainObject(value) && value.handle === undefined) return [];
+    if (field === 'terminal' && isPlainObject(value)) return [value.handle];
+    reject('terminal');
+    return [];
+  });
   const identity = {
     dispatchId,
     taskId: agree('taskId', values('taskId', 'task_id')),
     runId: agree('runId', values('runId', 'run_id')),
-    terminal: agree('terminal', [...values('terminal', 'assigneeHandle', 'assignee_handle', 'agentTerminalHandle', 'terminalHandle'), terminalResource?.handle]),
+    terminal: agree('terminal', [...terminalValues, terminalResource?.handle]),
   };
   return { identity, agree, values, reject };
 }
