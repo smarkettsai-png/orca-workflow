@@ -3,6 +3,7 @@ import { validateReport } from '../accept/index.js';
 import { OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, findWriteConflicts } from '../plan/index.js';
+import { runGate } from '../gate/runner.js';
 import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
 import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
@@ -133,6 +134,8 @@ function createEmptyStepState() {
     terminal: null,
     agentWait: undefined,
     lockHeld: false,
+    gate: null,
+    gateFixes: 0,
     retryOfDispatchId: null,
     retryOfTaskId: null,
   };
@@ -286,6 +289,128 @@ export async function runCoordinator({
       return proof.ended;
     }
 
+    function requestCompact(step, st) {
+      if (
+        step.agent !== 'antigravity' ||
+        !step.gate ||
+        st.gateFixes >= 1 ||
+        !normalizeHandle(st.terminal) ||
+        typeof orca?.compact !== 'function'
+      ) {
+        return;
+      }
+      void Promise.resolve(orca.compact({ terminal: st.terminal, timeoutMs: 1000 })).catch(() => {});
+    }
+
+    async function dispatchGateFix(step, st, gateResult) {
+      if (step.agent !== 'antigravity' || st.gateFixes >= 1 || !st.dispatchId) {
+        return false;
+      }
+
+      const previousDispatchId = st.dispatchId;
+      const previousTaskId = st.taskId;
+      const fixPath = path.join(
+        resolvedHome,
+        'specs',
+        workflowId,
+        `${step.id}-gate-fix-${st.gateFixes + 1}.md`,
+      );
+      const evidence = JSON.stringify({
+        exitCode: gateResult.exitCode,
+        timedOut: gateResult.timedOut === true,
+        stdout: gateResult.stdout,
+        stderr: gateResult.stderr,
+        error: gateResult.error?.message ?? null,
+      });
+      const fixContent = [
+        `Fix the failed Node gate for workflow ${workflowId}, step ${step.id}.`,
+        '',
+        `Original goal: ${step.task}`,
+        `Gate command: ${step.gate.command}`,
+        `Gate result: ${evidence}`,
+        '',
+        'Keep the existing scope and workspace. Fix the implementation, then report worker_done with the same report format.',
+      ].join('\n');
+      ensureDir(path.dirname(fixPath));
+      writeFileAtomic(fixPath, fixContent);
+
+      let started;
+      let dispatchMode = 'follow_up';
+      try {
+        started = await orca.send({
+          dispatch: previousDispatchId,
+          subject: `Fix Node gate for ${step.id}`,
+          bodyFile: fixPath,
+        });
+      } catch (followUpError) {
+        dispatchMode = 'new_dispatch';
+        started = await orca.workerStart({
+          agent: step.agent,
+          worktree: 'current',
+          run: runId,
+          specFile: fixPath,
+          keepOpen: true,
+        });
+        started.followUpError = followUpError.message;
+      }
+
+      if (started.runId !== runId || !normalizeHandle(started.dispatchId) || !normalizeHandle(started.taskId)) {
+        throw new Error('AGY gate fix returned a conflicting Run, Task or Dispatch identity.');
+      }
+
+      st.gateFixes += 1;
+      st.attempts.push({
+        attempt: st.attempt,
+        dispatchId: previousDispatchId,
+        status: 'failed',
+        reason: `Node gate failed with exit code ${gateResult.exitCode ?? 'unknown'}.`,
+      });
+      oldDispatchIds.add(previousDispatchId);
+      dispatchToStepId.set(previousDispatchId, step.id);
+      st.attempt += 1;
+      st.dispatchId = started.dispatchId;
+      st.taskId = started.taskId;
+      st.terminal = started.terminal ?? null;
+      st.status = 'running';
+      st.reason = null;
+      st.reasons = [];
+      st.verdict = null;
+      st.summary = null;
+      st.evidence = [];
+      st.checks = [];
+      st.attachments = undefined;
+      st.startedAt = new Date().toISOString();
+      st.endedAt = null;
+      st.lastActivityAt = st.startedAt;
+      st.window = started.keptOpen === true ? 'retained' : 'open';
+      dispatchToStepId.set(started.dispatchId, step.id);
+      store.appendEvent(workflowId, {
+        type: 'gate_fix_dispatched',
+        runId,
+        stepId: step.id,
+        attempt: st.attempt,
+        taskId: st.taskId,
+        dispatchId: st.dispatchId,
+        payload: {
+          mode: dispatchMode,
+          previousDispatchId,
+          previousTaskId,
+          terminal: started.terminal ?? null,
+          keptOpen: started.keptOpen === true,
+          gate: {
+            command: step.gate.command,
+            passed: gateResult.passed,
+            exitCode: gateResult.exitCode,
+            stdout: gateResult.stdout,
+            stderr: gateResult.stderr,
+            timedOut: gateResult.timedOut === true,
+            error: gateResult.error?.message ?? null,
+          },
+        },
+      });
+      return true;
+    }
+
     function releaseStepWriteLock(stepId) {
       const step = stepById.get(stepId);
       const st = stepStates.get(stepId);
@@ -406,6 +531,8 @@ export async function runCoordinator({
           ...(st.agentWait !== undefined
             ? { agentWait: st.agentWait === null ? null : structuredClone(st.agentWait) }
             : {}),
+          gate: st.gate ? structuredClone(st.gate) : null,
+          gateFixes: st.gateFixes,
           ...(st.retryOfDispatchId ? { retryOfDispatchId: st.retryOfDispatchId } : {}),
           ...(st.retryOfTaskId ? { retryOfTaskId: st.retryOfTaskId } : {}),
         };
@@ -482,6 +609,8 @@ export async function runCoordinator({
           window: st.window ?? 'unknown',
           attempts: cloneAttempts(st.attempts),
           terminal: st.terminal ?? null,
+          gate: st.gate ? structuredClone(st.gate) : null,
+          gateFixes: st.gateFixes,
         };
       }
 
@@ -1471,6 +1600,7 @@ export async function runCoordinator({
             agent: step.agent,
             run: runId,
             ...(retryOf ? { retryOf, task: st.retryOfTaskId } : { specFile: specPath }),
+            ...(step.agent === 'antigravity' && step.gate ? { keepOpen: true } : {}),
           };
           started = await orca.workerStart(startParams);
           if (started.runId !== runId || (retryOf && started.taskId !== st.retryOfTaskId) ||
@@ -1767,6 +1897,87 @@ export async function runCoordinator({
           st.question = null;
           st.stalled = false;
 
+          if (validation.verdict === 'passed' && step.gate) {
+            requestCompact(step, st);
+            let gateResult;
+            try {
+              gateResult = await runGate(step.gate, source?.workspaceRoot);
+            } catch (error) {
+              gateResult = {
+                passed: false,
+                exitCode: null,
+                stdout: '',
+                stderr: '',
+                error,
+              };
+            }
+            const gateRecord = {
+              command: step.gate.command,
+              passed: gateResult.passed === true,
+              exitCode: gateResult.exitCode ?? null,
+              stdout: gateResult.stdout ?? '',
+              stderr: gateResult.stderr ?? '',
+              timedOut: gateResult.timedOut === true,
+              error: gateResult.error?.message ?? null,
+            };
+            st.gate = gateRecord;
+            if (!gateResult.passed) {
+              const gateEvidence = `Node gate ${step.gate.command} exited with ${gateResult.exitCode ?? 'unknown'}.`;
+              st.verdict = 'failed';
+              st.status = 'failed';
+              st.reason = gateEvidence;
+              st.reasons = [gateEvidence];
+              st.checks.push({
+                name: 'node-gate',
+                status: 'failed',
+                evidence: `${gateEvidence} stdout=${gateResult.stdout} stderr=${gateResult.stderr}`,
+              });
+              store.appendEvent(workflowId, {
+                type: 'gate_failed',
+                runId,
+                stepId: step.id,
+                attempt: st.attempt,
+                taskId: st.taskId ?? undefined,
+                dispatchId: st.dispatchId,
+                messageId: message.id,
+                payload: gateRecord,
+              });
+              try {
+                if (await dispatchGateFix(step, st, gateResult)) {
+                  changed = true;
+                  continue;
+                }
+              } catch (error) {
+                st.reason = `${gateEvidence} Fix dispatch failed: ${error.message}`;
+                st.reasons = [st.reason];
+                store.appendEvent(workflowId, {
+                  type: 'gate_fix_failed',
+                  runId,
+                  stepId: step.id,
+                  attempt: st.attempt,
+                  taskId: st.taskId ?? undefined,
+                  dispatchId: st.dispatchId,
+                  messageId: message.id,
+                  payload: { message: error.message },
+                });
+              }
+              await tryReleaseFailedStepWriteLock(step.id);
+              changed = true;
+              continue;
+            }
+
+            store.appendEvent(workflowId, {
+              type: 'gate_passed',
+              runId,
+              stepId: step.id,
+              attempt: st.attempt,
+              taskId: st.taskId ?? undefined,
+              dispatchId: st.dispatchId,
+              messageId: message.id,
+              payload: gateRecord,
+            });
+          }
+
           if (validation.verdict === 'passed') {
             st.status = 'accepted';
             st.reason = null;
@@ -1981,6 +2192,29 @@ export async function runCoordinator({
         return;
       }
 
+      if (ev.type === 'gate_passed' || ev.type === 'gate_failed') {
+        st.gate = ev.payload && typeof ev.payload === 'object' ? structuredClone(ev.payload) : null;
+        return;
+      }
+
+      if (ev.type === 'gate_fix_dispatched') {
+        st.gateFixes = Math.max(st.gateFixes, 1);
+        st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
+        if (ev.payload?.previousDispatchId) {
+          oldDispatchIds.add(ev.payload.previousDispatchId);
+          dispatchToStepId.set(ev.payload.previousDispatchId, stepId);
+        }
+        st.dispatchId = ev.dispatchId ?? st.dispatchId;
+        st.taskId = ev.taskId ?? st.taskId;
+        st.terminal = ev.payload?.terminal ?? st.terminal;
+        st.status = 'running';
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        st.window = ev.payload?.keptOpen === true ? 'retained' : 'open';
+        if (st.dispatchId) {
+          dispatchToStepId.set(st.dispatchId, stepId);
+        }
+        return;
+      }
       if (ev.type === 'dispatch_failed') {
         pendingIntents.delete(intentKey);
         st.status = 'unknown';
@@ -2426,6 +2660,8 @@ export async function runCoordinator({
           st.question = cloneQuestion(raw.question);
           st.window = typeof raw.window === 'string' ? raw.window : 'unknown';
           st.attempts = cloneAttempts(raw.attempts);
+          st.gate = raw.gate && typeof raw.gate === 'object' ? structuredClone(raw.gate) : null;
+          st.gateFixes = Number.isSafeInteger(raw.gateFixes) ? raw.gateFixes : 0;
           st.retryOfDispatchId = raw.retryOfDispatchId ?? null;
           st.retryOfTaskId = raw.retryOfTaskId ?? null;
           st.checks = Array.isArray(raw.checks) ? raw.checks : [];

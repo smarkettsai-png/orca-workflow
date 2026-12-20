@@ -8,6 +8,7 @@ const STEP_FIELDS = new Set([
   'dependsOn',
   'paths',
   'requiredChecks',
+  'gate',
 ]);
 const ALLOWED_AGENTS = new Set(['antigravity', 'copilot']);
 const ALLOWED_ACCESS = new Set(['read', 'write']);
@@ -489,6 +490,55 @@ export function validatePlan(input, options = {}) {
         }
       }
 
+      const gate = {};
+      if (hasOwn(rawStep, 'gate') && rawStep.gate !== undefined) {
+        if (!isPlainObject(rawStep.gate)) {
+          addDiagnostic(
+            diagnostics,
+            'INVALID_GATE',
+            candidateId,
+            `${fieldPrefix}gate`,
+            `Field "gate" in step ${stepLabel} must be an object with a command string.`,
+          );
+        } else {
+          if (!isNonEmptyString(rawStep.gate.command)) {
+            addDiagnostic(
+              diagnostics,
+              'INVALID_GATE_COMMAND',
+              candidateId,
+              `${fieldPrefix}gate.command`,
+              `Field "gate.command" in step ${stepLabel} must be a non-empty string.`,
+            );
+          } else {
+            gate.command = rawStep.gate.command;
+          }
+          if (hasOwn(rawStep.gate, 'timeoutMs') && rawStep.gate.timeoutMs !== undefined) {
+            if (!isPositiveInteger(rawStep.gate.timeoutMs)) {
+              addDiagnostic(
+                diagnostics,
+                'INVALID_GATE_TIMEOUT',
+                candidateId,
+                `${fieldPrefix}gate.timeoutMs`,
+                `Field "gate.timeoutMs" in step ${stepLabel} must be a positive integer.`,
+              );
+            } else {
+              gate.timeoutMs = rawStep.gate.timeoutMs;
+            }
+          }
+          for (const key of Object.keys(rawStep.gate)) {
+            if (key !== 'command' && key !== 'timeoutMs') {
+              addDiagnostic(
+                diagnostics,
+                'UNKNOWN_FIELD',
+                candidateId,
+                `${fieldPrefix}gate.${key}`,
+                `Unknown field "${key}" in gate for step ${stepLabel}.`,
+              );
+            }
+          }
+        }
+      }
+
       allDepChecks.push({
         stepId: candidateId,
         field: `${fieldPrefix}dependsOn`,
@@ -507,6 +557,7 @@ export function validatePlan(input, options = {}) {
           accept: rawStep.accept,
           dependsOn,
           requiredChecks,
+          ...(Object.keys(gate).length > 0 ? { gate } : {}),
         };
         uniqueNodes.push({ id: rawStep.id, index: i, dependsOn });
         normalizedSteps.push(normalized);

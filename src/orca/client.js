@@ -1054,6 +1054,31 @@ export function createOrcaClient(options = {}) {
       return parseTerminalCreate(result, res);
     },
 
+    async compact(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('compact params must be an object.');
+      }
+      const terminal = requireIdentifier(params.terminal, 'terminal');
+      const timeoutMs = validateOptionalTimeout(params.timeoutMs, 'timeoutMs') ?? 1000;
+      const waitSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+      const res = await exec([
+        'terminal',
+        'send',
+        '--environment',
+        'local',
+        '--terminal',
+        terminal,
+        '--text',
+        '/compact',
+        '--enter',
+        '--wait-submit',
+        String(waitSeconds),
+        '--json',
+      ], timeoutMs);
+      const result = parseJsonResult(res, 'terminal send compact');
+      return { ...result };
+    },
+
     async workerStop(params = {}) {
       if (!isPlainObject(params)) {
         throw invalidArg('workerStop params must be an object.');

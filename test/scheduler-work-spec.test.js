@@ -202,3 +202,25 @@ test('buildWorkSpec re-picks only allowed upstream fields and drops extra fields
   ]);
   assert.deepEqual(Object.keys(parsed[0]).sort(), ['attachments', 'evidence', 'stepId', 'summary']);
 });
+
+test('buildWorkSpec includes the Node gate without treating it as a worker required check', () => {
+  const spec = buildWorkSpec(
+    {
+      id: 'gated',
+      agent: 'antigravity',
+      task: 'Run the task.',
+      access: 'read',
+      paths: [],
+      accept: 'report',
+      requiredChecks: ['report-check'],
+      gate: { command: 'node -e "process.exit(0)"', timeoutMs: 1500 },
+    },
+    { ok: true, items: [] },
+    { workflowId: 'wf_gate', attempt: 1 },
+  );
+
+  assert.match(spec, /## Node Gate/);
+  assert.match(spec, /node -e/);
+  assert.match(spec, /Timeout: 1500ms/);
+  assert.match(spec, /Required checks/);
+});

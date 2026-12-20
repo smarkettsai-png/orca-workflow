@@ -134,6 +134,7 @@ test('client exposes only verified methods and omits unverified commands', () =>
       'runCreate',
       'runCurrent',
       'terminalCreate',
+      'compact',
       'terminalClose',
       'workerStop',
     ]) {
@@ -1161,6 +1162,37 @@ test('runCreate, runCurrent, terminalCreate, and workerStop send exact argv and 
       ],
     );
     assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('compact sends the bounded interactive command to the retained terminal', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca([
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+  ], { env: temp.env });
+
+  try {
+    const client = createOrcaClient({ argv: [process.execPath, path.resolve('test/fake-orca/fake-orca.js')], env: fake.env });
+    const result = await client.compact({ terminal: 'term_compact', timeoutMs: 1000 });
+    assert.deepEqual(result, { accepted: true });
+    const call = fake.readCalls()[0].argv;
+    assert.deepEqual(call, [
+      'terminal',
+      'send',
+      '--environment',
+      'local',
+      '--terminal',
+      'term_compact',
+      '--text',
+      '/compact',
+      '--enter',
+      '--wait-submit',
+      '1',
+      '--json',
+    ]);
   } finally {
     fake.cleanup();
     temp.cleanup();

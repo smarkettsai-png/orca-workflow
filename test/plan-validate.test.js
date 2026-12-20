@@ -493,3 +493,40 @@ test('validatePlan reports MISSING_FIELD for every absent required step field', 
     assert.equal(missing[0].stepId, omitted === 'id' ? null : validStep.id);
   }
 });
+
+test('validatePlan preserves and validates an optional Node gate', () => {
+  const result = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'gated',
+      agent: 'antigravity',
+      task: 'Run the gated task.',
+      access: 'read',
+      accept: 'report',
+      gate: { command: 'node -e "process.exit(0)"', timeoutMs: 2500 },
+    }],
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.plan.steps[0].gate, {
+    command: 'node -e "process.exit(0)"',
+    timeoutMs: 2500,
+  });
+  assertDeepFrozen(result.plan.steps[0].gate);
+
+  for (const gate of [null, [], { command: '' }, { command: 'ok', timeoutMs: 0 }]) {
+    const invalid = validatePlan({
+      version: 1,
+      steps: [{
+        id: 'gated',
+        agent: 'antigravity',
+        task: 'Run the gated task.',
+        access: 'read',
+        accept: 'report',
+        gate,
+      }],
+    });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.plan, null);
+  }
+});
