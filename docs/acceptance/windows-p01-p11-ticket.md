@@ -6,6 +6,39 @@
 
 Orca Computer Use 可用於輔助觀察及操作 Orca、Pi 或其他 Windows 應用程式的可見介面。它不能取代 workflow CLI 狀態證據、模型請求計數或內部故障注入測試。
 
+## 已知驗收差異：管理畫面包含已完成 workflow
+
+### 現象
+
+目前 `/orca-workflow` 管理畫面會列出隔離 store 中的所有有效 workflow，包含 `succeeded`、`failed`、`cancelled` 與仍在執行中的項目。截圖若顯示多筆且全部已完成，與目前實作一致。
+
+原版 workflow 的預期體驗是主列表主要顯示仍在工作的 workflow。已完成 workflow 通常不應與 active workflow 混在同一個主要列表中。
+
+### 目前證據
+
+- `src/pi/screen.js` 的 `loadListRows()` 直接讀取 `store.listWorkflows()`，目前沒有依終態過濾
+- `src/store/store.js` 的 `listWorkflows()` 會列出所有有效 workflow 目錄，並依建立時間排序
+- `[*]` 或 `[ ]` 只表示 workflow 是否由目前 Pi session 建立，不表示是否仍在工作
+- `skills/orca-workflow/SKILL.md` 目前描述管理畫面會列出所有 local workflows 並保留 reload 後的歷史
+
+### 本次驗收判定
+
+- 這是已知的 UI 行為差異，不在本輪驗收期間修正
+- 驗收時記錄實際列表內容，不把已完成項目出現在列表中判定為 workflow state failure
+- P01–P11 仍依 CLI 的 workflow、Run、Task、Dispatch、receipt、result 與資源回收證據判定
+- 若案例要求只顯示 active workflow，該項記為 `PARTIAL`，並引用本節作為差異證據
+- 不因這項 UI 差異重跑已完成案例或修改實機狀態
+
+### 後續一次性修復方向
+
+1. 讓主列表預設只顯示非終態 workflow
+2. 保留 CLI `list`、`status` 與 `result` 讀取歷史 workflow 的能力
+3. 對尚未確認交付的已完成 workflow 保留明確的待處理提示，避免結果遺失
+4. 另提供歷史 workflow 入口或篩選，讓使用者仍可查看已完成、失敗與取消的 workflow
+5. 新增 UI 測試，涵蓋 active、succeeded、failed、cancelled 與未確認交付項目的排序及可見性
+
+本修復排在本輪 Windows P01–P11 實機驗收之後集中處理。當前驗收不修改相關程式碼。
+
 ## Scope
 
 - 平台：Windows
