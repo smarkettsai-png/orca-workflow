@@ -516,6 +516,41 @@ test('stop while running settles cancelled when worker-stop returns closed_agent
   }
 });
 
+test('stop authorizes real worker-show not_requested terminal state', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const activeShow = realWorkerShow({
+    runId: 'run_stop_not_requested', dispatchId: 'ctx_stop_not_requested', taskId: 'task_worker_1',
+    terminal: 'term_worker_1', ended: false,
+  });
+  activeShow.terminalState = 'not_requested';
+  activeShow.terminalResource.releaseState = 'not_requested';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stop_not_requested' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stop_not_requested' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_stop_not_requested', dispatchId: 'ctx_stop_not_requested' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: ['--full'], stdout: { ok: true, result: activeShow } },
+    { match: ['orchestration', 'check'], delayMs: 250, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-stop'], stdout: { ok: true, result: { dispatchId: 'ctx_stop_not_requested', state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_not_requested' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForStepStatus(store, workflowId, 'scan', 'running');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_not_requested', action: 'stop', stepId: null,
+      expectedAttempt: null, snapshotSeq: 2,
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    assert.ok(fake.readCalls().some((call) => call.argv[1] === 'worker-stop'));
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
 test('stop while running settles unknown when worker-stop fails with stop_unknown', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));

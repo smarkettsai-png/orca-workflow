@@ -9,7 +9,7 @@ export const WINDOW_STATES = Object.freeze([
 ]);
 
 const SETTLED_STEP_STATUSES = new Set(['accepted', 'failed', 'skipped', 'cancelled']);
-const LIVE_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready']);
+const LIVE_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready', 'not_requested']);
 const RETAINED_TERMINAL_STATES = new Set(['retained', 'kept_open']);
 const LIVE_LIVENESS_STATES = new Set(['alive', 'running', 'live']);
 const ENDED_LIVENESS_STATES = new Set(['exited', 'stopped', 'dead']);
