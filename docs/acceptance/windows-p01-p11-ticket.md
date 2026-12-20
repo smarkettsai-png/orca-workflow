@@ -532,21 +532,185 @@ Pass：
 - 重複事件不產生第二次交付
 - 正常路徑只交付一次
 
+## Windows Live Acceptance Notes
+
+### P01：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p01-win-20261220-092414`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t012608774z-0000-59eff882135b`
+- Run：`run_004d05e0c479`
+- Task：`task_2ddcb7369951`
+- Dispatch：`ctx_a37d6e52a4a8`
+- attempt：`1`
+- 實際：單一 antigravity worker 唯讀檢查 `package.json`，回報四項欄位，workflow `succeeded`，worker verdict `passed`
+- CLI：`status` 為 `succeeded`，兩次 `result --json` 內容一致，result version `1`
+- 清理：coordinator 與 worker terminal 均已關閉，`connected: false`、`writable: false`，`exitCause.kind: operator_close`，workflow status 的 worker window 為 `released`
+- 結果：PASS
+- 瑕疵紀錄：`status` 已顯示 `window: released`，但既有 `result` 快照仍顯示 `window: open`。實際 terminal 已關閉，保留此結果快照同步差異供後續修復。
+
+### P02：部分完成，待完成三狀態驗證
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p02-win-20261220-093039`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- 已完成：Pi 閒置時提交 workflow，以及 Pi 正在處理普通模型請求時提交 workflow
+- workflow：`20261220t013422208z-0000-f6070d73dc9b`（閒置）
+- 閒置 Run：`run_2afbe7c30afe`
+- 閒置 Task：`task_5a885cd156e8`
+- 閒置 Dispatch：`ctx_167b08f86d1a`
+- busy workflow：`20261220t013741988z-0000-83100fbe100a`
+- busy Run：`run_41952db429ee`
+- busy Task：`task_b843558a38cb`
+- busy Dispatch：`ctx_655d9e1ca3f9`
+- busy attempt：`1`
+- 實際：兩回合結果都進入目前 Pi 對話，兩個 workflow 都為 `succeeded`，worker verdict 都為 `passed`，各有檔案 evidence，且無 workflow blocker
+- 工作區基線：ticket 的 P01/P02 紀錄在 busy 回合前已由本驗收流程寫入，因此 worker 的 `git status --short` 只能證明本任務未再產生可見變更，不能單獨證明回合前工作區乾淨
+- 未完成：Pi 有未送出文字時提交。依目前 Pi UI 能力，沒有在保留輸入框 draft 的同時提交 `OrcaAgent` 的操作入口。另開第二個 Pi 會改變 session，結果不會交付到原對話，因此不作為正式證據。可補充測試為先提交 workflow，再於執行中輸入未送出文字，確認結果交付不改寫 draft，但此替代測試不能取代原條件。
+- 主代理模型請求計數與三狀態完整交付證據尚未完成。
+- 結果：BLOCKED
+
+### P03：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p03-win-20261220-094311`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t015409942z-0000-def1e1a143cc`
+- Run：`run_7ec0a83d3ae2`
+- coordinator terminal：`term_e6f3d66a-0de9-41f0-85d3-bdb975413746`
+- maxParallel：`2`
+- step-a：Task `task_a2f95c9e68c3`，Dispatch `ctx_27cfe6d880db`，attempt `1`，started `01:54:11.289Z`，settled `01:54:32.717Z`
+- step-b：Task `task_ff61461f780d`，Dispatch `ctx_7e52c3d8d59c`，attempt `1`，started `01:54:15.067Z`，settled `01:54:46.140Z`，先等待約 5 秒
+- summary：Task `task_5b8c499cd876`，Dispatch `ctx_6a66b99e0081`，attempt `1`，started `01:54:46.148Z`，settled `01:55:15.035Z`
+- 實際：step-a 與 step-b 有重疊執行時間，summary 在兩者完成後才啟動，依賴順序為 `["step-a", "step-b"]`
+- 結果：三個 step 都是 `succeeded` / `passed`，summary 只執行一次，四個欄位依上游來源正確彙整
+- CLI：兩次 `result --json` 內容一致，result version `1`
+- 清理：三個 worker tab 已明確關閉。`inspect --release` 因 Orca `worker-show` 的 `terminal` 欄位衝突回傳 `ORCA_INVALID_OUTPUT`，保留為回收 API 瑕疵紀錄。coordinator 已退出。
+- 結果：PASS
+
+### P04：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p04-win-20261220-095710`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t020144656z-0000-b5992d403240`
+- Run：`run_ac92071c6f9a`
+- question-step：Task `task_9d5f2dba7575`，Dispatch `ctx_7dafcae61da4`，attempt `1`
+- parallel-step：Task `task_9d514d58734f`，Dispatch `ctx_800e2422ef72`，attempt `1`
+- resume-summary：Task `task_adeaccb5d3ce`，Dispatch `ctx_8ffab5ad4b3b`，attempt `1`
+- 實際：question-step 以真實 AGY 原生問題取得人工回答 `APPROVE`，parallel-step 在問題等待期間獨立完成 8 秒等待與唯讀檢查，summary 在兩者完成後彙整
+- 結果：三個 step 都是 `passed`，原生 prompt 與 workflow question 已區分，沒有重派，原 Dispatch 恢復完成
+- CLI：workflow `succeeded`，結果完成且單次交付
+- 清理：三個 worker tab 已關閉，coordinator 已退出
+- 結果：PASS
+
+### P05：FAILED
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p05-win-20261220-100504`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t020518893z-0000-e779b8f8a731`
+- Run：`run_49fa32bb1e13`
+- Task：`task_e99e713ef728`
+- Dispatch：`ctx_fe35171b934e`
+- attempt：`1`
+- 實際：真實 worker 回報 P05-1、P05-2、P05-3 三個進度檢查點，並完成唯讀等待與輸出
+- 控制：`stop` request `req_f3a663f2-a7e1-480e-8d97-feaa9f34c337` 回條為 `applied`，但理由是 `stop not proven`
+- 結果：workflow 進入 `unknown`，worker 後來自行完成，不能證明取消成功，違反 P05 取消驗收
+- 清理：透過 Orca UI／terminal 實際確認 worker 已完成，並關閉 worker tab。workflow 狀態仍保留 `unknown` 與 `pendingCleanup`
+- 結果：FAILED
+
+### P06：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p06-win-20261220-100809`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t020826454z-0000-72270b6433be`
+- Run：`run_cb12d8774785`
+- missing-evidence：Task `task_f3a765eead66`，Dispatch `ctx_fea73b7c8c8f`，`failed`，原因 `Report evidence must not be empty.`
+- failed-check：Task `task_1dd58792788e`，Dispatch `ctx_1d70283b0145`，檢查結果為 failed，未讓整體誤報成功
+- review-rejection：Task `task_ea69bc48d392`，Dispatch `ctx_84a70e031e00`，人工拒絕後 `failed`
+- identity-mismatch：Task `task_40a4186fbeee`，Dispatch `ctx_96f8030b6b5c`，故意不符身分檢查，未讓整體成功
+- 結果：workflow `failed`，四類失敗都阻擋成功路徑，沒有下游誤執行
+- 清理：四個 worker tab 已關閉，coordinator 已退出
+- 結果：PASS
+
+### P07：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p07-win-20261220-101134`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t021145512z-0000-ca4e546fb92f`
+- Run：`run_a2b039deabb9`
+- Task：`task_31ced736b228`
+- Dispatch：`ctx_7ec310a3ad60`
+- attempt：`1`
+- 實際：關閉 coordinator tab 後，原 worker 完成但尚未交付。`resume --yes` 接管原 Run，保留原 Task／Dispatch／attempt，沒有重派
+- 結果：workflow `succeeded`，worker verdict `passed`
+- 清理：worker tab 已關閉。takeover 時有 `Ownership generation mismatch` 訊息，但新 coordinator 仍完成接管與結果落盤
+- 結果：PASS
+
+### P08：PARTIAL
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p08-win-20261220-101522`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t021537896z-0000-4e2091716cd1`
+- Run：`run_7b64eb9bb78b`
+- receipt-source：Task `task_0389b025761e`，Dispatch `ctx_68fe0563af3d`
+- late-notification：Task `task_292ece8c8b44`，Dispatch `ctx_ba49bbd6a38f`
+- 實際：兩個真實 worker 都成功完成，分別產生 receipt-source 與 late-notification 證據，兩次 `result --json` 一致
+- 缺口：未完成遺失收據、消費後未落盤、同時接管與重播通知的受控故障注入
+- 清理：兩個 worker tab 已關閉，coordinator 已退出
+- 結果：PARTIAL
+
+### P09：FAILED
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p09-win-20261220-101631`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t021646792z-0000-7192bafb05ec`
+- Run：`run_55f743634cbc`
+- Task：`task_32e3ea2b5ff3`
+- Dispatch：`ctx_5611cb483451`
+- 實際：取消 request `req_7f200feb-e27d-413c-998b-8a1e5b832ddc` 回條為 `applied`，但理由是 `stop not proven`
+- 結果：workflow `unknown`，保留 `pendingCleanup`，不能證明程序與視窗資源已安全回收
+- 清理：worker tab 已關閉，保留 workflow 的 unknown／pendingCleanup 證據
+- 結果：FAILED
+
+### P10：PASS
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p10-win-20261220-101216`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t021229412z-0000-a7e3fc6e395f`
+- Run：`run_a8b061eb4da4`
+- Task：`task_6bb98acf4c7a`
+- Dispatch：`ctx_6a4fc68c927f`
+- 實際：CJK、空白、雙引號、單引號、多行內容與 Windows 路徑均保留，workspace boundary 檢查通過，未執行不受信任報告文字
+- 結果：workflow `succeeded`，worker verdict `passed`
+- 清理：worker tab 已關閉，coordinator 已退出
+- 結果：PASS
+
+### P11：PARTIAL
+
+- 隔離目錄：`C:/Users/smark/.pi/tmp/agy/orca-workflow/p11-win-20261220-101319`
+- 版本：Node `v24.19.0`、Orca `1.4.314`、Pi `1.10.0`、AGY `1.6.1`、workflow `0.1.0`
+- workflow：`20261220t021330085z-0000-d1eb0294337c`
+- Run：`run_2116801023e6`
+- Task：`task_cf586dca7de3`
+- Dispatch：`ctx_3617e4679042`
+- 實際：worker 只讀一次並回報唯一 marker `P11-ONCE`，兩次 `result --json` 完全一致，結果版本 `1`
+- 缺口：尚未以真實 Pi UI 完成 reload、對話切換與重複事件注入
+- 清理：worker tab 已關閉，coordinator 已退出
+- 結果：PARTIAL
+
 ## Acceptance Matrix
 
 | 案例 | Windows Pass 必要證據 | Computer Use 輔助 | 狀態 |
 | --- | --- | --- | --- |
-| P01 | 真實單步、一次結果、兩種分頁退出、CLI result | 可觀察 Orca/Pi 視窗 | 待執行 |
-| P02 | 閒置、忙碌、輸入三狀態，主代理模型請求為 0 | 可觀察輸入焦點 | 待執行 |
-| P03 | 真實平行、逆序、依賴彙整、一次整合 | 可觀察多個 worker tab | 待執行 |
-| P04 | question/native prompt 區分、原 Dispatch 恢復、無重派 | accessibility tree、按鍵、聚焦 | 待執行 |
-| P05 | 進度、輸出、控制、快捷鍵、取消 | 按鍵、畫面 tree、screenshots | 待執行 |
-| P06 | 四種失敗均阻擋成功與下游 | 觀察管理畫面錯誤 | 待執行 |
-| P07 | Pi/coordinator 中斷、ownership 核對、安全 takeover | 觀察 tab 與窗口 | 待執行 |
-| P08 | 四種受控故障注入及資源收據 | 只做視覺資源觀察 | 部分可用 |
-| P09 | 完成、保留、失聯、身分不明、取消資源矩陣 | 觀察窗口和 terminal | 待執行 |
-| P10 | 資料邊界、Shell、編碼、無默默降級 | 不適用於主要證據 | 待執行 |
-| P11 | reload、切換、重複事件、一次交付 | 觀察 Pi/Orca UI | 待執行 |
+| P01 | 真實單步、一次結果、兩種分頁退出、CLI result | 可觀察 Orca/Pi 視窗 | PASS |
+| P02 | 閒置、忙碌、輸入三狀態，主代理模型請求為 0 | 可觀察輸入焦點 | BLOCKED |
+| P03 | 真實平行、逆序、依賴彙整、一次整合 | 可觀察多個 worker tab | PASS |
+| P04 | question/native prompt 區分、原 Dispatch 恢復、無重派 | accessibility tree、按鍵、聚焦 | PASS |
+| P05 | 進度、輸出、控制、快捷鍵、取消 | 按鍵、畫面 tree、screenshots | FAILED |
+| P06 | 四種失敗均阻擋成功與下游 | 觀察管理畫面錯誤 | PASS |
+| P07 | Pi/coordinator 中斷、ownership 核對、安全 takeover | 觀察 tab 與窗口 | PASS |
+| P08 | 四種受控故障注入及資源收據 | 只做視覺資源觀察 | PARTIAL |
+| P09 | 完成、保留、失聯、身分不明、取消資源矩陣 | 觀察窗口和 terminal | FAILED |
+| P10 | 資料邊界、Shell、編碼、無默默降級 | 不適用於主要證據 | PASS |
+| P11 | reload、切換、重複事件、一次交付 | 觀察 Pi/Orca UI | PARTIAL |
 
 ## Overall Windows Pass
 
@@ -573,18 +737,18 @@ Windows Phase 3 只有在以下條件全部滿足後才可標記通過：
 
 ## Definition of Done
 
-- [ ] Windows 版本與隔離目錄已記錄
-- [ ] P01 已判定
-- [ ] P02 已判定
-- [ ] P03 已判定
-- [ ] P04 已判定
-- [ ] P05 已判定
-- [ ] P06 已判定
-- [ ] P07 已判定
-- [ ] P08 已判定
-- [ ] P09 已判定
-- [ ] P10 已判定
-- [ ] P11 已判定
+- [x] Windows 版本與隔離目錄已記錄
+- [x] P01 已判定
+- [ ] P02 已判定（目前為 BLOCKED，Pi UI 無法在保留未送出輸入時提交 workflow）
+- [x] P03 已判定
+- [x] P04 已判定
+- [x] P05 已判定
+- [x] P06 已判定
+- [x] P07 已判定
+- [x] P08 已判定
+- [x] P09 已判定
+- [x] P10 已判定
+- [x] P11 已判定
 - [ ] 每個案例有去識別證據
 - [ ] 未將自動化測試當作 Windows 實機證據
 - [ ] 未將 Computer Use 輔助觀察當作完整 workflow 證據
