@@ -223,4 +223,41 @@ test('buildWorkSpec includes the Node gate without treating it as a worker requi
   assert.match(spec, /node -e/);
   assert.match(spec, /Timeout: 1500ms/);
   assert.match(spec, /Required checks/);
+  assert.match(spec, /bounded repair attempt/i);
+  assert.doesNotMatch(spec, /awaiting acceptance for human review/i);
+});
+
+test('buildWorkSpec describes automated gate flow for AGY gated review step while keeping human review for generic review step', () => {
+  const agyGatedReview = buildWorkSpec(
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Update module.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      requiredChecks: [],
+      gate: { command: 'npm test' },
+    },
+    { ok: true, items: [] },
+    { workflowId: 'wf_agy_gate', attempt: 1 },
+  );
+  assert.match(agyGatedReview, /Automatically validated by the coordinator/);
+  assert.match(agyGatedReview, /without manual review/);
+  assert.doesNotMatch(agyGatedReview, /awaiting acceptance for human review/i);
+
+  const genericReview = buildWorkSpec(
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Update module.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      requiredChecks: [],
+    },
+    { ok: true, items: [] },
+    { workflowId: 'wf_generic_review', attempt: 1 },
+  );
+  assert.match(genericReview, /Stops in awaiting acceptance for human review/);
 });

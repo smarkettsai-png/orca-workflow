@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { validatePlan } from '../src/plan/index.js';
+import { isAgyGatedStep, validatePlan } from '../src/plan/index.js';
 
 function assertDeepFrozen(value, seen = new Set()) {
   if (value === null || typeof value !== 'object' || seen.has(value)) {
@@ -529,4 +529,80 @@ test('validatePlan preserves and validates an optional Node gate', () => {
     assert.equal(invalid.ok, false);
     assert.equal(invalid.plan, null);
   }
+});
+
+test('validatePlan allows write report mode only for AGY steps with a valid gate', () => {
+  const agyGatedReport = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit and gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: 'node -e "process.exit(0)"' },
+    }],
+  });
+  assert.equal(agyGatedReport.ok, true);
+  assert.equal(isAgyGatedStep(agyGatedReport.plan.steps[0]), true);
+
+  const agyGatedReview = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit with legacy review field and gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      gate: { command: 'node -e "process.exit(0)"' },
+    }],
+  });
+  assert.equal(agyGatedReview.ok, true);
+  assert.equal(isAgyGatedStep(agyGatedReview.plan.steps[0]), true);
+
+  const agyUngatedReport = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit without gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+    }],
+  });
+  assert.equal(agyUngatedReport.ok, false);
+  assert.ok(agyUngatedReport.diagnostics.some((d) => d.code === 'INVALID_WRITE_ACCEPT'));
+
+  const copilotGatedReport = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'copilot',
+      task: 'Edit with copilot and gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: 'node -e "process.exit(0)"' },
+    }],
+  });
+  assert.equal(copilotGatedReport.ok, false);
+  assert.ok(copilotGatedReport.diagnostics.some((d) => d.code === 'INVALID_WRITE_ACCEPT'));
+
+  const agyInvalidGateReport = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit with invalid gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: '   ' },
+    }],
+  });
+  assert.equal(agyInvalidGateReport.ok, false);
+  assert.ok(agyInvalidGateReport.diagnostics.some((d) => d.code === 'INVALID_GATE_COMMAND'));
 });

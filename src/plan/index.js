@@ -1,4 +1,4 @@
-export { validatePlan } from './validate.js';
+export { isAgyGatedStep, validatePlan } from './validate.js';
 export {
   checkWritePaths,
   findWriteConflicts,

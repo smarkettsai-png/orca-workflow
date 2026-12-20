@@ -27,6 +27,15 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+export function isAgyGatedStep(step) {
+  return (
+    isPlainObject(step) &&
+    step.agent === 'antigravity' &&
+    isPlainObject(step.gate) &&
+    isNonEmptyString(step.gate.command)
+  );
+}
+
 function isPositiveInteger(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
@@ -365,16 +374,6 @@ export function validatePlan(input, options = {}) {
         acceptValue = rawStep.accept;
       }
 
-      if (accessValue === 'write' && acceptValue === 'report') {
-        addDiagnostic(
-          diagnostics,
-          'INVALID_WRITE_ACCEPT',
-          candidateId,
-          `${fieldPrefix}accept`,
-          `Write step ${stepLabel} must use accept "review".`,
-        );
-      }
-
       const dependsOn = [];
       if (hasOwn(rawStep, 'dependsOn') && rawStep.dependsOn !== undefined) {
         if (!Array.isArray(rawStep.dependsOn)) {
@@ -537,6 +536,20 @@ export function validatePlan(input, options = {}) {
             }
           }
         }
+      }
+
+      if (
+        accessValue === 'write' &&
+        acceptValue === 'report' &&
+        !isAgyGatedStep({ agent: rawStep.agent, gate })
+      ) {
+        addDiagnostic(
+          diagnostics,
+          'INVALID_WRITE_ACCEPT',
+          candidateId,
+          `${fieldPrefix}accept`,
+          `Write step ${stepLabel} must use accept "review" unless agent "antigravity" defines a valid gate.`,
+        );
       }
 
       allDepChecks.push({

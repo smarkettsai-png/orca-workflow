@@ -6,8 +6,9 @@ import test from 'node:test';
 import { runCoordinator } from '../src/coordinator/index.js';
 import { validatePlan } from '../src/plan/index.js';
 import { runGate } from '../src/gate/runner.js';
-import { createStore, newWorkflowId } from '../src/store/index.js';
+import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
+import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
 function makeWorkspace() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gate-'));
@@ -167,6 +168,236 @@ test('coordinator falls back to one new AGY dispatch when follow-up is unavailab
     assert.equal(calls.filter((call) => call.argv[0] === 'orchestration' && call.argv[1] === 'worker-start').length, 2);
     const { events } = store.readEvents(workflowId);
     assert.equal(events.find((event) => event.type === 'gate_fix_dispatched').payload.mode, 'new_dispatch');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+function initWorkflow(home, workspace, steps) {
+  const validated = validatePlan({ version: 1, steps });
+  assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
+  const store = createStore(home);
+  const workflowId = newWorkflowId();
+  store.initWorkflow(workflowId, {
+    plan: validated.plan,
+    source: {
+      submittedAt: new Date().toISOString(),
+      workspaceRoot: workspace,
+      submitterTerminal: 'term_submit',
+      host: 'cli',
+    },
+  });
+  store.appendEvent(workflowId, { type: 'submitted', payload: { host: 'cli' } });
+  const initSteps = {};
+  for (const step of validated.plan.steps) {
+    initSteps[step.id] = { status: 'pending', attempt: 0, dispatchId: null, taskId: null, reason: null };
+  }
+  store.writeSnapshot(workflowId, {
+    status: 'starting',
+    runId: null,
+    coordinatorTerminal: null,
+    steps: initSteps,
+  });
+  return { store, workflowId };
+}
+
+function assertNoReviewState(result, snapshot, events) {
+  const serializedResult = JSON.stringify(result);
+  const serializedEvents = JSON.stringify(events);
+  assert.equal(serializedResult.includes('needs_review'), false);
+  assert.equal(serializedEvents.includes('needs_review'), false);
+  assert.equal(events.some((event) => event.type === 'step_awaiting_acceptance'), false);
+  for (const step of Object.values(snapshot.steps)) {
+    assert.notEqual(step.status, 'awaiting_acceptance');
+    assert.notEqual(step.verdict, 'needs_review');
+  }
+}
+
+test('AGY gated write step with legacy accept review passes gate, releases lock, and dispatches downstream without awaiting_acceptance', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      gate: { command: nodeCommand("process.stdout.write('gate-ok')") },
+    },
+    {
+      id: 'verify',
+      agent: 'antigravity',
+      task: 'Verify downstream.',
+      access: 'read',
+      accept: 'report',
+      dependsOn: ['edit'],
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const editDone = doneMessage({ id: 'msg_edit', dispatchId: 'ctx_edit_1', taskId: 'task_edit_1' });
+  const verifyDone = doneMessage({ id: 'msg_verify', dispatchId: 'ctx_verify_1', taskId: 'task_verify_1' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_agy_pass' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_agy_pass' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_edit_1', taskId: 'task_edit_1', runId: 'run_agy_pass', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_edit_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [editDone] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_verify_1', taskId: 'task_verify_1', runId: 'run_agy_pass', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_verify_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [verifyDone] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_agy_pass' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.status, 'succeeded');
+    assert.equal(out.result.steps.edit.status, 'accepted');
+    assert.equal(out.result.steps.edit.verdict, 'passed');
+    assert.equal(out.result.steps.edit.gate.passed, true);
+    assert.equal(out.result.steps.edit.gate.exitCode, 0);
+    assert.equal(out.result.steps.verify.status, 'accepted');
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+
+    const snapshot = store.readSnapshot(workflowId);
+    const { events } = store.readEvents(workflowId);
+    assertNoReviewState(out.result, snapshot, events);
+    assert.deepEqual(
+      events.filter((e) => ['gate_passed', 'step_accepted', 'settled'].includes(e.type)).map((e) => `${e.type}:${e.stepId ?? 'wf'}`),
+      ['gate_passed:edit', 'step_accepted:edit', 'step_accepted:verify', 'settled:wf'],
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('AGY gated write step fails and settles after repair limit without awaiting_acceptance, updating write lock and releasing after post-stop proof', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const counterFile = path.join(workspace, 'gate-count.txt');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: nodeCommand(`const fs = require('node:fs'); const f = ${JSON.stringify(counterFile)}; const n = (fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) : 0) + 1; fs.writeFileSync(f, String(n)); process.stderr.write('fail-' + n); process.exit(4);`),
+      },
+    },
+    {
+      id: 'downstream',
+      agent: 'antigravity',
+      task: 'Should stay blocked.',
+      access: 'read',
+      accept: 'report',
+      dependsOn: ['edit'],
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_initial', dispatchId: 'ctx_edit_1', taskId: 'task_edit_1' });
+  const repaired = doneMessage({ id: 'msg_repaired', dispatchId: 'ctx_edit_2', taskId: 'task_edit_2' });
+  const endedShow = realWorkerShow({ dispatchId: 'ctx_edit_2', runId: 'run_agy_fail', taskId: 'task_edit_2', terminal: 'term_edit_1', ended: true });
+  endedShow.owned = true;
+  endedShow.liveness = 'exited';
+  endedShow.projection.liveness.verdict = 'exited';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_agy_fail' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_agy_fail' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_edit_1', taskId: 'task_edit_1', runId: 'run_agy_fail', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_edit_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_edit_1', dispatchId: 'ctx_edit_2', taskId: 'task_edit_2', runId: 'run_agy_fail', state: 'ready', terminal: 'term_edit_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [repaired] } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShow }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_agy_fail' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'failed');
+    assert.equal(out.result.status, 'failed');
+    assert.equal(out.result.steps.edit.status, 'failed');
+    assert.equal(out.result.steps.edit.verdict, 'failed');
+    assert.equal(out.result.steps.edit.attempt, 2);
+    assert.equal(out.result.steps.edit.gateFixes, 1);
+    assert.equal(out.result.steps.edit.gate.passed, false);
+    assert.equal(out.result.steps.edit.gate.exitCode, 4);
+    assert.equal(out.result.steps.edit.gate.stderr, 'fail-2');
+    assert.ok(out.result.steps.edit.checks.some((c) => c.name === 'node-gate' && c.status === 'failed' && c.evidence.includes('fail-2')));
+    assert.equal(out.result.steps.downstream.status, 'pending');
+    assert.match(out.result.steps.downstream.reasons[0], /Dependency "edit" failed/);
+    assert.deepEqual(out.result.pendingCleanup, []);
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    assert.equal(fs.readFileSync(counterFile, 'utf8'), '2');
+
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length, 1);
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 1);
+    const showCall = calls.find((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-show');
+    assert.ok(showCall);
+    assert.equal(showCall.argv[showCall.argv.indexOf('--dispatch') + 1], 'ctx_edit_2');
+
+    const snapshot = store.readSnapshot(workflowId);
+    const { events } = store.readEvents(workflowId);
+    assertNoReviewState(out.result, snapshot, events);
+    assert.deepEqual(
+      events.filter((e) => ['gate_failed', 'gate_fix_dispatched', 'step_failed', 'settled'].includes(e.type)).map((e) => e.type),
+      ['gate_failed', 'gate_fix_dispatched', 'gate_failed', 'step_failed', 'settled'],
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('AGY gated write step retains write lock and records pendingCleanup when repair worker stop is not proven', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: nodeCommand("process.stderr.write('still-bad'); process.exit(2)") },
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_initial', dispatchId: 'ctx_edit_1', taskId: 'task_edit_1' });
+  const repaired = doneMessage({ id: 'msg_repaired', dispatchId: 'ctx_edit_2', taskId: 'task_edit_2' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_agy_lock' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_agy_lock' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_edit_1', taskId: 'task_edit_1', runId: 'run_agy_lock', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_edit_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_edit_1', dispatchId: 'ctx_edit_2', taskId: 'task_edit_2', runId: 'run_agy_lock', state: 'ready', terminal: 'term_edit_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [repaired] } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_edit_2', runId: 'run_agy_lock', taskId: 'task_edit_2', terminal: 'term_edit_1', ended: false }) }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_agy_lock' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'failed');
+    assert.equal(out.result.steps.edit.status, 'failed');
+    assert.equal(out.result.steps.edit.verdict, 'failed');
+    const held = writeLocks.list({ workspaceRoot: workspace });
+    assert.equal(held.length, 1);
+    assert.equal(held[0].dispatchId, 'ctx_edit_2');
+    assert.equal(held[0].attempt, 2);
+    assert.equal(out.result.pendingCleanup.length, 1);
+    assert.equal(out.result.pendingCleanup[0].dispatchId, 'ctx_edit_2');
+
+    const snapshot = store.readSnapshot(workflowId);
+    const { events } = store.readEvents(workflowId);
+    assert.equal(snapshot.steps.edit.lockHeld, true);
+    assertNoReviewState(out.result, snapshot, events);
   } finally {
     fake.cleanup();
     temp.cleanup();

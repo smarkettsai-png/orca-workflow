@@ -28,7 +28,7 @@ unit = { id, goal, files, lines, dependsOn, test }
 
 1. **派工前**：確認相依皆已 accepted、檔案不衝突、gate 可執行、執行器支援所需能力。缺能力即回報 pending，不降級成只看報告。現行 DWF 寫入走手動 `worker-start`，須調整入口才會套用新流程。
 2. **實作完成**：驗證當前單元、嘗試及回報。確認 worker 停止寫入，保留工作樹及寫入鎖。`worker_done` 結算 Orca 任務，不等於 DWF 單元通過。`requiredChecks` 不能替代 gate。
-3. **初驗**：由 runtime 實跑固定命令。正常退出且退出碼為 0 才進入原驗收流程。需審查的單元仍需審查；只有 accepted 放行下游。共用資源的 gate 序列化。
+3. **初驗**：由 runtime 實跑固定命令。正常退出且退出碼為 0 才通過並放行下游。AGY gated 單元（`isAgyGatedStep`：`agent === 'antigravity'` 且具備有效 `gate.command`）不產生 `needs_review` 或進入 `awaiting_acceptance`，即使計畫帶 `accept: 'review'` 亦由 gate 結果自動決定驗收或失敗返工；並允許 AGY gated 寫入單元直接使用 `accept: 'report'`。非 AGY gated 的通用 OrcaWorkflow `review` 單元維持人工審查語意。共用資源的 gate 序列化。
 4. **一次返工**：可修復的 gate 失敗且未熔斷，記錄修復意圖、扣一次額度，再按下節選擇會話。每次都附可獨立理解的交接資料：原目標、原範圍、工作樹、已改檔案、實作決策、失敗命令、退出碼與限長去敏摘要；輸出只當資料。返工不得擴權或改驗收標準。
 5. **重驗與結算**：核對返工回報，重跑原 gate。通過走相同驗收；再失敗則該單元 failed，列入 pending 並阻擋其下游。獨立單元仍可推進。主代理最終審查 diff、整合及跑完整驗證。
 

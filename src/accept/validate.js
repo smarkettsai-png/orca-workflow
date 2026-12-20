@@ -1,3 +1,5 @@
+import { isAgyGatedStep } from '../plan/index.js';
+
 const VALID_CHECK_STATUSES = new Set(['passed', 'failed', 'skipped']);
 const VALID_ACCEPT_MODES = new Set(['report', 'review']);
 
@@ -182,7 +184,7 @@ export function validateReport(step, receipt, report, expected) {
   }
 
   return {
-    verdict: step.accept === 'review' ? 'needs_review' : 'passed',
+    verdict: step.accept === 'review' && !isAgyGatedStep(step) ? 'needs_review' : 'passed',
     reasons: [],
   };
 }

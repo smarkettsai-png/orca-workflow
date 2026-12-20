@@ -2,7 +2,7 @@ import path from 'node:path';
 import { validateReport } from '../accept/index.js';
 import { OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
-import { checkWritePaths, findWriteConflicts } from '../plan/index.js';
+import { checkWritePaths, findWriteConflicts, isAgyGatedStep } from '../plan/index.js';
 import { runGate } from '../gate/runner.js';
 import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
@@ -291,8 +291,7 @@ export async function runCoordinator({
 
     function requestCompact(step, st) {
       if (
-        step.agent !== 'antigravity' ||
-        !step.gate ||
+        !isAgyGatedStep(step) ||
         st.gateFixes >= 1 ||
         !normalizeHandle(st.terminal) ||
         typeof orca?.compact !== 'function'
@@ -303,7 +302,7 @@ export async function runCoordinator({
     }
 
     async function dispatchGateFix(step, st, gateResult) {
-      if (step.agent !== 'antigravity' || st.gateFixes >= 1 || !st.dispatchId) {
+      if (!isAgyGatedStep(step) || st.gateFixes >= 1 || !st.dispatchId) {
         return false;
       }
 
@@ -384,6 +383,15 @@ export async function runCoordinator({
       st.lastActivityAt = st.startedAt;
       st.window = started.keptOpen === true ? 'retained' : 'open';
       dispatchToStepId.set(started.dispatchId, step.id);
+      if (step.access === 'write' && source?.workspaceRoot) {
+        writeLocks.updateDispatch({
+          workflowId,
+          stepId: step.id,
+          workspaceRoot: source.workspaceRoot,
+          dispatchId: started.dispatchId,
+          attempt: st.attempt,
+        });
+      }
       store.appendEvent(workflowId, {
         type: 'gate_fix_dispatched',
         runId,
@@ -1600,7 +1608,7 @@ export async function runCoordinator({
             agent: step.agent,
             run: runId,
             ...(retryOf ? { retryOf, task: st.retryOfTaskId } : { specFile: specPath }),
-            ...(step.agent === 'antigravity' && step.gate ? { keepOpen: true } : {}),
+            ...(isAgyGatedStep(step) ? { keepOpen: true } : {}),
           };
           started = await orca.workerStart(startParams);
           if (started.runId !== runId || (retryOf && started.taskId !== st.retryOfTaskId) ||
@@ -1962,6 +1970,16 @@ export async function runCoordinator({
                 });
               }
               await tryReleaseFailedStepWriteLock(step.id);
+              store.appendEvent(workflowId, {
+                type: 'step_failed',
+                runId,
+                stepId: step.id,
+                attempt: st.attempt,
+                taskId: st.taskId ?? undefined,
+                dispatchId: st.dispatchId,
+                messageId: message.id,
+                payload: { verdict: st.verdict, reasons: st.reasons },
+              });
               changed = true;
               continue;
             }

@@ -1,3 +1,5 @@
+import { isAgyGatedStep } from '../plan/index.js';
+
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -112,7 +114,11 @@ function formatAcceptanceSection(step) {
   const requiredChecks = Array.isArray(step.requiredChecks) ? step.requiredChecks : [];
   const lines = [`- Accept mode: \`${step.accept}\``];
 
-  if (step.accept === 'report') {
+  if (isAgyGatedStep(step)) {
+    lines.push(
+      '- Mode rule: Automatically validated by the coordinator after the Orca completion receipt succeeds, the JSON report satisfies the contract below, and the Node gate exits with code 0. A failed gate triggers a bounded repair attempt (at most 1) and otherwise settles as failed without manual review.',
+    );
+  } else if (step.accept === 'report') {
     lines.push(
       '- Mode rule: Automatically accepted once the Orca completion receipt succeeds and the JSON report satisfies the contract below.',
     );

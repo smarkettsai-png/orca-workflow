@@ -192,3 +192,55 @@ test('validateReport rejects duplicate check entries, empty evidence, and malfor
   assert.ok(badTop.reasons.some((r) => /accept mode/.test(r)));
   assert.ok(badTop.reasons.some((r) => /Report must be an object/.test(r)));
 });
+
+test('validateReport returns passed instead of needs_review only for AGY steps with a valid gate', () => {
+  const agyGatedReview = validateReport(
+    makeStep({
+      agent: 'antigravity',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      gate: { command: 'npm test' },
+    }),
+    makeReceipt({ filesModified: ['src/app.js'] }),
+    makeReport(),
+    { dispatchId: 'ctx_100' },
+  );
+  assert.deepEqual(agyGatedReview, { verdict: 'passed', reasons: [] });
+
+  const agyUngatedReview = validateReport(
+    makeStep({ agent: 'antigravity', access: 'write', paths: ['src/app.js'], accept: 'review' }),
+    makeReceipt({ filesModified: ['src/app.js'] }),
+    makeReport(),
+    { dispatchId: 'ctx_100' },
+  );
+  assert.deepEqual(agyUngatedReview, { verdict: 'needs_review', reasons: [] });
+
+  const agyBlankGateReview = validateReport(
+    makeStep({
+      agent: 'antigravity',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      gate: { command: '   ' },
+    }),
+    makeReceipt({ filesModified: ['src/app.js'] }),
+    makeReport(),
+    { dispatchId: 'ctx_100' },
+  );
+  assert.deepEqual(agyBlankGateReview, { verdict: 'needs_review', reasons: [] });
+
+  const copilotGatedReview = validateReport(
+    makeStep({
+      agent: 'copilot',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'review',
+      gate: { command: 'npm test' },
+    }),
+    makeReceipt({ agent: 'copilot', filesModified: ['src/app.js'] }),
+    makeReport(),
+    { dispatchId: 'ctx_100' },
+  );
+  assert.deepEqual(copilotGatedReview, { verdict: 'needs_review', reasons: [] });
+});

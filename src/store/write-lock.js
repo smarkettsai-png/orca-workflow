@@ -250,7 +250,11 @@ export function createWriteLockManager(root, options = {}) {
 
   function updateDispatch(input) {
     return modifyHolder(input, 'updated', ({ filePath, data }) => {
-      writeFileAtomic(filePath, JSON.stringify({ ...data, dispatchId: input.dispatchId }));
+      writeFileAtomic(filePath, JSON.stringify({
+        ...data,
+        dispatchId: input.dispatchId,
+        ...(Number.isSafeInteger(input.attempt) ? { attempt: input.attempt } : {}),
+      }));
     });
   }
 
