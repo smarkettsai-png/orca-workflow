@@ -27,6 +27,8 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+const GATE_COMMAND_PLATFORMS = new Set(['windows', 'unix']);
+
 function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, stepLabel) {
   if (isNonEmptyString(value)) {
     return value;
@@ -43,8 +45,11 @@ function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, step
   }
 
   const command = {};
-  for (const platform of ['windows', 'unix']) {
-    if (hasOwn(value, platform) && !isNonEmptyString(value[platform])) {
+  for (const platform of GATE_COMMAND_PLATFORMS) {
+    if (!hasOwn(value, platform)) {
+      continue;
+    }
+    if (!isNonEmptyString(value[platform])) {
       addDiagnostic(
         diagnostics,
         'INVALID_GATE_COMMAND',
@@ -52,7 +57,7 @@ function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, step
         `${fieldPrefix}gate.command.${platform}`,
         `Field "gate.command.${platform}" in step ${stepLabel} must be a non-empty string.`,
       );
-    } else if (isNonEmptyString(value[platform])) {
+    } else {
       command[platform] = value[platform];
     }
   }
@@ -67,7 +72,7 @@ function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, step
     return null;
   }
   for (const key of Object.keys(value)) {
-    if (key !== 'windows' && key !== 'unix') {
+    if (!GATE_COMMAND_PLATFORMS.has(key)) {
       addDiagnostic(
         diagnostics,
         'UNKNOWN_FIELD',
@@ -81,8 +86,17 @@ function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, step
 }
 
 function isValidGateCommand(value) {
-  return isNonEmptyString(value) ||
-    (isPlainObject(value) && ['windows', 'unix'].some((platform) => isNonEmptyString(value[platform])));
+  if (isNonEmptyString(value)) {
+    return true;
+  }
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  return (
+    keys.length > 0 &&
+    keys.every((key) => GATE_COMMAND_PLATFORMS.has(key) && isNonEmptyString(value[key]))
+  );
 }
 
 export function isAgyGatedStep(step) {

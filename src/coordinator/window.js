@@ -9,11 +9,20 @@ export const WINDOW_STATES = Object.freeze([
 ]);
 
 const SETTLED_STEP_STATUSES = new Set(['accepted', 'failed', 'skipped', 'cancelled']);
+const SETTLED_WORKER_STATES = new Set(['completed', 'succeeded', 'failed', 'stopped', 'cancelled', 'settled']);
 const LIVE_TERMINAL_STATES = new Set(['open', 'active', 'running', 'ready', 'not_requested']);
 const RETAINED_TERMINAL_STATES = new Set(['retained', 'kept_open']);
 const LIVE_LIVENESS_STATES = new Set(['alive', 'running', 'live']);
 const ENDED_LIVENESS_STATES = new Set(['exited', 'stopped', 'dead']);
 const ENDED_TERMINAL_STATES = new Set(['released', 'already_released', 'closed', 'recycled', 'auto_released']);
+const NON_RETENTION_OWNERSHIP_VETOES = new Set([
+  'borrowed',
+  'unowned',
+  'reused',
+  'ownership_transferred',
+  'unsupervised',
+]);
+const RETENTION_OWNERSHIP_VETOES = new Set(['retained', 'kept_open']);
 
 export function deriveWindowState(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
@@ -95,12 +104,58 @@ export function isBorrowedOrUnownedWorker(workerInfo) {
   return workerInfo.observation?.exactWorker === false || hasWorkerOwnershipVeto(workerInfo);
 }
 
-function hasWorkerOwnershipVeto(workerInfo) {
+function hasOwnershipVeto(workerInfo, { allowRetained = false } = {}) {
+  if (
+    workerInfo.owned === false ||
+    workerInfo.borrowed === true ||
+    (!allowRetained && (workerInfo.retained === true || workerInfo.keptOpen === true))
+  ) {
+    return true;
+  }
   const identities = [workerInfo.reason, workerInfo.mode, workerInfo.state];
-  return workerInfo.owned === false ||
-    workerInfo.borrowed === true || workerInfo.retained === true || workerInfo.keptOpen === true ||
-    identities.some((value) => typeof value === 'string' &&
-      ['borrowed', 'unowned', 'reused', 'ownership_transferred', 'unsupervised', 'retained', 'kept_open'].includes(value.trim().toLowerCase()));
+  return identities.some((value) => {
+    if (typeof value !== 'string') {
+      return false;
+    }
+    const normalized = value.trim().toLowerCase();
+    return NON_RETENTION_OWNERSHIP_VETOES.has(normalized) ||
+      (!allowRetained && RETENTION_OWNERSHIP_VETOES.has(normalized));
+  });
+}
+
+function hasWorkerOwnershipVeto(workerInfo) {
+  return hasOwnershipVeto(workerInfo);
+}
+
+export function canReleaseRetainedWorker(workerInfo) {
+  if (!workerInfo || typeof workerInfo !== 'object') {
+    return false;
+  }
+  if (workerInfo.observation?.exactWorker === false || hasOwnershipVeto(workerInfo, { allowRetained: true })) {
+    return false;
+  }
+  const liveness = typeof workerInfo.liveness === 'string' ? workerInfo.liveness.trim().toLowerCase() : '';
+  const termState =
+    typeof workerInfo.terminalState === 'string' ? workerInfo.terminalState.trim().toLowerCase() : '';
+  const workerState = typeof workerInfo.state === 'string' ? workerInfo.state.trim().toLowerCase() : '';
+  const rawWindow = typeof workerInfo.window === 'string' ? workerInfo.window.trim().toLowerCase() : '';
+  const retained =
+    workerInfo.keptOpen === true ||
+    workerInfo.retained === true ||
+    RETAINED_TERMINAL_STATES.has(termState) ||
+    rawWindow === 'retained';
+  if (!retained) {
+    return false;
+  }
+  if (
+    rawWindow === 'open' ||
+    rawWindow === 'unknown' ||
+    LIVE_TERMINAL_STATES.has(termState) ||
+    (termState.length > 0 && !RETAINED_TERMINAL_STATES.has(termState) && termState !== 'reclaimable')
+  ) {
+    return false;
+  }
+  return ENDED_LIVENESS_STATES.has(liveness) && SETTLED_WORKER_STATES.has(workerState);
 }
 
 function isNonEmptyId(value) {
@@ -133,13 +188,22 @@ function canStopWorker(show, step) {
     step.window !== 'retained' && !hasWorkerOwnershipVeto(show);
 }
 
-export async function proveWorkerEnded(orca, step, runId, { forStop = false } = {}) {
-  const unproven = { ended: false, authorizedToStop: false, window: undefined, liveness: undefined };
+export async function proveWorkerEnded(orca, step, runId, { forStop = false, allowReleaseRetained = false } = {}) {
+  const unproven = {
+    ended: false,
+    authorizedToStop: false,
+    releasableRetained: false,
+    window: undefined,
+    liveness: undefined,
+  };
   if (typeof orca?.workerShow !== 'function' || !isNonEmptyId(step?.dispatchId)) {
     return unproven;
   }
   try {
-    const show = await orca.workerShow({ dispatch: step.dispatchId, ...(forStop ? { full: true } : {}) });
+    const show = await orca.workerShow({
+      dispatch: step.dispatchId,
+      ...(forStop || allowReleaseRetained ? { full: true } : {}),
+    });
     if (!verifyWorkerIdentity(show, step, runId)) {
       return unproven;
     }
@@ -151,7 +215,13 @@ export async function proveWorkerEnded(orca, step, runId, { forStop = false } = 
     if (await isOperatorClosed(orca, step, show, window)) {
       return { ...unproven, ended: true, window: 'released', liveness };
     }
-    return { ...unproven, authorizedToStop: forStop && canStopWorker(show, step), window, liveness };
+    return {
+      ...unproven,
+      authorizedToStop: forStop && canStopWorker(show, step),
+      releasableRetained: allowReleaseRetained && canReleaseRetainedWorker(show),
+      window,
+      liveness,
+    };
   } catch (error) {
     return { ...unproven, error: error?.message };
   }

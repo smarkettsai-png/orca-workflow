@@ -632,4 +632,82 @@ test('validatePlan accepts platform-specific gate commands', () => {
     unix: './gradlew test',
   });
   assert.equal(isAgyGatedStep(result.plan.steps[0]), true);
+
+  for (const singlePlatform of [{ windows: 'gradlew.bat test' }, { unix: './gradlew test' }]) {
+    const single = validatePlan({
+      version: 1,
+      steps: [{
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Single-platform gate.',
+        access: 'write',
+        paths: ['src/app.js'],
+        accept: 'report',
+        gate: { command: singlePlatform },
+      }],
+    });
+    assert.equal(single.ok, true);
+    assert.deepEqual(single.plan.steps[0].gate.command, singlePlatform);
+    assert.equal(isAgyGatedStep(single.plan.steps[0]), true);
+  }
+
+  const invalidPartial = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Invalid partial platform gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: { windows: 'gradlew.bat test', unix: '   ' } },
+    }],
+  });
+  assert.equal(invalidPartial.ok, false);
+  assert.ok(invalidPartial.diagnostics.some((d) => d.code === 'INVALID_GATE_COMMAND' && d.field === 'gate.command.unix'));
+
+  const unknownKey = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Unknown platform key.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: { command: { windows: 'gradlew.bat test', linux: './gradlew test' } },
+    }],
+  });
+  assert.equal(unknownKey.ok, false);
+  assert.ok(unknownKey.diagnostics.some((d) => d.code === 'UNKNOWN_FIELD' && d.field === 'gate.command.linux'));
+
+  const inheritedOnly = Object.create({ windows: 'gradlew.bat test' });
+  const inheritedRes = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Inherited platform key.',
+      access: 'read',
+      accept: 'report',
+      gate: { command: inheritedOnly },
+    }],
+  });
+  assert.equal(inheritedRes.ok, false);
+  assert.ok(inheritedRes.diagnostics.some((d) => d.code === 'INVALID_GATE_COMMAND'));
+
+  assert.equal(
+    isAgyGatedStep({
+      agent: 'antigravity',
+      gate: { command: { windows: 'gradlew.bat test', unix: '   ' } },
+    }),
+    false,
+  );
+  assert.equal(
+    isAgyGatedStep({
+      agent: 'antigravity',
+      gate: { command: { windows: 'gradlew.bat test', linux: './gradlew test' } },
+    }),
+    false,
+  );
 });

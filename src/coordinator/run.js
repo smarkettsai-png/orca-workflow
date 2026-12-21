@@ -3,7 +3,7 @@ import { validateReport } from '../accept/index.js';
 import { OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, findWriteConflicts, isAgyGatedStep } from '../plan/index.js';
-import { runGate } from '../gate/runner.js';
+import { resolveGateCommand, runGate } from '../gate/runner.js';
 import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../scheduler/index.js';
 import { resolveHome } from '../state/home.js';
 import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
@@ -50,6 +50,17 @@ const SCHEDULER_VALID_STATUSES = new Set([
   'skipped',
   'cancelled',
 ]);
+
+function formatGateCommand(command, resolvedCommand) {
+  if (typeof resolvedCommand === 'string' && resolvedCommand.trim().length > 0) {
+    return resolvedCommand;
+  }
+  return typeof command === 'string' ? command : JSON.stringify(command);
+}
+
+function isNonRepairableGateError(error) {
+  return error?.code === 'GATE_PLATFORM_UNSUPPORTED' || error instanceof TypeError;
+}
 
 function normalizeHandle(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
@@ -321,11 +332,12 @@ export async function runCoordinator({
         stderr: gateResult.stderr,
         error: gateResult.error?.message ?? null,
       });
+      const commandLabel = formatGateCommand(step.gate.command, gateResult.command);
       const fixContent = [
         `Fix the failed Node gate for workflow ${workflowId}, step ${step.id}.`,
         '',
         `Original goal: ${step.task}`,
-        `Gate command: ${step.gate.command}`,
+        `Gate command: ${commandLabel}`,
         `Gate result: ${evidence}`,
         '',
         'Keep the existing scope and workspace. Fix the implementation, then report worker_done with the same report format.',
@@ -381,7 +393,9 @@ export async function runCoordinator({
       st.startedAt = new Date().toISOString();
       st.endedAt = null;
       st.lastActivityAt = st.startedAt;
-      st.window = started.keptOpen === true ? 'retained' : 'open';
+      st.window = started.keptOpen === true || (dispatchMode === 'follow_up' && st.window === 'retained')
+        ? 'retained'
+        : 'open';
       dispatchToStepId.set(started.dispatchId, step.id);
       if (step.access === 'write' && source?.workspaceRoot) {
         writeLocks.updateDispatch({
@@ -406,7 +420,7 @@ export async function runCoordinator({
           terminal: started.terminal ?? null,
           keptOpen: started.keptOpen === true,
           gate: {
-            command: gateResult.command ?? step.gate.command,
+            command: commandLabel,
             passed: gateResult.passed,
             exitCode: gateResult.exitCode,
             stdout: gateResult.stdout,
@@ -440,10 +454,90 @@ export async function runCoordinator({
       }
     }
 
+    function isWorkflowRetainedDispatch(step, events, stepId, dispatchId) {
+      if (!dispatchId) {
+        return false;
+      }
+      if (events.some((ev) => ev.stepId === stepId && ev.type === 'window_kept_open' &&
+          (!ev.dispatchId || ev.dispatchId === dispatchId))) {
+        return false;
+      }
+      if (isAgyGatedStep(step)) {
+        return true;
+      }
+      const retainedDispatches = new Set();
+      for (const ev of events) {
+        if (ev.stepId !== stepId) {
+          continue;
+        }
+        const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+        if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
+          retainedDispatches.add(evDispatch);
+        } else if (ev.type === 'gate_fix_dispatched' && evDispatch) {
+          if (ev.payload?.keptOpen === true ||
+              (ev.payload?.mode === 'follow_up' && retainedDispatches.has(ev.payload?.previousDispatchId))) {
+            retainedDispatches.add(evDispatch);
+          }
+        }
+      }
+      return retainedDispatches.has(dispatchId);
+    }
+
+    async function releaseRetainedWorker(st, expectedRun = runId) {
+      if (typeof orca?.workerRelease !== 'function' || !normalizeHandle(st?.dispatchId)) {
+        return { released: false, window: st?.window };
+      }
+      try {
+        const result = await orca.workerRelease({ dispatch: st.dispatchId });
+        if (result?.dispatchId === st.dispatchId && result?.state === 'released') {
+          return { released: true, window: 'released' };
+        }
+        return { released: false, window: result?.state === 'retained' ? 'retained' : st?.window };
+      } catch {
+        const recheck = await proveWorkerEnded(orca, st, expectedRun);
+        if (recheck.ended) {
+          return { released: true, window: recheck.window ?? 'released' };
+        }
+        return { released: false, window: recheck.window ?? st?.window };
+      }
+    }
+
     async function tryReleaseFailedStepWriteLock(stepId) {
+      const step = stepById.get(stepId);
       const st = stepStates.get(stepId);
-      if (await workerEnded(st)) {
+      if (!st?.dispatchId) {
+        return;
+      }
+      const { events, tailCorrupt } = store.readEvents(workflowId);
+      const allowReleaseRetained = !tailCorrupt &&
+        isWorkflowRetainedDispatch(step, events, stepId, st.dispatchId);
+      const proof = await proveWorkerEnded(orca, st, runId, { allowReleaseRetained });
+      if (proof.window !== undefined) {
+        st.window = proof.window;
+      }
+      if (proof.ended) {
         releaseStepWriteLock(stepId);
+        return;
+      }
+      if (allowReleaseRetained && proof.releasableRetained) {
+        const releaseResult = await releaseRetainedWorker(st, runId);
+        if (releaseResult.released) {
+          st.window = releaseResult.window;
+          store.appendEvent(workflowId, {
+            type: 'worker_released',
+            ...(runId !== null ? { runId } : {}),
+            stepId,
+            attempt: st.attempt,
+            ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+            dispatchId: st.dispatchId,
+            payload: {
+              window: releaseResult.window,
+              releasedBy: workflowId,
+              reason: 'step_failed',
+            },
+          });
+          releaseStepWriteLock(stepId);
+        }
       }
     }
 
@@ -455,22 +549,73 @@ export async function runCoordinator({
       const writer = snapshot?.steps?.[holder.stepId];
       if (!TERMINAL_WORKFLOW_STATUSES.has(snapshot?.status) || !RECLAIMABLE_WRITER_STATUSES.has(writer?.status) ||
           writer.attempt !== holder.attempt || writer.dispatchId !== holder.dispatchId ||
-          store.readOwnership(holder.workflowId) || !(await workerEnded(writer, snapshot.runId))) {
+          store.readOwnership(holder.workflowId)) {
         return false;
       }
-      const claim = store.acquireOwnership(holder.workflowId, { owner, pid: process.pid });
+      const holderPlan = store.readPlan(holder.workflowId);
+      const holderStep = holderPlan?.steps?.find((entry) => entry.id === holder.stepId) ?? null;
+      const { events: holderEvents, tailCorrupt } = store.readEvents(holder.workflowId);
+      const allowReleaseRetained = !tailCorrupt &&
+        isWorkflowRetainedDispatch(holderStep, holderEvents, holder.stepId, holder.dispatchId);
+      const proof = await proveWorkerEnded(orca, writer, snapshot.runId, { allowReleaseRetained });
+      if (!proof.ended && !proof.releasableRetained) {
+        return false;
+      }
+      let claim;
       try {
-        const latest = store.readSnapshot(holder.workflowId);
-        if (latest.lastSeq !== snapshot.lastSeq || latest.steps[holder.stepId]?.dispatchId !== holder.dispatchId ||
-            latest.steps[holder.stepId].attempt !== holder.attempt || latest.status !== snapshot.status) {
+        claim = store.acquireOwnership(holder.workflowId, { owner, pid: process.pid });
+      } catch (error) {
+        if (error?.code === 'OWNERSHIP_HELD') {
           return false;
         }
+        throw error;
+      }
+      try {
+        const latest = store.readSnapshot(holder.workflowId);
+        const latestWriter = latest?.steps?.[holder.stepId];
+        if (!TERMINAL_WORKFLOW_STATUSES.has(latest?.status) || !RECLAIMABLE_WRITER_STATUSES.has(latestWriter?.status) ||
+            latest.lastSeq !== snapshot.lastSeq || latestWriter?.dispatchId !== holder.dispatchId ||
+            latestWriter?.attempt !== holder.attempt) {
+          return false;
+        }
+        const holderSource = store.readSource(holder.workflowId);
+        if (!holderSource?.workspaceRoot) {
+          return false;
+        }
+        let nextWindow = proof.window ?? latestWriter.window;
+        let releasedWorker = false;
+        if (!proof.ended && proof.releasableRetained) {
+          const releaseResult = await releaseRetainedWorker(latestWriter, latest.runId);
+          if (!releaseResult.released) {
+            return false;
+          }
+          nextWindow = releaseResult.window;
+          releasedWorker = true;
+        }
         const { released } = writeLocks.release({
-          workflowId: holder.workflowId, stepId: holder.stepId, workspaceRoot: store.readSource(holder.workflowId).workspaceRoot,
+          workflowId: holder.workflowId,
+          stepId: holder.stepId,
+          workspaceRoot: holderSource.workspaceRoot,
         });
         if (released) {
           latest.steps[holder.stepId].lockHeld = false;
-          latest.steps[holder.stepId].window = writer.window;
+          latest.steps[holder.stepId].window = nextWindow;
+          if (releasedWorker) {
+            store.appendEvent(holder.workflowId, {
+              type: 'worker_released',
+              ...(latest.runId ? { runId: latest.runId } : {}),
+              stepId: holder.stepId,
+              attempt: latestWriter.attempt,
+              ...(latestWriter.taskId ? { taskId: latestWriter.taskId } : {}),
+              dispatchId: latestWriter.dispatchId,
+              payload: {
+                window: nextWindow,
+                releasedBy: workflowId,
+                reason: 'reclaimed_stopped_writer',
+              },
+            });
+            delete latest.lastSeq;
+          }
           store.writeSnapshot(holder.workflowId, latest);
         }
         return released;
@@ -1475,6 +1620,51 @@ export async function runCoordinator({
           }
         }
 
+        if (step.gate) {
+          try {
+            resolveGateCommand(step.gate.command);
+          } catch (error) {
+            const commandLabel = formatGateCommand(step.gate.command);
+            const gateRecord = {
+              command: commandLabel,
+              passed: false,
+              exitCode: null,
+              stdout: '',
+              stderr: '',
+              timedOut: false,
+              error: error.message,
+            };
+            const gateEvidence = `Node gate ${commandLabel} failed (${error.message}).`;
+            st.gate = gateRecord;
+            st.verdict = 'failed';
+            st.status = 'failed';
+            st.reasons = [gateEvidence];
+            st.reason = gateEvidence;
+            st.endedAt = new Date().toISOString();
+            st.checks.push({
+              name: 'node-gate',
+              status: 'failed',
+              evidence: `${gateEvidence} stdout= stderr=`,
+            });
+            store.appendEvent(workflowId, {
+              type: 'gate_failed',
+              runId,
+              stepId,
+              attempt: st.attempt,
+              payload: gateRecord,
+            });
+            store.appendEvent(workflowId, {
+              type: 'step_failed',
+              runId,
+              stepId,
+              attempt: st.attempt,
+              payload: { verdict: 'failed', reasons: [gateEvidence] },
+            });
+            changed = true;
+            continue;
+          }
+        }
+
         const upstream = buildUpstreamInput(plan, stepId, accepted);
         if (!upstream.ok) {
           const reasons = upstream.missing.map((entry) => entry.reason);
@@ -1906,10 +2096,9 @@ export async function runCoordinator({
           st.stalled = false;
 
           if (validation.verdict === 'passed' && step.gate) {
-            requestCompact(step, st);
             let gateResult;
             try {
-              gateResult = await runGate(step.gate, source?.workspaceRoot);
+              resolveGateCommand(step.gate.command);
             } catch (error) {
               gateResult = {
                 passed: false,
@@ -1919,8 +2108,23 @@ export async function runCoordinator({
                 error,
               };
             }
+            if (!gateResult) {
+              requestCompact(step, st);
+              try {
+                gateResult = await runGate(step.gate, source?.workspaceRoot);
+              } catch (error) {
+                gateResult = {
+                  passed: false,
+                  exitCode: null,
+                  stdout: '',
+                  stderr: '',
+                  error,
+                };
+              }
+            }
+            const commandLabel = formatGateCommand(step.gate.command, gateResult.command);
             const gateRecord = {
-              command: gateResult.command ?? step.gate.command,
+              command: commandLabel,
               passed: gateResult.passed === true,
               exitCode: gateResult.exitCode ?? null,
               stdout: gateResult.stdout ?? '',
@@ -1930,7 +2134,9 @@ export async function runCoordinator({
             };
             st.gate = gateRecord;
             if (!gateResult.passed) {
-              const gateEvidence = `Node gate ${gateResult.command ?? JSON.stringify(step.gate.command)} exited with ${gateResult.exitCode ?? 'unknown'}.`;
+              const gateEvidence = gateResult.error?.message
+                ? `Node gate ${commandLabel} failed (${gateResult.error.message}).`
+                : `Node gate ${commandLabel} exited with ${gateResult.exitCode ?? 'unknown'}.`;
               st.verdict = 'failed';
               st.status = 'failed';
               st.reason = gateEvidence;
@@ -1938,7 +2144,7 @@ export async function runCoordinator({
               st.checks.push({
                 name: 'node-gate',
                 status: 'failed',
-                evidence: `${gateEvidence} stdout=${gateResult.stdout} stderr=${gateResult.stderr}`,
+                evidence: `${gateEvidence} stdout=${gateResult.stdout ?? ''} stderr=${gateResult.stderr ?? ''}`,
               });
               store.appendEvent(workflowId, {
                 type: 'gate_failed',
@@ -1950,24 +2156,26 @@ export async function runCoordinator({
                 messageId: message.id,
                 payload: gateRecord,
               });
-              try {
-                if (await dispatchGateFix(step, st, gateResult)) {
-                  changed = true;
-                  continue;
+              if (!isNonRepairableGateError(gateResult.error)) {
+                try {
+                  if (await dispatchGateFix(step, st, gateResult)) {
+                    changed = true;
+                    continue;
+                  }
+                } catch (error) {
+                  st.reason = `${gateEvidence} Fix dispatch failed: ${error.message}`;
+                  st.reasons = [st.reason];
+                  store.appendEvent(workflowId, {
+                    type: 'gate_fix_failed',
+                    runId,
+                    stepId: step.id,
+                    attempt: st.attempt,
+                    taskId: st.taskId ?? undefined,
+                    dispatchId: st.dispatchId,
+                    messageId: message.id,
+                    payload: { message: error.message },
+                  });
                 }
-              } catch (error) {
-                st.reason = `${gateEvidence} Fix dispatch failed: ${error.message}`;
-                st.reasons = [st.reason];
-                store.appendEvent(workflowId, {
-                  type: 'gate_fix_failed',
-                  runId,
-                  stepId: step.id,
-                  attempt: st.attempt,
-                  taskId: st.taskId ?? undefined,
-                  dispatchId: st.dispatchId,
-                  messageId: message.id,
-                  payload: { message: error.message },
-                });
               }
               await tryReleaseFailedStepWriteLock(step.id);
               store.appendEvent(workflowId, {
@@ -2227,7 +2435,9 @@ export async function runCoordinator({
         st.terminal = ev.payload?.terminal ?? st.terminal;
         st.status = 'running';
         st.lastActivityAt = ev.time ?? st.lastActivityAt;
-        st.window = ev.payload?.keptOpen === true ? 'retained' : 'open';
+        st.window = ev.payload?.keptOpen === true || (ev.payload?.mode === 'follow_up' && st.window === 'retained')
+          ? 'retained'
+          : 'open';
         if (st.dispatchId) {
           dispatchToStepId.set(st.dispatchId, stepId);
         }
@@ -2288,6 +2498,11 @@ export async function runCoordinator({
 
       if (ev.type === 'window_kept_open') {
         st.window = 'retained';
+        return;
+      }
+
+      if (ev.type === 'worker_released') {
+        st.window = typeof ev.payload?.window === 'string' ? ev.payload.window : 'released';
         return;
       }
 

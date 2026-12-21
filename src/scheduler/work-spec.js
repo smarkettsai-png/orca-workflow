@@ -149,10 +149,12 @@ function formatGateSection(step) {
   const command = typeof step.gate.command === 'string'
     ? step.gate.command
     : JSON.stringify(step.gate.command);
+  const fence = computeFence(command, 1);
+  const pad = command.startsWith('`') || command.endsWith('`') ? ' ' : '';
   const lines = [
     'The coordinator selects the command for the host platform and runs it in the workflow workspace after the worker reports completion:',
     '',
-    `- Command: \`${command}\``,
+    `- Command: ${fence}${pad}${command}${pad}${fence}`,
   ];
   if (step.gate.timeoutMs !== undefined) {
     lines.push(`- Timeout: ${step.gate.timeoutMs}ms`);

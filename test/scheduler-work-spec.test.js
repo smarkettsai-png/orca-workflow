@@ -261,3 +261,28 @@ test('buildWorkSpec describes automated gate flow for AGY gated review step whil
   );
   assert.match(genericReview, /Stops in awaiting acceptance for human review/);
 });
+
+test('buildWorkSpec formats platform gate commands without object coercion and fences backticks safely', () => {
+  const spec = buildWorkSpec(
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Update module.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      requiredChecks: [],
+      gate: {
+        command: {
+          windows: 'gradlew.bat test',
+          unix: 'echo `ok` && ./gradlew test',
+        },
+      },
+    },
+    { ok: true, items: [] },
+    { workflowId: 'wf_platform_gate', attempt: 1 },
+  );
+
+  assert.equal(spec.includes('[object Object]'), false);
+  assert.match(spec, /``\{"windows":"gradlew\.bat test","unix":"echo `ok` && \.\/gradlew test"\}``/);
+});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runGate } from '../src/gate/runner.js';
+import { resolveGateCommand, runGate } from '../src/gate/runner.js';
 
 function nodeCommand(source) {
   return `"${process.execPath}" -e ${JSON.stringify(source)}`;
@@ -75,6 +75,52 @@ test('runGate selects the command for the current host platform', async () => {
   assert.match(result.command, /node|node\.exe/i);
 });
 
+
+test('resolveGateCommand selects platform commands strictly and reports missing target platform', () => {
+  const command = { windows: 'gradlew.bat test', unix: './gradlew test' };
+  assert.equal(resolveGateCommand('npm test', 'win32'), 'npm test');
+  assert.equal(resolveGateCommand('npm test', 'linux'), 'npm test');
+  assert.equal(resolveGateCommand(command, 'win32'), 'gradlew.bat test');
+  assert.equal(resolveGateCommand(command, 'linux'), './gradlew test');
+  assert.equal(resolveGateCommand(command, 'darwin'), './gradlew test');
+
+  assert.throws(
+    () => resolveGateCommand({ unix: './gradlew test' }, 'win32'),
+    (error) => error instanceof TypeError && error.code === 'GATE_PLATFORM_UNSUPPORTED' && /windows/.test(error.message),
+  );
+  assert.throws(
+    () => resolveGateCommand({ windows: 'gradlew.bat test' }, 'linux'),
+    (error) => error instanceof TypeError && error.code === 'GATE_PLATFORM_UNSUPPORTED' && /unix/.test(error.message),
+  );
+
+  const inherited = Object.create({ windows: 'evil.bat', unix: './evil.sh' });
+  assert.throws(
+    () => resolveGateCommand(inherited, 'win32'),
+    (error) => error instanceof TypeError && error.code === 'GATE_PLATFORM_UNSUPPORTED',
+  );
+});
+
+test('runGate honors options.platform and rejects missing platform commands with GATE_PLATFORM_UNSUPPORTED', async () => {
+  const platformKey = process.platform === 'win32' ? 'win32' : 'linux';
+  const otherPlatform = process.platform === 'win32' ? 'linux' : 'win32';
+  const command = {
+    windows: process.platform === 'win32' ? nodeCommand('process.stdout.write("win")') : 'gradlew.bat test',
+    unix: process.platform === 'win32' ? './gradlew test' : nodeCommand('process.stdout.write("unix")'),
+  };
+  const result = await runGate({ command }, process.cwd(), { platform: platformKey });
+  assert.equal(result.passed, true);
+  assert.equal(result.stdout, process.platform === 'win32' ? 'win' : 'unix');
+
+  const onlyOther = process.platform === 'win32' ? { unix: './gradlew test' } : { windows: 'gradlew.bat test' };
+  await assert.rejects(
+    () => runGate({ command: onlyOther }, process.cwd()),
+    (error) => error instanceof TypeError && error.code === 'GATE_PLATFORM_UNSUPPORTED',
+  );
+  await assert.rejects(
+    () => runGate({ command: { [process.platform === 'win32' ? 'windows' : 'unix']: 'echo ok' } }, process.cwd(), { platform: otherPlatform }),
+    (error) => error instanceof TypeError && error.code === 'GATE_PLATFORM_UNSUPPORTED',
+  );
+});
 
 test('runGate rejects invalid gate and workspace input', async () => {
   await assert.rejects(() => runGate(null, process.cwd()), TypeError);

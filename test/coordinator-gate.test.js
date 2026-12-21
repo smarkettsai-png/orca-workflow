@@ -403,3 +403,207 @@ test('AGY gated write step retains write lock and records pendingCleanup when re
     temp.cleanup();
   }
 });
+
+test('coordinator writes resolved host platform command into gate repair spec and event instead of [object Object]', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const marker = path.join(workspace, 'platform-gate.marker');
+  const script = `const fs = require('node:fs'); const marker = ${JSON.stringify(marker)}; if (fs.existsSync(marker)) process.exit(0); fs.writeFileSync(marker, 'first'); process.exit(3);`;
+  const hostCommand = nodeCommand(script);
+  const currentKey = process.platform === 'win32' ? 'windows' : 'unix';
+  const otherKey = process.platform === 'win32' ? 'unix' : 'windows';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file with platform gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: {
+          [currentKey]: hostCommand,
+          [otherKey]: 'other-platform-only-cmd',
+        },
+      },
+    },
+  ]);
+  const initial = doneMessage({ id: 'msg_initial', dispatchId: 'ctx_plat_1', taskId: 'task_plat_1' });
+  const fixed = doneMessage({ id: 'msg_fixed', dispatchId: 'ctx_plat_2', taskId: 'task_plat_2' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_plat_fix' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_plat_fix' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_plat_1', taskId: 'task_plat_1', runId: 'run_plat_fix', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_plat_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_plat_1', dispatchId: 'ctx_plat_2', taskId: 'task_plat_2', runId: 'run_plat_fix', state: 'ready', terminal: 'term_plat_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [fixed] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_plat_fix' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'succeeded');
+    const fixSpecPath = path.join(temp.home, 'specs', workflowId, 'edit-gate-fix-1.md');
+    const fixSpec = fs.readFileSync(fixSpecPath, 'utf8');
+    assert.equal(fixSpec.includes('[object Object]'), false);
+    assert.ok(fixSpec.includes(`Gate command: ${hostCommand}`));
+    assert.equal(fixSpec.includes('other-platform-only-cmd'), false);
+
+    const { events } = store.readEvents(workflowId);
+    const fixEvent = events.find((event) => event.type === 'gate_fix_dispatched');
+    assert.equal(fixEvent.payload.gate.command, hostCommand);
+    assertNoReviewState(out.result, store.readSnapshot(workflowId), events);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('coordinator fails fast before dispatch when gate command has no entry for host platform', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const otherKey = process.platform === 'win32' ? 'unix' : 'windows';
+  const currentKey = process.platform === 'win32' ? 'windows' : 'unix';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file with wrong-platform gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: {
+          [otherKey]: 'other-platform-only-cmd',
+        },
+      },
+    },
+    {
+      id: 'downstream',
+      agent: 'antigravity',
+      task: 'Should stay blocked.',
+      access: 'read',
+      accept: 'report',
+      dependsOn: ['edit'],
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_plat_missing' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_plat_missing' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_plat_missing' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'failed');
+    assert.equal(out.result.steps.edit.status, 'failed');
+    assert.equal(out.result.steps.edit.attempt, 0);
+    assert.equal(typeof out.result.steps.edit.gate.command, 'string');
+    assert.match(out.result.steps.edit.gate.error, new RegExp(`no command for ${currentKey}`));
+    assert.match(out.result.steps.edit.reasons[0], new RegExp(`no command for ${currentKey}`));
+    assert.equal(out.result.steps.downstream.status, 'pending');
+    assert.match(out.result.steps.downstream.reasons[0], /Dependency "edit" failed/);
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+
+    const snapshot = store.readSnapshot(workflowId);
+    const { events } = store.readEvents(workflowId);
+    assertNoReviewState(out.result, snapshot, events);
+    assert.deepEqual(
+      events.filter((e) => ['gate_failed', 'gate_fix_dispatched', 'step_failed', 'settled'].includes(e.type)).map((e) => e.type),
+      ['gate_failed', 'step_failed', 'settled'],
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('coordinator skips compact and repair dispatch if takeover runs a step whose gate lacks host platform command', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const otherKey = process.platform === 'win32' ? 'unix' : 'windows';
+  const currentKey = process.platform === 'win32' ? 'windows' : 'unix';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file before takeover onto incompatible host.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: {
+          [otherKey]: 'other-platform-only-cmd',
+        },
+      },
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  writeLocks.acquire({
+    workflowId,
+    stepId: 'edit',
+    attempt: 1,
+    workspaceRoot: workspace,
+    paths: ['src/app.js'],
+    owner: 'old-coordinator',
+  });
+  writeLocks.updateDispatch({
+    workflowId,
+    stepId: 'edit',
+    workspaceRoot: workspace,
+    dispatchId: 'ctx_tk_1',
+    attempt: 1,
+  });
+  store.appendEvent(workflowId, { type: 'run_bound', runId: 'run_tk_plat', payload: { runId: 'run_tk_plat', coordinatorTerminal: 'term_old' } });
+  store.appendEvent(workflowId, { type: 'dispatch_intent', runId: 'run_tk_plat', stepId: 'edit', attempt: 1, agent: 'antigravity', payload: { specFile: 'old-spec.md' } });
+  store.appendEvent(workflowId, { type: 'dispatched', runId: 'run_tk_plat', stepId: 'edit', attempt: 1, taskId: 'task_tk_1', dispatchId: 'ctx_tk_1', agent: 'antigravity', payload: { dispatchId: 'ctx_tk_1', taskId: 'task_tk_1', terminal: 'term_tk_1', keptOpen: true } });
+  store.writeSnapshot(workflowId, {
+    status: 'running',
+    runId: 'run_tk_plat',
+    coordinatorTerminal: 'term_old',
+    steps: {
+      edit: {
+        status: 'running',
+        attempt: 1,
+        dispatchId: 'ctx_tk_1',
+        taskId: 'task_tk_1',
+        terminal: 'term_tk_1',
+        window: 'retained',
+        lockHeld: true,
+        reason: null,
+      },
+    },
+  });
+  const done = doneMessage({ id: 'msg_tk_done', dispatchId: 'ctx_tk_1', taskId: 'task_tk_1' });
+  const endedShow = realWorkerShow({ dispatchId: 'ctx_tk_1', runId: 'run_tk_plat', taskId: 'task_tk_1', terminal: 'term_tk_1', ended: true });
+  endedShow.owned = true;
+  endedShow.liveness = 'exited';
+  endedShow.projection.liveness.verdict = 'exited';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: 'run_tk_plat', coordinatorHandle: 'term_new' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_tk_plat' } }, exitCode: 0 },
+    { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [done] } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShow }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    assert.equal(out.status, 'failed');
+    assert.equal(out.result.steps.edit.status, 'failed');
+    assert.equal(out.result.steps.edit.gateFixes, 0);
+    assert.equal(typeof out.result.steps.edit.gate.command, 'string');
+    assert.match(out.result.steps.edit.gate.error, new RegExp(`no command for ${currentKey}`));
+    assert.ok(out.result.steps.edit.checks.some((c) => c.name === 'node-gate' && c.status === 'failed' && c.evidence.includes(`no command for ${currentKey}`)));
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((c) => c.argv[0] === 'terminal' && c.argv[1] === 'send').length, 0);
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+    assertNoReviewState(out.result, store.readSnapshot(workflowId), store.readEvents(workflowId).events);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

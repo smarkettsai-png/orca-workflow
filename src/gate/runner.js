@@ -2,20 +2,58 @@ import { spawn } from 'node:child_process';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 
-function resolveCommand(command) {
+export function resolveGateCommand(command, platform = process.platform) {
   if (isNonEmptyString(command)) {
     return command;
   }
   if (command && typeof command === 'object' && !Array.isArray(command)) {
-    const platformCommand = process.platform === 'win32' ? command.windows : command.unix;
+    const key = platform === 'win32' ? 'windows' : 'unix';
+    const platformCommand = Object.hasOwn(command, key) ? command[key] : undefined;
     if (isNonEmptyString(platformCommand)) {
       return platformCommand;
     }
-    throw new TypeError(
-      `gate.command has no command for ${process.platform === 'win32' ? 'windows' : 'unix'}.`,
-    );
+    const error = new TypeError(`gate.command has no command for ${key}.`);
+    error.code = 'GATE_PLATFORM_UNSUPPORTED';
+    throw error;
   }
   throw new TypeError('gate.command must be a non-empty string or platform command object.');
+}
+
+function killProcessTree(child) {
+  if (!child || typeof child.pid !== 'number') {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.once('error', () => {
+        try {
+          child.kill();
+        } catch {
+          // Process may have already exited.
+        }
+      });
+      killer.unref();
+      return;
+    } catch {
+      // Fall back to direct kill below.
+    }
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+      return;
+    } catch {
+      // Fall back to direct kill below.
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // Process may have already exited.
+  }
 }
 
 function isNonEmptyString(value) {
@@ -67,7 +105,7 @@ export function runGate(gate, workspace, options = {}) {
 
   let command;
   try {
-    command = resolveCommand(gate.command);
+    command = resolveGateCommand(gate.command, options.platform ?? process.platform);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -115,6 +153,7 @@ export function runGate(gate, workspace, options = {}) {
         cwd: workspace,
         env: options.env ?? process.env,
         shell: true,
+        detached: process.platform !== 'win32',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -126,10 +165,12 @@ export function runGate(gate, workspace, options = {}) {
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
         timedOut = true;
-        child.kill();
+        killProcessTree(child);
         const error = new Error(`Gate command timed out after ${timeoutMs}ms.`);
         error.code = 'ETIMEDOUT';
         finish({ exitCode: null, error });
+        child.stdout?.destroy();
+        child.stderr?.destroy();
       }, timeoutMs);
     }
 
