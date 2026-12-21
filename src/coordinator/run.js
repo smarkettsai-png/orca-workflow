@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { validateReport } from '../accept/index.js';
 import { OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
@@ -276,6 +277,7 @@ export async function runCoordinator({
     let paused = false;
     let awaitControlActive = Boolean(awaitControl);
     let awaitControlDeadline = null;
+    let preservedUnknown = null;
     let orca = null;
     const recordedMessages = new Map();
     const recordedGatePasses = new Map();
@@ -966,11 +968,7 @@ export async function runCoordinator({
       }
     }
 
-    function settle({ status, reasons = null, pendingCleanup = [], receipts = [] }) {
-      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
-      const blockedMap = blockedMapFromSchedule(schedule);
-      workflowStatus = status;
-
+    function buildResultSteps(blockedMap) {
       const resultSteps = {};
       for (const [id, st] of stepStates) {
         const stepReasons =
@@ -995,6 +993,51 @@ export async function runCoordinator({
           gateFixes: st.gateFixes,
         };
       }
+      return resultSteps;
+    }
+
+    function sameResultStep(priorEntry, currentEntry) {
+      if (!priorEntry || typeof priorEntry !== 'object') {
+        return false;
+      }
+      return (
+        priorEntry.status === currentEntry.status &&
+        priorEntry.attempt === currentEntry.attempt &&
+        (priorEntry.dispatchId ?? null) === (currentEntry.dispatchId ?? null) &&
+        (priorEntry.taskId ?? null) === (currentEntry.taskId ?? null) &&
+        (priorEntry.verdict ?? null) === (currentEntry.verdict ?? null) &&
+        isDeepStrictEqual(priorEntry.reasons ?? [], currentEntry.reasons ?? []) &&
+        (priorEntry.summary ?? null) === (currentEntry.summary ?? null) &&
+        isDeepStrictEqual(priorEntry.evidence ?? [], currentEntry.evidence ?? []) &&
+        isDeepStrictEqual(priorEntry.checks ?? [], currentEntry.checks ?? []) &&
+        isDeepStrictEqual(priorEntry.attachments, currentEntry.attachments) &&
+        (priorEntry.startedAt ?? null) === (currentEntry.startedAt ?? null) &&
+        (priorEntry.endedAt ?? null) === (currentEntry.endedAt ?? null) &&
+        (priorEntry.window ?? 'unknown') === (currentEntry.window ?? 'unknown') &&
+        isDeepStrictEqual(priorEntry.attempts ?? [], currentEntry.attempts ?? []) &&
+        (priorEntry.terminal ?? null) === (currentEntry.terminal ?? null) &&
+        isDeepStrictEqual(priorEntry.gate ?? null, currentEntry.gate ?? null) &&
+        (priorEntry.gateFixes ?? 0) === (currentEntry.gateFixes ?? 0)
+      );
+    }
+
+    function sameResultSteps(priorSteps, currentSteps) {
+      if (!priorSteps || typeof priorSteps !== 'object') {
+        return false;
+      }
+      const keys = Object.keys(currentSteps);
+      if (Object.keys(priorSteps).length !== keys.length) {
+        return false;
+      }
+      return keys.every((id) => sameResultStep(priorSteps[id], currentSteps[id]));
+    }
+
+    function settle({ status, reasons = null, pendingCleanup = [], receipts = [] }) {
+      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      const blockedMap = blockedMapFromSchedule(schedule);
+      workflowStatus = status;
+
+      const resultSteps = buildResultSteps(blockedMap);
 
       const mergedCleanup = [...pendingCleanup];
       const cleanupDispatches = new Set(mergedCleanup.map((entry) => entry.dispatchId));
@@ -3214,7 +3257,7 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
-    function recoverSettlement(events, snapshot) {
+    function recoverSettlement(events, snapshot, pendingIntents) {
       const lastRetrySeq = events.findLast((ev) => ev.type === 'step_retried')?.seq ?? 0;
       const result = store.readLatestResult(workflowId);
       const journal = result?.settlement;
@@ -3239,8 +3282,17 @@ export async function runCoordinator({
       restoreSettlementReceipts(result);
       const finalized = snapshot?.lastSeq >= settled.seq;
       const stopped = journal?.receipts.some((receipt) => receipt.action === 'stop' && receipt.outcome === 'applied');
-      if (finalized && ((result.status === 'unknown' && !stopped) || awaitControlActive ||
-          readUnhandledRequests().some((req) => req.action === 'retry'))) {
+      const unhandledRequests = readUnhandledRequests();
+      const currentBlocked = blockedMapFromSchedule(nextDispatchable(plan, schedulerState(), plan.maxParallel));
+      const stepsChanged = finalized && result.status === 'unknown' && !stopped &&
+        !sameResultSteps(result.steps, buildResultSteps(currentBlocked));
+      const needsUnknownRecovery = result.status === 'unknown' && !stopped &&
+        (pendingIntents.size > 0 || activeSteps().length > 0 || unhandledRequests.length > 0 || stepsChanged);
+      if (finalized && (needsUnknownRecovery || awaitControlActive ||
+          unhandledRequests.some((req) => req.action === 'retry'))) {
+        if (result.status === 'unknown' && !stopped) {
+          preservedUnknown = result;
+        }
         return null;
       }
       rejectRemainingRequests('workflow already settled');
@@ -3450,7 +3502,7 @@ export async function runCoordinator({
         st.lockHeld = heldLocks.some((lock) => lock.stepId === id);
       }
 
-      const recoveredSettlement = recoverSettlement(events, snapshot);
+      const recoveredSettlement = recoverSettlement(events, snapshot, pendingIntents);
       if (recoveredSettlement) {
         return recoveredSettlement;
       }
@@ -3525,6 +3577,9 @@ export async function runCoordinator({
       if (reconciled.settled !== null) {
         return reconciled.settled;
       }
+      if (reconciled.changed) {
+        preservedUnknown = null;
+      }
     } else {
       if (!handle) {
         return failAllAndSettle('Coordinator terminal handle (ORCA_TERMINAL_HANDLE) is missing.');
@@ -3574,7 +3629,14 @@ export async function runCoordinator({
     }
 
     const initialEval = evaluateWorkflow();
-    writeNonTerminalSnapshot(initialEval.status, initialEval.blockedMap);
+    if (preservedUnknown !== null && initialEval.settleStatus === 'unknown' &&
+        readUnhandledRequests().length === 0 &&
+        sameResultSteps(preservedUnknown.steps, buildResultSteps(initialEval.blockedMap))) {
+      return { workflowId, status: preservedUnknown.status, runId, result: preservedUnknown };
+    }
+    if (preservedUnknown === null || initialEval.settleStatus !== 'unknown') {
+      writeNonTerminalSnapshot(initialEval.status, initialEval.blockedMap);
+    }
 
     let lastWrittenStatus = initialEval.status;
 
@@ -3586,6 +3648,15 @@ export async function runCoordinator({
       const controlResult = await handleControlRequests(stopReason);
       if (controlResult.settled !== null) {
         return controlResult.settled;
+      }
+
+      if (preservedUnknown !== null) {
+        const currentEval = evaluateWorkflow();
+        if (currentEval.settleStatus === 'unknown' &&
+            sameResultSteps(preservedUnknown.steps, buildResultSteps(currentEval.blockedMap))) {
+          return { workflowId, status: preservedUnknown.status, runId, result: preservedUnknown };
+        }
+        preservedUnknown = null;
       }
 
       let stateChanged = controlResult.changed;
