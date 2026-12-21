@@ -146,10 +146,13 @@ function formatGateSection(step) {
     return 'No Node gate configured.';
   }
 
+  const command = typeof step.gate.command === 'string'
+    ? step.gate.command
+    : JSON.stringify(step.gate.command);
   const lines = [
-    'The coordinator runs this trusted command in the workflow workspace after the worker reports completion:',
+    'The coordinator selects the command for the host platform and runs it in the workflow workspace after the worker reports completion:',
     '',
-    `- Command: \`${step.gate.command}\``,
+    `- Command: \`${command}\``,
   ];
   if (step.gate.timeoutMs !== undefined) {
     lines.push(`- Timeout: ${step.gate.timeoutMs}ms`);

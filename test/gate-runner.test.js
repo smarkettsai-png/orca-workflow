@@ -58,6 +58,24 @@ test('runGate bounds captured stdout and stderr evidence', async () => {
 });
 
 
+test('runGate selects the command for the current host platform', async () => {
+  const currentPlatform = process.platform === 'win32' ? 'windows' : 'unix';
+  const result = await runGate(
+    {
+      command: {
+        windows: nodeCommand('process.stdout.write("windows")'),
+        unix: nodeCommand('process.stdout.write("unix")'),
+      },
+    },
+    process.cwd(),
+  );
+
+  assert.equal(result.passed, true);
+  assert.equal(result.stdout, currentPlatform);
+  assert.match(result.command, /node|node\.exe/i);
+});
+
+
 test('runGate rejects invalid gate and workspace input', async () => {
   await assert.rejects(() => runGate(null, process.cwd()), TypeError);
   await assert.rejects(() => runGate({ command: '   ' }, process.cwd()), TypeError);

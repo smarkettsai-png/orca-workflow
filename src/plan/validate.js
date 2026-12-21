@@ -27,12 +27,70 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function normalizeGateCommand(value, diagnostics, candidateId, fieldPrefix, stepLabel) {
+  if (isNonEmptyString(value)) {
+    return value;
+  }
+  if (!isPlainObject(value)) {
+    addDiagnostic(
+      diagnostics,
+      'INVALID_GATE_COMMAND',
+      candidateId,
+      `${fieldPrefix}gate.command`,
+      `Field "gate.command" in step ${stepLabel} must be a non-empty string or an object with platform commands.`,
+    );
+    return null;
+  }
+
+  const command = {};
+  for (const platform of ['windows', 'unix']) {
+    if (hasOwn(value, platform) && !isNonEmptyString(value[platform])) {
+      addDiagnostic(
+        diagnostics,
+        'INVALID_GATE_COMMAND',
+        candidateId,
+        `${fieldPrefix}gate.command.${platform}`,
+        `Field "gate.command.${platform}" in step ${stepLabel} must be a non-empty string.`,
+      );
+    } else if (isNonEmptyString(value[platform])) {
+      command[platform] = value[platform];
+    }
+  }
+  if (Object.keys(command).length === 0) {
+    addDiagnostic(
+      diagnostics,
+      'INVALID_GATE_COMMAND',
+      candidateId,
+      `${fieldPrefix}gate.command`,
+      `Field "gate.command" in step ${stepLabel} must define at least one platform command.`,
+    );
+    return null;
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== 'windows' && key !== 'unix') {
+      addDiagnostic(
+        diagnostics,
+        'UNKNOWN_FIELD',
+        candidateId,
+        `${fieldPrefix}gate.command.${key}`,
+        `Unknown field "${key}" in gate.command for step ${stepLabel}.`,
+      );
+    }
+  }
+  return command;
+}
+
+function isValidGateCommand(value) {
+  return isNonEmptyString(value) ||
+    (isPlainObject(value) && ['windows', 'unix'].some((platform) => isNonEmptyString(value[platform])));
+}
+
 export function isAgyGatedStep(step) {
   return (
     isPlainObject(step) &&
     step.agent === 'antigravity' &&
     isPlainObject(step.gate) &&
-    isNonEmptyString(step.gate.command)
+    isValidGateCommand(step.gate.command)
   );
 }
 
@@ -497,19 +555,18 @@ export function validatePlan(input, options = {}) {
             'INVALID_GATE',
             candidateId,
             `${fieldPrefix}gate`,
-            `Field "gate" in step ${stepLabel} must be an object with a command string.`,
+            `Field "gate" in step ${stepLabel} must be an object with a command string or platform command object.`,
           );
         } else {
-          if (!isNonEmptyString(rawStep.gate.command)) {
-            addDiagnostic(
-              diagnostics,
-              'INVALID_GATE_COMMAND',
-              candidateId,
-              `${fieldPrefix}gate.command`,
-              `Field "gate.command" in step ${stepLabel} must be a non-empty string.`,
-            );
-          } else {
-            gate.command = rawStep.gate.command;
+          const normalizedCommand = normalizeGateCommand(
+            rawStep.gate.command,
+            diagnostics,
+            candidateId,
+            fieldPrefix,
+            stepLabel,
+          );
+          if (normalizedCommand !== null) {
+            gate.command = normalizedCommand;
           }
           if (hasOwn(rawStep.gate, 'timeoutMs') && rawStep.gate.timeoutMs !== undefined) {
             if (!isPositiveInteger(rawStep.gate.timeoutMs)) {

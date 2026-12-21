@@ -2,14 +2,31 @@ import { spawn } from 'node:child_process';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 
+function resolveCommand(command) {
+  if (isNonEmptyString(command)) {
+    return command;
+  }
+  if (command && typeof command === 'object' && !Array.isArray(command)) {
+    const platformCommand = process.platform === 'win32' ? command.windows : command.unix;
+    if (isNonEmptyString(platformCommand)) {
+      return platformCommand;
+    }
+    throw new TypeError(
+      `gate.command has no command for ${process.platform === 'win32' ? 'windows' : 'unix'}.`,
+    );
+  }
+  throw new TypeError('gate.command must be a non-empty string or platform command object.');
+}
+
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function finishResult(result, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated) {
+function finishResult(result, command, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated) {
   const exitCode = result.exitCode ?? null;
   return {
     passed: !timedOut && exitCode === 0,
+    command,
     exitCode,
     stdout,
     stderr,
@@ -40,11 +57,19 @@ export function runGate(gate, workspace, options = {}) {
   if (!gate || typeof gate !== 'object' || Array.isArray(gate)) {
     return Promise.reject(new TypeError('gate must be an object.'));
   }
-  if (!isNonEmptyString(gate.command)) {
-    return Promise.reject(new TypeError('gate.command must be a non-empty string.'));
+  if (!isNonEmptyString(gate.command) &&
+      !(gate.command && typeof gate.command === 'object' && !Array.isArray(gate.command))) {
+    return Promise.reject(new TypeError('gate.command must be a non-empty string or platform command object.'));
   }
   if (!isNonEmptyString(workspace)) {
     return Promise.reject(new TypeError('workspace must be a non-empty string.'));
+  }
+
+  let command;
+  try {
+    command = resolveCommand(gate.command);
+  } catch (error) {
+    return Promise.reject(error);
   }
 
   const timeoutMs = gate.timeoutMs ?? options.timeoutMs;
@@ -74,6 +99,7 @@ export function runGate(gate, workspace, options = {}) {
       resolve(
         finishResult(
           result,
+          command,
           Buffer.concat(stdoutState.chunks).toString('utf8'),
           Buffer.concat(stderrState.chunks).toString('utf8'),
           timedOut,
@@ -85,7 +111,7 @@ export function runGate(gate, workspace, options = {}) {
 
     let child;
     try {
-      child = spawn(gate.command, {
+      child = spawn(command, {
         cwd: workspace,
         env: options.env ?? process.env,
         shell: true,

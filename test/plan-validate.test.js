@@ -606,3 +606,30 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
   assert.equal(agyInvalidGateReport.ok, false);
   assert.ok(agyInvalidGateReport.diagnostics.some((d) => d.code === 'INVALID_GATE_COMMAND'));
 });
+
+test('validatePlan accepts platform-specific gate commands', () => {
+  const result = validatePlan({
+    version: 1,
+    steps: [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit and run the platform gate.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: {
+          windows: 'gradlew.bat test',
+          unix: './gradlew test',
+        },
+      },
+    }],
+  });
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.plan.steps[0].gate.command, {
+    windows: 'gradlew.bat test',
+    unix: './gradlew test',
+  });
+  assert.equal(isAgyGatedStep(result.plan.steps[0]), true);
+});

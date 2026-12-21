@@ -406,7 +406,7 @@ export async function runCoordinator({
           terminal: started.terminal ?? null,
           keptOpen: started.keptOpen === true,
           gate: {
-            command: step.gate.command,
+            command: gateResult.command ?? step.gate.command,
             passed: gateResult.passed,
             exitCode: gateResult.exitCode,
             stdout: gateResult.stdout,
@@ -1920,7 +1920,7 @@ export async function runCoordinator({
               };
             }
             const gateRecord = {
-              command: step.gate.command,
+              command: gateResult.command ?? step.gate.command,
               passed: gateResult.passed === true,
               exitCode: gateResult.exitCode ?? null,
               stdout: gateResult.stdout ?? '',
@@ -1930,7 +1930,7 @@ export async function runCoordinator({
             };
             st.gate = gateRecord;
             if (!gateResult.passed) {
-              const gateEvidence = `Node gate ${step.gate.command} exited with ${gateResult.exitCode ?? 'unknown'}.`;
+              const gateEvidence = `Node gate ${gateResult.command ?? JSON.stringify(step.gate.command)} exited with ${gateResult.exitCode ?? 'unknown'}.`;
               st.verdict = 'failed';
               st.status = 'failed';
               st.reason = gateEvidence;
