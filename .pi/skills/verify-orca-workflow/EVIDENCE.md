@@ -1,0 +1,108 @@
+# verify-orca-workflow 整合驗證證據報告
+
+- **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
+
+## 形式驗證修復 a88ea38bd56e2e12603a437610cfd7d25d053d94
+
+Windows 本機完整驗證通過。`npm test` 通過 380/380。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` 耗時 160.9 秒，exit 0，狀態 `passed`。8 個 TLC 模型均 exit 0，性質 40/40，變異 40/40，交錯 12/12，findings 0，errors 0。
+
+OrcaWorkflow `20261221t135715078z-0000-fd0f910883e2` 五步皆通過。兩個終端由 coordinator 釋放，三個終端身分變更且已不在清單，仍列入 pendingCleanup。這次派工由修復前的工作區版本啟動。
+
+本輪基準為 11 項 finding。原始紀錄與反例保留於下方。Windows 逾時改用隔離程序模擬主程序先結束、taskkill 延後完成，舊實作回傳 early，修復後回傳 awaited。V01.1 仍嘗試無權杖寫入，只接受明確的 OWNERSHIP_MISMATCH 拒絕。V01.2 的變異模擬暫停狀態遭忽略，涵蓋主迴圈與同批派工的兩層保護。
+
+## AGY 成功清理驗收 ddbcc4be4cb660b4c94d326ba50f1c823efcff0d
+
+完整 `verify.mjs --proof` 耗時 162.5 秒，exit 0，`passed_with_findings`。8 個模型通過、40 項性質執行、40/40 個標準變異被抓到，另通過成功清理專項變異。交錯案例 11 通過、1 項既有觀察、0 失敗，合計 11 項待判讀。
+
+Windows，Orca 1.4.316，AGY 1.6.1。修復派工 ctx_a980600a28d7，返工 ctx_cb6cb15dc6dc。五輪真實 gated write 的自動釋放數依序為 0、0、4、5、5。最後一輪 20261221t130357645z-0000-890c276ba74e 的 events.jsonl 第 29–33 行各有一筆 worker_released，第 34 行 succeeded 且 pendingCleanup 為空。5 個 worker-show 全為 released，terminal list 已找不到原視窗。npm test 通過 348/348。
+
+V04.6 增加已接受且已解鎖的派工。settled_live 指任務已完成、能力已撤銷、身分和所有權相符、無等待操作的自動保留終端。原失敗清理變異仍保留，額外在隔離副本關閉成功清理能力，要求五個終端的回歸測試抓到錯誤。
+
+## P0 修復後的基準 d0f8f03dd5065b2de0884596f22f03eafe264f89
+
+`npm test` 通過 338/338。`verify.mjs`（57.9 秒）與 `verify.mjs --proof`（107.6 秒）皆 exit 0，狀態為 `passed_with_findings`。8 個 TLC 模型全數通過。Recovery 產生 5,750 個狀態，其中 3,237 個相異，深度 33。40 項性質均已執行，40 個隔離變異均被抓到。12 項交錯中 11 項通過，另 1 項為 pause 生效前派工的觀察。合計仍有 12 筆其他紀錄。
+
+V07.2 現在必須通過完整 Recovery 設定。原本的跨模型測試替身缺少 inbox，可能在重播前就失敗。已補上回應，並要求步驟 accepted、工作流 succeeded。
+
+## 修復前的歷史紀錄
+
+- **同步基準 commit**：`85450967f69d541e2d5ab6131437a2fc8abd59e3`
+- **工作樹狀態**：`HEAD = 85450967f69d541e2d5ab6131437a2fc8abd59e3`；僅新增 `.pi/`，**16 個覆蓋生產檔案零漂移、零未提交變更**，未修改產品程式碼、未執行 Git 寫入、未存取網路、未安裝套件、未派送真實 worker。
+- **整體狀態** `passed_with_findings`。兩種模式皆 exit `0`，代表驗證程序完成。V07.2 仍有反例。
+- **複驗修正** 初版 Recovery 與 Delivery 執行器使用了會停用死結檢查的 `-deadlock`。移除後以 TLC 2.19 預設死結檢查重跑。
+
+## 1. 工具版本與執行摘要
+
+| 工具 | 實測版本 / 路徑 |
+| --- | --- |
+| Node.js | `v24.19.0` |
+| Java | `openjdk version "17.0.20" 2026-07-21`（Temurin 17） |
+| TLC | `TLC - provides model checking and simulation of TLA+ specifications - Version 2.19 of 08 August 2024` |
+| `tla2tools.jar` | `~/.pi/tmp/tla-v1.7.4/tla2tools.jar`（可透過 `TLA2TOOLS_JAR` 覆寫） |
+
+| 模式 | 命令（Repo 根目錄） | Exit Code | 狀態 | 耗時 |
+| --- | --- | :---: | --- | ---: |
+| 基線模式 | `node .pi/skills/verify-orca-workflow/verify.mjs` | `0` | `passed_with_findings` | `59.1s` |
+| 證明模式 | `node .pi/skills/verify-orca-workflow/verify.mjs --proof` | `0` | `passed_with_findings` | `109.6s` |
+
+## 2. 完整性、Skill 探索與同步稽核
+
+- **`skillIntegrity`**：`ok: true`、`frontmatterOk: true`（`name: verify-orca-workflow` + 含觸發條件之 `description`）、`modelsFound: 8`、`pairsCovered: 28`（`errors: []`）。
+- **探索方式**：採專案層級標準路徑 `.pi/skills/verify-orca-workflow/SKILL.md`，**未修改任何使用者設定或 `package.json`**。
+- **`syncStatus`**：`ok: true`、`coveredFileCount: 16`、`driftedFiles: []`、`uncommittedFiles: []`。
+- **性質計數（`propertyCounts`）**：`V01: 5`、`V02: 5`、`V03: 6`、`V04: 6`、`V05: 6`、`V06: 5`、`V07: 4`、`V08: 3` → **`total: 40`**（無遺漏、無重複、無多餘）。
+- **突變證明（`--proof`）**：**`40 / 40`** 全部捕捉，`falsePositives: []`（無 `SyntaxError`、`ERR_MODULE_NOT_FOUND`、`ERR_INVALID_MODULE`、`ReferenceError` 或 `Cannot find module` 假陽性），各子套件均完成突變後基線複驗。
+
+## 3. 8 個真實 TLA+ 模型檢查統計（含動態 `RecoveryCore`）
+
+| Suite | 模型 | 產生狀態 / 相異狀態 | 深度（基線 / proof） | Exit Code | 結果 |
+| --- | --- | ---: | :---: | :---: | --- |
+| `lifecycle-scheduler` | `LifecycleControl.tla` | `735,915 / 307,649` | `32 / 32` | `0` | `ok`（0 死結） |
+| `lifecycle-scheduler` | `SchedulerDag.tla` | `13,786 / 3,016` | `25 / 24` | `0` | `ok`（0 死結） |
+| `lock-worker` | `V03WriteLock` | `947 / 436` | `15 / 15` | `0` | `ok`（0 死結） |
+| `lock-worker` | `V04WindowLifecycle` | `4,742 / 2,232` | `6 / 6` | `0` | `ok`（0 死結） |
+| `gate-control` | `GateLifecycle` | `915 / 456` | `18 / 18` | `0` | `ok`（0 死結） |
+| `gate-control` | `ControlRace` | `696 / 476` | `6 / 6` | `0` | `ok`（0 死結） |
+| `recovery-delivery` | `Recovery`（`Recovery.cfg`） | `706 / 465` | `11 / 11` | `12` | 已知基線反例：`V07_2_ReplayConsistent` |
+| `recovery-delivery` | `RecoveryCore`（排除 `V07_2`，保留死結檢查） | `6,744 / 3,817` | `34 / 35` | `0` | `ok`（0 死結） |
+| `recovery-delivery` | `Delivery` | `6,038 / 1,822` | `20 / 20` | `0` | `ok`（0 死結） |
+
+> `SchedulerDag.tla` 與 `RecoveryCore` 深度隨多執行緒 BFS 探索排程在 `24/25` 與 `34/35` 之間浮動，產生與相異狀態數完全一致且無錯誤、無死結。
+
+## 4. 12 項跨群組交錯實測結果（`interactions.mjs`）
+
+`10 passed`、`2 findings`、`0 failed`（總計 `12 / 12`）：
+
+- **`passed`（10 項）**：`stop-done`、`ready-lock-loss`、`retained-next-writer`、`takeover-reclaim`、`release-repair`、`stale-message-retry`、`gate-failure-manual-retry`、`control-effect-crash-before-receipt`、`settlement-recovery-delivery`、`stop-delivery`。
+- **`finding`（2 項，基線真實問題重現）**：
+  - `pause-dispatch` → 重現 `F-V01.2-PAUSE-DISPATCH-RACE`（`paused` 後 0 次派發，但同批 `p2` 先於 `paused` 生效前派發）。
+  - `gate-pass-crash-before-accepted` → 重現 `FINDING-GATE-PASSED-SWALLOWS-MESSAGE`（高風險，接管後卡在 `running` 並誤結算為 `unknown`）。
+
+## 5. 基線證據（14 筆，合併後 13 項待判讀）
+
+驗證器以 ID 和性質編號去重。表中前兩筆分別是同一個 V07.2 問題的 TLC 反例與 JS 重現。其餘紀錄含時序觀察與介面假設，例如 `paused` 生效前派工並未違反生效後禁止派工的性質。請依可達路徑及契約判讀，勿將筆數當成已確認的缺陷數。
+
+> 以下皆為未修改產品程式碼之真實基線發現，**非驗證器錯誤**；完整最短反例與危害分析見各子群組報告。
+
+| Finding ID | 關聯性質 | 嚴重度 | 來源 | 摘要 |
+| --- | --- | :---: | --- | --- |
+| `FINDING-TLC-V07-2-GATE-PASSED` | `V07.2` | `high` | `recovery-delivery` | TLC 11 步最短反例確認 `gate_passed` 後 `step_accepted` 前當機接管違反 `V07_2_ReplayConsistent` |
+| `FINDING-GATE-PASSED-SWALLOWS-MESSAGE` | `V07.2` | `high` | `recovery-delivery` + `interactions` | `src/coordinator/run.js:2196,2768,2949`：`gate_passed` 帶 `messageId` 導致接管重播吞掉 `worker_done`，誤結算為 `unknown` |
+| `FINDING-V03.3-PRIMITIVE-OWNER` | `V03.3` | `medium` | `lock-worker` | `src/store/write-lock.js` 原語層 `release()` 忽略 `owner` 欄位（協調器層已以 ownership 防護） |
+| `FINDING-V03.5-PRIMITIVE-FENCE` | `V03.5` | `medium` | `lock-worker` | `src/store/write-lock.js` 原語層 `release()` 忽略 `attempt`/`dispatchId`/`key` 圍欄 |
+| `FINDING-V04.4-FOLLOWUP-KEPT-OPEN` | `V04.4` | `medium` | `lock-worker` | `src/coordinator/run.js:457` `isWorkflowRetainedDispatch` 未沿 `follow_up` 的 `previousDispatchId` 繼承 `window_kept_open` |
+| `FINDING-01` | `V05.6` | `medium` | `gate-control` | `ETIMEDOUT` 未列於 `isNonRepairableGateError()`，逾時會觸發非必要 AGY 自動修復 |
+| `FINDING-02` | `V05.1` | `medium` | `gate-control` | `copilot` + `review` + `gate` 步驟可經人工 `accept` 在未執行 gate 下通過 |
+| `FINDING-UNKNOWN-TAKEOVER-NEW-VERSION` | `V07.4` | `medium` | `recovery-delivery` | 已定案 non-stop `unknown` 被重複 takeover 時會產生內容相同的 `result-2.json`（`result-1.json` 仍不可變） |
+| `F-V01.2-PAUSE-DISPATCH-RACE` | `V01.2` | `warning` | `lifecycle-scheduler` + `interactions` | `pause` 請求於 `p1` `worker-start` 期間入列，同批 `p2` 仍在 `paused` 事件寫入前派發（`paused` 後為 0） |
+| `F-V01.1-NO-STORE-FENCING` | `V01.1` | `low` | `lifecycle-scheduler` | `store.appendEvent`/`writeSnapshot`/`writeResult` 不驗證 ownership generation token，仰賴 fail-stop |
+| `FINDING-03` | `V06.1` | `low` | `gate-control` | 同批 `control-requests.jsonl` 重複 `pause` `requestId` 產生 2 筆 `paused` 事件（收據仍去重為 1） |
+| `FINDING-04` | `V05.4` | `low` | `gate-control` | `handleRetry` 與 `step_retried` 未清除舊 `st.gate` 中繼資料 |
+| `FINDING-05` | `V06.3` | `low` | `gate-control` | 繞過 `submitControl` 直接寫入缺少 `params.messageId` 的 `reply` 會命中新問題 |
+| `FINDING-06` | `V05.6` | `low` | `gate-control` | Windows 逾時 `taskkill` 呼叫 `unref()` 後立即結束 `runGate`（不造成假成功） |
+
+## 6. 限制與未執行項目
+
+- **未執行項目**：真實 Orca runtime 端對端派工、OS 斷電／`fsync` 重排、符號連結競態、跨行程同 `sessionId` 通知 TOCTOU、以及 `V01×V02×V07` / `V01×V04×V05×V06` 等單一高階組合劇本（詳見 [interactions.md](interactions.md)）。
+- **複驗結果** 移除 `-deadlock` 後，基線耗時 58.8 秒，`--proof` 耗時 110.1 秒。兩者皆回報 `passed_with_findings`。40 個變異全部被捕捉，Recovery 仍回報 `V07_2_ReplayConsistent`（exit 12），其餘 8 次 TLC 執行均 exit 0。Pi 的 `loadSkills` 從專案根目錄找到此技能，未回報此技能的載入錯誤。
+- **未修改產品程式碼**。修復後請依 [SKILL.md](./SKILL.md) 同步更新流程審查差異，重跑基線與 `verify.mjs --proof`。
