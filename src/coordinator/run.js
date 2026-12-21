@@ -59,7 +59,11 @@ function formatGateCommand(command, resolvedCommand) {
 }
 
 function isNonRepairableGateError(error) {
-  return error?.code === 'GATE_PLATFORM_UNSUPPORTED' || error instanceof TypeError;
+  return (
+    error?.code === 'GATE_PLATFORM_UNSUPPORTED' ||
+    error?.code === 'ETIMEDOUT' ||
+    error instanceof TypeError
+  );
 }
 
 function normalizeHandle(value) {
@@ -1477,6 +1481,7 @@ export async function runCoordinator({
       st.summary = null;
       st.evidence = [];
       st.checks = [];
+      st.gate = null;
       st.attachments = undefined;
       st.startedAt = null;
       st.endedAt = null;
@@ -1572,6 +1577,94 @@ export async function runCoordinator({
       return true;
     }
 
+    function findMatchingGatePass(stepId, st, messageId = null) {
+      if (messageId !== null) {
+        const ev = recordedGatePasses.get(messageId);
+        return ev && ev.runId === runId && ev.stepId === stepId &&
+          ev.attempt === st.attempt && ev.taskId === st.taskId &&
+          ev.dispatchId === st.dispatchId && ev.payload?.passed === true
+          ? ev
+          : null;
+      }
+      for (const ev of recordedGatePasses.values()) {
+        if (ev.runId === runId && ev.stepId === stepId &&
+            ev.attempt === st.attempt && ev.taskId === st.taskId &&
+            ev.dispatchId === st.dispatchId && ev.payload?.passed === true) {
+          return ev;
+        }
+      }
+      return null;
+    }
+
+    function formatGateFailure(commandLabel, gateResult) {
+      return gateResult.error?.message
+        ? `Node gate ${commandLabel} failed (${gateResult.error.message}).`
+        : `Node gate ${commandLabel} exited with ${gateResult.exitCode ?? 'unknown'}.`;
+    }
+
+    async function executeGate(step) {
+      let gateResult;
+      try {
+        resolveGateCommand(step.gate.command);
+      } catch (error) {
+        gateResult = {
+          passed: false,
+          exitCode: null,
+          stdout: '',
+          stderr: '',
+          error,
+        };
+      }
+      if (!gateResult) {
+        try {
+          gateResult = await runGate(step.gate, source?.workspaceRoot);
+        } catch (error) {
+          gateResult = {
+            passed: false,
+            exitCode: null,
+            stdout: '',
+            stderr: '',
+            error,
+          };
+        }
+      }
+      const commandLabel = formatGateCommand(step.gate.command, gateResult.command);
+      const gateRecord = {
+        command: commandLabel,
+        passed: gateResult.passed === true,
+        exitCode: gateResult.exitCode ?? null,
+        stdout: gateResult.stdout ?? '',
+        stderr: gateResult.stderr ?? '',
+        timedOut: gateResult.timedOut === true,
+        error: gateResult.error?.message ?? null,
+      };
+      return { gateResult, commandLabel, gateRecord };
+    }
+
+    function recordGateFailure(stepId, st, gateRecord, gateEvidence, eventFields = {}) {
+      st.verdict = 'failed';
+      st.status = 'failed';
+      st.reason = gateEvidence;
+      st.reasons = [gateEvidence];
+      st.endedAt = st.endedAt ?? new Date().toISOString();
+      st.stalled = false;
+      st.checks.push({
+        name: 'node-gate',
+        status: 'failed',
+        evidence: `${gateEvidence} stdout=${gateRecord.stdout} stderr=${gateRecord.stderr}`,
+      });
+      store.appendEvent(workflowId, {
+        type: 'gate_failed',
+        ...(runId !== null ? { runId } : {}),
+        stepId,
+        attempt: st.attempt,
+        ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+        ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+        ...eventFields,
+        payload: gateRecord,
+      });
+    }
+
     async function handleControlRequests(stopReason = 'Stopped by user request.') {
       const pendingRequests = readUnhandledRequests();
       let changed = false;
@@ -1646,6 +1739,44 @@ export async function runCoordinator({
               `Cannot accept step "${req.stepId}" in status "${st.status}".`,
             );
             continue;
+          }
+          const step = stepById.get(req.stepId);
+          if (step?.gate) {
+            const gatePass = findMatchingGatePass(req.stepId, st);
+            if (gatePass) {
+              st.gate = structuredClone(gatePass.payload);
+            } else {
+              const { gateResult, commandLabel, gateRecord } = await executeGate(step);
+              st.gate = gateRecord;
+              if (gateResult.passed !== true) {
+                const gateEvidence = formatGateFailure(commandLabel, gateResult);
+                recordGateFailure(req.stepId, st, gateRecord, gateEvidence, { requestId: req.requestId });
+                await tryReleaseFailedStepWriteLock(req.stepId);
+                store.appendEvent(workflowId, {
+                  type: 'step_failed',
+                  ...(runId !== null ? { runId } : {}),
+                  stepId: req.stepId,
+                  attempt: st.attempt,
+                  ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+                  ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+                  requestId: req.requestId,
+                  payload: { verdict: st.verdict, reasons: st.reasons },
+                });
+                writeReceipt(req, 'rejected', gateEvidence);
+                changed = true;
+                continue;
+              }
+              store.appendEvent(workflowId, {
+                type: 'gate_passed',
+                ...(runId !== null ? { runId } : {}),
+                stepId: req.stepId,
+                attempt: st.attempt,
+                ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+                ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
+                requestId: req.requestId,
+                payload: gateRecord,
+              });
+            }
           }
           st.status = 'accepted';
           st.reason = null;
@@ -2358,6 +2489,45 @@ export async function runCoordinator({
           const gatePass = recordedGatePasses.get(message.id);
           const hasMatchingGatePass = gatePass && gatePass.runId === runId && gatePass.stepId === step.id &&
             gatePass.attempt === st.attempt && gatePass.taskId === st.taskId && gatePass.dispatchId === st.dispatchId;
+          if (validation.verdict === 'needs_review' && step.gate) {
+            const reviewGatePass = findMatchingGatePass(step.id, st, message.id);
+            if (reviewGatePass) {
+              st.gate = structuredClone(reviewGatePass.payload);
+            } else {
+              const { gateResult, commandLabel, gateRecord } = await executeGate(step);
+              st.gate = gateRecord;
+              if (gateResult.passed !== true) {
+                const gateEvidence = formatGateFailure(commandLabel, gateResult);
+                recordGateFailure(step.id, st, gateRecord, gateEvidence, { messageId: message.id });
+                await tryReleaseFailedStepWriteLock(step.id);
+                store.appendEvent(workflowId, {
+                  type: 'step_failed',
+                  runId,
+                  stepId: step.id,
+                  attempt: st.attempt,
+                  taskId: st.taskId ?? undefined,
+                  dispatchId: st.dispatchId,
+                  messageId: message.id,
+                  payload: { verdict: st.verdict, reasons: st.reasons },
+                });
+                changed = true;
+                continue;
+              }
+              const gatePassEvent = store.appendEvent(workflowId, {
+                type: 'gate_passed',
+                runId,
+                stepId: step.id,
+                attempt: st.attempt,
+                taskId: st.taskId ?? undefined,
+                dispatchId: st.dispatchId,
+                messageId: message.id,
+                payload: gateRecord,
+              });
+              if (gatePassEvent) {
+                recordedGatePasses.set(message.id, gatePassEvent);
+              }
+            }
+          }
           if (validation.verdict === 'passed' && step.gate && hasMatchingGatePass) {
             st.gate = structuredClone(gatePass.payload);
           } else if (validation.verdict === 'passed' && step.gate) {
@@ -2421,7 +2591,7 @@ export async function runCoordinator({
                 messageId: message.id,
                 payload: gateRecord,
               });
-              if (!isNonRepairableGateError(gateResult.error)) {
+              if (!gateResult.timedOut && !isNonRepairableGateError(gateResult.error)) {
                 try {
                   if (await dispatchGateFix(step, st, gateResult)) {
                     changed = true;
@@ -2850,6 +3020,7 @@ export async function runCoordinator({
         st.retryOfDispatchId = prevDispatch;
         st.retryOfTaskId = ev.payload?.previousTaskId ?? ev.taskId ?? st.taskId;
         st.checks = [];
+        st.gate = null;
         st.agentWait = undefined;
         st.status = 'pending';
         st.dispatchId = null;
