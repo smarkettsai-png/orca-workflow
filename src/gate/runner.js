@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const DEFAULT_KILL_TIMEOUT_MS = 5000;
 
 export function resolveGateCommand(command, platform = process.platform) {
   if (isNonEmptyString(command)) {
@@ -19,41 +20,82 @@ export function resolveGateCommand(command, platform = process.platform) {
   throw new TypeError('gate.command must be a non-empty string or platform command object.');
 }
 
-function killProcessTree(child) {
-  if (!child || typeof child.pid !== 'number') {
-    return;
-  }
-  if (process.platform === 'win32') {
-    try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      killer.once('error', () => {
-        try {
-          child.kill();
-        } catch {
-          // Process may have already exited.
-        }
-      });
-      killer.unref();
-      return;
-    } catch {
-      // Fall back to direct kill below.
-    }
-  } else {
-    try {
-      process.kill(-child.pid, 'SIGTERM');
-      return;
-    } catch {
-      // Fall back to direct kill below.
-    }
-  }
+function safeDirectKill(child) {
   try {
     child.kill();
-  } catch {
-    // Process may have already exited.
+  } catch {}
+}
+
+function killProcessTree(
+  child,
+  {
+    platform = process.platform,
+    spawnImpl = spawn,
+    processKill = (pid, signal) => process.kill(pid, signal),
+    killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
+  } = {},
+) {
+  if (!child || typeof child.pid !== 'number') {
+    return Promise.resolve();
   }
+  if (platform === 'win32') {
+    return new Promise((resolve) => {
+      let settled = false;
+      let killTimer = null;
+      let killer = null;
+
+      const done = (fallbackDirectKill, forceStopKiller) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (killTimer !== null) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        if (fallbackDirectKill) {
+          safeDirectKill(child);
+        }
+        if (forceStopKiller && killer) {
+          try {
+            killer.kill?.();
+          } catch {}
+          try {
+            killer.unref?.();
+          } catch {}
+        }
+        resolve();
+      };
+
+      try {
+        killer = spawnImpl('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+      } catch {
+        done(true, false);
+        return;
+      }
+
+      if (!killer || typeof killer.once !== 'function') {
+        done(true, false);
+        return;
+      }
+
+      killTimer = setTimeout(() => done(true, true), killTimeoutMs);
+      killer.once('error', () => done(true, false));
+      killer.once('close', (code, signal) => {
+        done(code !== 0 || signal !== null, false);
+      });
+    });
+  }
+
+  try {
+    processKill(-child.pid, 'SIGTERM');
+  } catch {
+    safeDirectKill(child);
+  }
+  return Promise.resolve();
 }
 
 function isNonEmptyString(value) {
@@ -103,9 +145,10 @@ export function runGate(gate, workspace, options = {}) {
     return Promise.reject(new TypeError('workspace must be a non-empty string.'));
   }
 
+  const platform = options.platform ?? process.platform;
   let command;
   try {
-    command = resolveGateCommand(gate.command, options.platform ?? process.platform);
+    command = resolveGateCommand(gate.command, platform);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -118,6 +161,12 @@ export function runGate(gate, workspace, options = {}) {
   if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes < 1) {
     return Promise.reject(new TypeError('options.maxOutputBytes must be a positive integer.'));
   }
+  const killTimeoutMs = options.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
+  if (!Number.isSafeInteger(killTimeoutMs) || killTimeoutMs < 1) {
+    return Promise.reject(new TypeError('options.killTimeoutMs must be a positive integer.'));
+  }
+  const spawnImpl = options.spawn ?? spawn;
+  const processKill = options.processKill ?? ((pid, signal) => process.kill(pid, signal));
 
   return new Promise((resolve) => {
     const stdoutState = { chunks: [], bytes: 0, truncated: false };
@@ -149,7 +198,7 @@ export function runGate(gate, workspace, options = {}) {
 
     let child;
     try {
-      child = spawn(command, {
+      child = spawnImpl(command, {
         cwd: workspace,
         env: options.env ?? process.env,
         shell: true,
@@ -164,19 +213,40 @@ export function runGate(gate, workspace, options = {}) {
 
     if (timeoutMs !== undefined) {
       timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
         timedOut = true;
-        killProcessTree(child);
-        const error = new Error(`Gate command timed out after ${timeoutMs}ms.`);
-        error.code = 'ETIMEDOUT';
-        finish({ exitCode: null, error });
-        child.stdout?.destroy();
-        child.stderr?.destroy();
+        try {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {}
+        killProcessTree(child, {
+          platform,
+          spawnImpl,
+          processKill,
+          killTimeoutMs,
+        }).finally(() => {
+          const error = new Error(`Gate command timed out after ${timeoutMs}ms.`);
+          error.code = 'ETIMEDOUT';
+          finish({ exitCode: null, error });
+        });
       }, timeoutMs);
     }
 
-    child.stdout.on('data', (chunk) => appendOutput(stdoutState, chunk, maxOutputBytes));
-    child.stderr.on('data', (chunk) => appendOutput(stderrState, chunk, maxOutputBytes));
-    child.once('error', (error) => finish({ exitCode: null, error }));
-    child.once('close', (exitCode) => finish({ exitCode }));
+    child.stdout?.on('data', (chunk) => appendOutput(stdoutState, chunk, maxOutputBytes));
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('data', (chunk) => appendOutput(stderrState, chunk, maxOutputBytes));
+    child.stderr?.on('error', () => {});
+    child.once('error', (error) => {
+      if (!timedOut) {
+        finish({ exitCode: null, error });
+      }
+    });
+    child.once('close', (exitCode) => {
+      if (!timedOut) {
+        finish({ exitCode });
+      }
+    });
   });
 }
