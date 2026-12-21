@@ -2,6 +2,16 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## Gate 重試與修復後關窗 0f033a89e3ff762e7c7c316336a5683c7dffbf67
+
+Windows 工作區執行 `npm test` 通過 390/390。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` 耗時 167.3 秒，exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。V05.4 增加 1 個重試變異，V04.6 增加 3 個所有權轉移變異，總表按性質 ID 去重。
+
+Windows 實機工作流 `20261221t154138682z-0000-6972af9c854c` 同時驗證兩個舊反例。
+
+- `repairprobe` 在同一個終端由 `ctx_5186138d303a` 轉交 `ctx_08d44bfa2d0c`。第二次 gate 通過，協調器自動釋放現任持有者。
+- `retryprobe` 首次 gate 刻意逾時，v1 為 failed，保留 1 個失敗終端。核對所有權、無人工保留及已完成證據後，手動正常釋放 `ctx_0beac3e683d8`，再要求重試。接管後使用 `fresh_task` 從 `task_9b408e39be6a` 改派 `task_a36d4eb92490`，第二次 gate 通過，協調器自動釋放 `ctx_3390bfb57dfc`。
+- v2 為 succeeded，`pendingCleanup` 為空。兩個成功的第二次派工均由 `worker-show` 確認 released，工作區終端清單已無這次測試的終端。此測試未驗證自動釋放失敗終端。
+
 ## 形式驗證修復 a88ea38bd56e2e12603a437610cfd7d25d053d94
 
 Windows 本機完整驗證通過。`npm test` 通過 380/380。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` 耗時 160.9 秒，exit 0，狀態 `passed`。8 個 TLC 模型均 exit 0，性質 40/40，變異 40/40，交錯 12/12，findings 0，errors 0。

@@ -12,6 +12,11 @@ ReleaseModes == {"ok", "refuse_retained", "wrong_dispatch", "gone_ended", "gone_
 VARIABLES
   w1IdentityMatch,
   w1Ownership,
+  w1Owner,
+  w1Origin,
+  w1PriorOwner,
+  w1HandedOn,
+  w1FollowUpValid,
   w1RetainedKind,
   w1Liveness,
   w1Window,
@@ -28,7 +33,8 @@ VARIABLES
   w2Status
 
 vars == <<
-  w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window,
+  w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn, w1FollowUpValid,
+  w1RetainedKind, w1Liveness, w1Window,
   w1Status, w1Worker, w1Attempt, w1LockHeld, releaseMode,
   proofState, releaseDone, stopSucceeded, autoReleaseCalled,
   w2LockHeld, w2Status
@@ -37,6 +43,11 @@ vars == <<
 TypeOK ==
   /\ w1IdentityMatch \in BOOLEAN
   /\ w1Ownership \in Ownerships
+  /\ w1Owner \in Workers
+  /\ w1Origin \in {"wk1", "wk2"}
+  /\ w1PriorOwner \in {NULL, "wk1"}
+  /\ w1HandedOn \in BOOLEAN
+  /\ w1FollowUpValid \in BOOLEAN
   /\ w1RetainedKind \in RetainedKinds
   /\ w1Liveness \in LivenessStates
   /\ w1Window \in {"open", "retained", "released", "unknown"}
@@ -61,6 +72,11 @@ Init ==
   /\ w1Status \in {"running", "failed"}
   /\ w1Worker \in {"wk1", "wk2"}
   /\ w1Attempt = IF w1Worker = "wk1" THEN 1 ELSE 2
+  /\ w1Owner = w1Worker
+  /\ w1Origin = w1Worker
+  /\ w1PriorOwner = NULL
+  /\ w1HandedOn = FALSE
+  /\ w1FollowUpValid = TRUE
   /\ w1LockHeld = TRUE
   /\ releaseMode \in ReleaseModes
   /\ proofState = "none"
@@ -78,12 +94,26 @@ IsProvenEnded ==
   /\ w1Window \notin {"retained"}
   /\ w1Liveness = "exited"
 
-\* Check mirrors src/coordinator/window.js: canReleaseRetainedWorker + isWorkflowRetainedDispatch
+\* Check mirrors src/orca/client.js + src/coordinator/window.js + src/coordinator/run.js follow_up chain checks
+FollowUpChainOk ==
+  /\ w1Status = "accepted"
+  /\ w1FollowUpValid
+  /\ w1Owner = w1Worker
+  /\ ~w1HandedOn
+  /\ w1Origin = w1PriorOwner
+  /\ w1Origin # w1Worker
+  /\ w1PriorOwner # w1Worker
+  /\ w1Attempt = 2
+
+\* Check mirrors src/coordinator/window.js: canReleaseRetainedWorker + canReleaseAcceptedSettledRetainedWorker
 CanAutoReleaseRetained ==
   /\ w1IdentityMatch
   /\ w1Ownership = "owned"
+  /\ w1Owner = w1Worker
+  /\ ~w1HandedOn
   /\ w1RetainedKind = "agy_retained"
   /\ w1Window = "retained"
+  /\ (w1PriorOwner = NULL \/ FollowUpChainOk)
   /\ (w1Liveness = "exited" \/ (w1Status = "accepted" /\ w1Liveness = "settled_live"))
   /\ w1Status \in {"failed", "accepted"}
 
@@ -96,13 +126,36 @@ CanStop ==
   /\ w1Liveness = "alive"
   /\ w1Status = "running"
 
+\* Gate repair follow_up reuses retained root terminal and transfers ownership wk1 -> wk2
+FollowUpTransfer ==
+  /\ w1Worker = "wk1"
+  /\ w1Attempt = 1
+  /\ w1Status = "running"
+  /\ w1LockHeld
+  /\ w1RetainedKind \in {"agy_retained", "user_kept_open"}
+  /\ w1Window = "retained"
+  /\ w1PriorOwner = NULL
+  /\ proofState = "none"
+  /\ w1Worker' = "wk2"
+  /\ w1Attempt' = 2
+  /\ w1Origin' = "wk1"
+  /\ w1PriorOwner' = "wk1"
+  /\ \E chainOk \in BOOLEAN, handedOn \in BOOLEAN, newOwner \in {"wk2", "wk1", "wk3"} :
+       /\ w1FollowUpValid' = chainOk
+       /\ w1HandedOn' = handedOn
+       /\ w1Owner' = newOwner
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window,
+                 w1Status, w1LockHeld, releaseMode, proofState, releaseDone,
+                 stopSucceeded, autoReleaseCalled, w2LockHeld, w2Status>>
+
 \* Worker exits while running or failed (alive -> exited)
 WorkerExit ==
   /\ w1Liveness = "alive"
   /\ w1LockHeld
   /\ proofState = "none"
   /\ w1Liveness' = "exited"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Window, w1Status, w1Worker,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Window, w1Status, w1Worker,
                  w1Attempt, w1LockHeld, releaseMode, proofState, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -110,7 +163,8 @@ WorkerDoneAccept ==
   /\ w1Status = "running"
   /\ w1Status' = "accepted"
   /\ w1LockHeld' = FALSE
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window,
                  w1Worker, w1Attempt, releaseMode, proofState, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -119,7 +173,8 @@ WorkerDoneFail ==
   /\ w1Status = "running"
   /\ w1Status' = "failed"
   /\ proofState' = "none"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Worker,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Worker,
                  w1Attempt, w1LockHeld, releaseMode, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -133,7 +188,8 @@ StopProven ==
   /\ stopSucceeded' = TRUE
   /\ w1LockHeld' = FALSE
   /\ proofState' = "none"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Worker, w1Attempt,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Worker, w1Attempt,
                  releaseMode, releaseDone, autoReleaseCalled, w2LockHeld, w2Status>>
 
 StopUnproven ==
@@ -142,7 +198,8 @@ StopUnproven ==
   /\ ~CanStop
   /\ w1Status' = "unknown"
   /\ proofState' = "unproven"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Worker,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Worker,
                  w1Attempt, w1LockHeld, releaseMode, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -154,7 +211,8 @@ ProveFailedOrReclaim ==
        IF IsProvenEnded THEN "ended"
        ELSE IF CanAutoReleaseRetained THEN "releasable_retained"
        ELSE "unproven"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Status,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Status,
                  w1Worker, w1Attempt, w1LockHeld, releaseMode, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -185,7 +243,8 @@ ReleaseRetained ==
   /\ IF releaseMode \in {"ok", "gone_ended"}
      THEN UNCHANGED proofState
      ELSE TRUE
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Status, w1Worker,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Status, w1Worker,
                  w1Attempt, w1LockHeld, releaseMode, stopSucceeded, w2LockHeld, w2Status>>
 
 \* Async boundary 4: writeLocks.release after proof/required release succeeds
@@ -194,7 +253,8 @@ UnlockW1 ==
   /\ \/ proofState = "ended"
      \/ (proofState = "releasable_retained" /\ releaseDone)
   /\ w1LockHeld' = FALSE
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Status,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Status,
                  w1Worker, w1Attempt, releaseMode, proofState, releaseDone, stopSucceeded,
                  autoReleaseCalled, w2LockHeld, w2Status>>
 
@@ -205,7 +265,8 @@ W2Acquire ==
   /\ w2Status = "pending"
   /\ w2LockHeld' = TRUE
   /\ w2Status' = "running"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Status,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Status,
                  w1Worker, w1Attempt, w1LockHeld, releaseMode, proofState, releaseDone,
                  stopSucceeded, autoReleaseCalled>>
 
@@ -214,7 +275,8 @@ W2Finish ==
   /\ w2Status = "running"
   /\ w2LockHeld' = FALSE
   /\ w2Status' = "accepted"
-  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1RetainedKind, w1Liveness, w1Window, w1Status,
+  /\ UNCHANGED <<w1IdentityMatch, w1Ownership, w1Owner, w1Origin, w1PriorOwner, w1HandedOn,
+                 w1FollowUpValid, w1RetainedKind, w1Liveness, w1Window, w1Status,
                  w1Worker, w1Attempt, w1LockHeld, releaseMode, proofState, releaseDone,
                  stopSucceeded, autoReleaseCalled>>
 
@@ -225,6 +287,7 @@ Terminated ==
   /\ UNCHANGED vars
 
 Next ==
+  \/ FollowUpTransfer
   \/ WorkerExit
   \/ WorkerDoneFail
   \/ WorkerDoneAccept
@@ -265,12 +328,26 @@ V04_5_NoUnlockBeforeRequiredRelease ==
   /\ ((w1Status # "accepted") => ((w1RetainedKind = "agy_retained" /\ ~w1LockHeld) => releaseDone))
   /\ ((w1Status = "accepted") => (~w1LockHeld /\ (releaseDone => w1Window = "released")))
 
+V04_6_FollowUpOwnershipTransferSafe ==
+  (autoReleaseCalled /\ w1PriorOwner # NULL) =>
+    /\ w1Status = "accepted"
+    /\ w1FollowUpValid
+    /\ w1Owner = w1Worker
+    /\ ~w1HandedOn
+    /\ w1Origin = w1PriorOwner
+    /\ w1Origin # w1Worker
+    /\ w1PriorOwner # w1Worker
+    /\ w1RetainedKind = "agy_retained"
+
 \* Liveness (V04.6): eligible retained worker is eventually cleaned up given fair available release
 EligibleRetained ==
   /\ ((w1Status = "failed" /\ w1LockHeld) \/ (w1Status = "accepted" /\ ~w1LockHeld))
   /\ w1RetainedKind = "agy_retained"
   /\ w1IdentityMatch
   /\ w1Ownership = "owned"
+  /\ w1Owner = w1Worker
+  /\ ~w1HandedOn
+  /\ (w1PriorOwner = NULL \/ FollowUpChainOk)
   /\ (w1Liveness = "exited" \/ (w1Status = "accepted" /\ w1Liveness = "settled_live"))
   /\ w1Window = "retained"
   /\ releaseMode \in {"ok", "gone_ended"}

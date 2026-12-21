@@ -1,7 +1,7 @@
 # V05 / V06 驗證證據與涵蓋範圍（gate-control）
 
 - **群組**：`gate-control`
-- **同步 commit**：`a88ea38bd56e2e12603a437610cfd7d25d053d94`
+- **同步 commit**：`0f033a89e3ff762e7c7c316336a5683c7dffbf67`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 - **範疇**：僅涵蓋 `.pi/skills/verify-orca-workflow/models/gate-control`；未修改任何產品程式碼、未執行 Git 寫入、未安裝套件、未存取網路、未派送真實 worker。
@@ -77,3 +77,32 @@
 - 未測試真實 Orca runtime、`orca.compact` 互動式終端壓縮、跨行程檔案鎖競爭與真實 OS 崩潰斷電。
 - `handleReply` 在 `await orca.reply(...)` 成功後至 `appendEvent('question_replied')` 寫入前的崩潰視窗屬於外部 RPC 與本地 journal 之兩階段限制，本驗證未注入跨行程 SIGKILL。
 - `dispatchReadySteps` 僅以 `resolveGateCommand` 檢查 `gate.command`，若外部繞過 `validatePlan` 篡改 `plan.json` 中的 `gate.timeoutMs` 為非法值，錯誤會於派工後 `runGate` 執行時才被拒絕。
+
+## 六、P0 修復擴充驗證（Orca `--retry-of` 前提條件與 settled takeover）
+
+本次擴充維持既有 40 項性質登錄表（`gate-control` 仍為 `V05.1`–`V05.6`、`V06.1`–`V06.5` 共 11 項）。
+
+### 1. 擴充範圍與模型對應
+
+| 檔案 | 擴充內容 |
+| --- | --- |
+| `GateLifecycle.tla` | 新增 `dispatchOutcome`、`completedDispatches`、`failedDispatches`、`retryMode`、`retryOfDispatch` 狀態變數與 `WorkerFailed` 轉換；於 `HandleRetry` 模型化 Orca 真實前提條件（`worker_done` 成功＋門禁失敗或 `currentDispatch = 0` → `retryMode = "fresh_task"`、`retryOfDispatch = 0`；真實失敗派工 → `retryMode = "retry_of"`、`retryOfDispatch = currentDispatch`）；於 `WorkerStartOk` 加入 `--retry-of` 僅限 `failedDispatches` 且不在 `completedDispatches` 之前提；擴充 `TakeoverReplay` 涵蓋 `wfStatus = "failed"` 之 settled takeover 與 `stepStatus = "pending"` 重試待派工接管；擴充 `V05_4_NoReuseOfOldSuccessOnRetry` 不變量並於 `TypeOK` 檢查 `completedDispatches \cap failedDispatches = {}`。 |
+| `property-harness.mjs` | 擴充 `runV05_4`：(1) 於既有 settled takeover 重試流程（`ctx_1` → 修復 `ctx_2` → `worker_done` 成功但門禁失敗 → `status=failed` → `takeover: true` 重試）加入嚴格 fake Orca 契約，拒絕 `--retry-of ctx_2`（回傳 `dispatch_completed`），並以專屬斷言 `FRESH_RETRY_PRECONDITION` 驗證重試必須改走新任務（無 `--retry-of`／`--task`、具 `--spec-file`、`step_retried` 與 `dispatch_intent` 持久化 `retryMode: "fresh_task"`、新 `dispatchId/taskId` 為 `ctx_3/task_3`）；(2) 新增真實失敗派工對照（`worker_done` 為無效 JSON、無 `gate_failed` → settled takeover 重試），以 `GENUINE_RETRY_PRECONDITION` 驗證仍保留 `--retry-of ctx_1 --task task_1` 且不含 `--spec-file`。 |
+| `check.mjs` | 保留既有 11 項變異不變，新增第 12 項隔離變異 `V05.4-fresh-retry-precondition`（停用 `src/coordinator/run.js` 之 `hasProvenCompletedGateFailure` 令其直接回傳 `false`），並支援 per-mutation `expectedMarker`（`PROPERTY_VIOLATION:V05.4: FRESH_RETRY_PRECONDITION:`）與 `name`；`properties['V05.4'].mutationCaught` 要求該 ID 下所有變異皆被捕獲。 |
+
+### 2. 本機實測結果（`node .pi/skills/verify-orca-workflow/models/gate-control/check.mjs --proof`）
+
+- **工具版本**：Node.js `v24.19.0`、Java `openjdk version "17.0.20" 2026-07-21`、TLC `2.19 of 08 August 2024 (rev: 5a47802)`。
+- **整體結果**：`status: "passed"`、exit `0`、`findings: []`、耗時 `39s`（含基線、12 項隔離變異與變異後基線複驗）。
+- **TLC 模型檢查**（預設啟用死結檢查）：
+  - `GateLifecycle`：`1462` states generated、`706` distinct states、`0` states left、depth `18`、exit `0`（原為 `915 / 456`、depth `18`）。
+  - `ControlRace`：`696` states generated、`476` distinct states、`0` states left、depth `6`、exit `0`。
+- **性質與變異證明**：
+  - 既有 11 項性質全數 `passed`，既有 11 項標準變異全數 `caught: true`。
+  - `V05.4` 基線：`retryAttempt=3, summaryCleared=true, freshRetryNoRetryOf=true, genuineRetryUsesRetryOf=true`。
+  - 新增隔離變異 `V05.4-fresh-retry-precondition`：`exitCode: 1`、`caught: true`、`marker: "PROPERTY_VIOLATION:V05.4: FRESH_RETRY_PRECONDITION:"`（明確由專屬斷言捕獲，非語法／模組錯誤或逾時）。
+
+### 3. 限制
+
+- 本群組未重複執行 `verify.mjs --proof`（因產品 `src/coordinator/run.js` 尚未更新 `SYNC_COMMIT`，由父層統一處理 sync hash 與跨群組驗證）。
+- 未執行真實 Orca runtime 端對端驗證。

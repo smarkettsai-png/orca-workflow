@@ -48,6 +48,15 @@ const MUTATIONS = [
     replacement: '  return true;',
   },
   {
+    id: 'V05.4',
+    name: 'V05.4-fresh-retry-precondition',
+    file: 'coordinator/run.js',
+    description: 'Disable hasProvenCompletedGateFailure so retries after worker_done succeeded + gate failure send --retry-of on completed dispatch',
+    target: '    function hasProvenCompletedGateFailure(stepId, attempt, dispatchId, taskId, terminal = null) {\n      if (!stepId || !Number.isInteger(attempt) || !normalizeHandle(dispatchId) || !normalizeHandle(taskId)) {',
+    replacement: '    function hasProvenCompletedGateFailure(stepId, attempt, dispatchId, taskId, terminal = null) {\n      return false;\n      if (!stepId || !Number.isInteger(attempt) || !normalizeHandle(dispatchId) || !normalizeHandle(taskId)) {',
+    expectedMarker: 'PROPERTY_VIOLATION:V05.4: FRESH_RETRY_PRECONDITION:',
+  },
+  {
     id: 'V05.5',
     file: 'coordinator/run.js',
     description: 'Skip pre-dispatch host platform gate command validation',
@@ -212,7 +221,7 @@ function runMutationProof(mutation, scratchRoot) {
   fs.writeFileSync(targetFile, mutated, 'utf8');
 
   const res = runHarness(mutSrc, mutation.id, scratchRoot);
-  const expectedMarker = `PROPERTY_VIOLATION:${mutation.id}:`;
+  const expectedMarker = mutation.expectedMarker ?? `PROPERTY_VIOLATION:${mutation.id}:`;
   const caught = res.exitCode !== 0 && res.stderr.includes(expectedMarker) && !isSyntaxOrImportError(res.stderr);
   const summaryLine = res.stderr.split(/\r?\n/).find((l) => l.includes(expectedMarker)) ?? res.stderr.trim().split(/\r?\n/)[0] ?? '';
 
@@ -224,6 +233,7 @@ function runMutationProof(mutation, scratchRoot) {
 
   return {
     id: mutation.id,
+    ...(mutation.name ? { name: mutation.name } : {}),
     file: `src/${mutation.file}`,
     description: mutation.description,
     exitCode: res.exitCode,
@@ -308,13 +318,15 @@ function main() {
       properties[id] = {
         status: 'passed',
         baseline: baselineJson.results[id].detail,
-        mutationCaught: PROOF_MODE ? Boolean(mutationResults.find((m) => m.id === id)?.caught) : null,
+        mutationCaught: PROOF_MODE
+          ? mutationResults.filter((m) => m.id === id).length > 0 && mutationResults.filter((m) => m.id === id).every((m) => m.caught)
+          : null,
       };
     }
 
     const summary = {
       group: 'gate-control',
-      syncCommit: 'a88ea38bd56e2e12603a437610cfd7d25d053d94',
+      syncCommit: '0f033a89e3ff762e7c7c316336a5683c7dffbf67',
       mode: PROOF_MODE ? 'proof' : 'baseline',
       versions: {
         node: process.version,
@@ -343,7 +355,7 @@ try {
 } catch (error) {
   const failure = {
     group: 'gate-control',
-    syncCommit: 'a88ea38bd56e2e12603a437610cfd7d25d053d94',
+    syncCommit: '0f033a89e3ff762e7c7c316336a5683c7dffbf67',
     mode: PROOF_MODE ? 'proof' : 'baseline',
     properties: {},
     mutations: [],

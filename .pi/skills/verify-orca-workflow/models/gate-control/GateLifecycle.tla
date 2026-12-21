@@ -36,7 +36,12 @@ VARIABLES
     retryCount,
     retried,
     takeoverCount,
-    repairDispatched
+    repairDispatched,
+    dispatchOutcome,
+    completedDispatches,
+    failedDispatches,
+    retryMode,
+    retryOfDispatch
 
 vars == <<
     hostSupported, stepStatus, wfStatus, attempt, currentDispatch, oldDispatches,
@@ -44,13 +49,16 @@ vars == <<
     lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
     workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
     workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-    retryRequested, retryCount, retried, takeoverCount, repairDispatched
+    retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+    dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
 >>
 
 StepStatuses == {"pending", "dispatching", "running", "accepted", "failed", "cancelled", "unknown"}
 WfStatuses == {"starting", "running", "stopping", "succeeded", "failed", "cancelled", "unknown"}
 Windows == {"none", "open", "retained", "released"}
 GatePhases == {"idle", "running", "passed", "failed", "timed_out"}
+DispatchOutcomes == {"none", "failed", "succeeded"}
+RetryModes == {"none", "retry_of", "fresh_task"}
 
 Init ==
     /\ hostSupported \in {TRUE, FALSE}
@@ -82,6 +90,11 @@ Init ==
     /\ retried = FALSE
     /\ takeoverCount = 0
     /\ repairDispatched = FALSE
+    /\ dispatchOutcome = "none"
+    /\ completedDispatches = {}
+    /\ failedDispatches = {}
+    /\ retryMode = "none"
+    /\ retryOfDispatch = 0
 
 \* src/coordinator/run.js: dispatchReadySteps -> resolveGateCommand check before lock & workerStart
 HostCheckFail ==
@@ -98,7 +111,8 @@ HostCheckFail ==
         gatePhase, gateEvalAttempt, gatePassedForAttempt, gateTimedOut, gateFixes,
         repairCount, workerClaimedGate, acceptedFromAttempt, acceptedGatePassed,
         releasePending, workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: dispatchReadySteps -> writeLocks.acquire + appendEvent(dispatch_intent)
@@ -116,28 +130,56 @@ AcquireAndIntent ==
     /\ gateTimedOut' = FALSE
     /\ workerEndedProven' = FALSE
     /\ repairDispatched' = FALSE
+    /\ dispatchOutcome' = "none"
     /\ UNCHANGED <<
         hostSupported, wfStatus, currentDispatch, oldDispatches, gatePhase,
         gateEvalAttempt, gatePassedForAttempt, lastGateAttempt, lastGatePassed,
         gateFixes, repairCount, acceptedFromAttempt, acceptedGatePassed,
         releasePending, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount
+        retryRequested, retryCount, retried, takeoverCount,
+        completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: dispatchReadySteps -> workerStart succeeds (keepOpen: true for AGY gated)
+\* Real Orca precondition: --retry-of requires a FAILED dispatch (never a completed worker_done dispatch).
 WorkerStartOk ==
     /\ wfStatus = "running"
     /\ stepStatus = "dispatching"
+    /\ (retryOfDispatch # 0 => retryOfDispatch \in failedDispatches /\ retryOfDispatch \notin completedDispatches)
     /\ currentDispatch' = attempt
     /\ stepStatus' = "running"
     /\ window' = "retained"
+    /\ retryMode' = "none"
+    /\ retryOfDispatch' = 0
     /\ UNCHANGED <<
         hostSupported, wfStatus, attempt, oldDispatches, lockHeld, gatePhase,
         gateEvalAttempt, gatePassedForAttempt, lastGateAttempt, lastGatePassed,
         gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
         stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
-        retried, takeoverCount, repairDispatched
+        retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches
+        >>
+
+\* Genuine failed dispatch (worker_done did not succeed / invalid report before gate): eligible for --retry-of.
+WorkerFailed ==
+    /\ wfStatus = "running"
+    /\ stepStatus = "running"
+    /\ gatePhase = "idle"
+    /\ currentDispatch = attempt
+    /\ dispatchOutcome = "none"
+    /\ stepStatus' = "failed"
+    /\ dispatchOutcome' = "failed"
+    /\ failedDispatches' = failedDispatches \cup {currentDispatch}
+    /\ releasePending' = TRUE
+    /\ repairDispatched' = FALSE
+    /\ UNCHANGED <<
+        hostSupported, wfStatus, attempt, currentDispatch, oldDispatches, lockHeld,
+        window, gatePhase, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
+        lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
+        acceptedFromAttempt, acceptedGatePassed, workerEndedProven,
+        stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
+        retried, takeoverCount, completedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: handleMessages(worker_done) -> validateReport -> start runGate
@@ -147,15 +189,19 @@ WorkerDoneStartGate ==
     /\ stepStatus = "running"
     /\ gatePhase = "idle"
     /\ currentDispatch = attempt
+    /\ dispatchOutcome = "none"
     /\ workerClaimedGate' \in {FALSE, TRUE}
     /\ gatePhase' = "running"
     /\ gateEvalAttempt' = attempt
+    /\ dispatchOutcome' = "succeeded"
+    /\ completedDispatches' = completedDispatches \cup {currentDispatch}
     /\ UNCHANGED <<
         hostSupported, stepStatus, wfStatus, attempt, currentDispatch, oldDispatches,
         lockHeld, window, gatePassedForAttempt, lastGateAttempt, lastGatePassed,
         gateTimedOut, gateFixes, repairCount, acceptedFromAttempt, acceptedGatePassed,
         releasePending, workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/gate/runner.js: child closes with exitCode = 0 before timeout
@@ -171,7 +217,8 @@ GateResolvePass ==
         lockHeld, window, gateEvalAttempt, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/gate/runner.js: child closes with non-zero exitCode
@@ -187,7 +234,8 @@ GateResolveFail ==
         gateFixes, repairCount, workerClaimedGate, acceptedFromAttempt,
         acceptedGatePassed, releasePending, workerEndedProven, stopRequested,
         stopHandled, stopProvenFlag, retryRequested, retryCount, retried,
-        takeoverCount, repairDispatched
+        takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/gate/runner.js: timeout fires (ETIMEDOUT) before close; sets timedOut=TRUE & settled=TRUE
@@ -203,7 +251,8 @@ GateResolveTimeout ==
         lockHeld, window, gateEvalAttempt, gatePassedForAttempt, gateFixes,
         repairCount, workerClaimedGate, acceptedFromAttempt, acceptedGatePassed,
         releasePending, workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/gate/runner.js: late child close(0) after timeout is ignored by settled guard
@@ -231,7 +280,8 @@ CommitGatePass ==
         gateEvalAttempt, gatePassedForAttempt, lastGateAttempt, lastGatePassed,
         gateTimedOut, gateFixes, repairCount, workerClaimedGate, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: dispatchGateFix (real guard: gateFixes < 1, keeps write lock held!)
@@ -254,11 +304,13 @@ HandleGateFailStartRepair ==
     /\ gateTimedOut' = FALSE
     /\ workerClaimedGate' = FALSE
     /\ repairDispatched' = TRUE
+    /\ dispatchOutcome' = "none"
     /\ UNCHANGED <<
         hostSupported, wfStatus, lockHeld, gatePassedForAttempt, lastGateAttempt,
         lastGatePassed, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount
+        retryRequested, retryCount, retried, takeoverCount,
+        completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: dispatchGateFix throws (e.g. follow-up and fallback fail) -> gate_fix_failed -> step_failed
@@ -277,7 +329,8 @@ HandleGateFailFixFailed ==
         gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, workerEndedProven,
         stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
-        retried, takeoverCount
+        retried, takeoverCount,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: gate repair exhausted (gateFixes >= 1 or attempt limit reached)
@@ -296,7 +349,8 @@ HandleGateFailExhausted ==
         gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, workerEndedProven,
         stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
-        retried, takeoverCount
+        retried, takeoverCount,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: tryReleaseFailedStepWriteLock (after gate failure exhausted, never during repair!)
@@ -313,7 +367,8 @@ ReleaseFailedWorkerOk ==
         lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, stopRequested, stopHandled,
         stopProvenFlag, retryRequested, retryCount, retried, takeoverCount,
-        repairDispatched
+        repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 ReleaseFailedWorkerBlocked ==
@@ -327,7 +382,8 @@ ReleaseFailedWorkerBlocked ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, stopRequested,
         stopHandled, stopProvenFlag, retryRequested, retryCount, retried,
-        takeoverCount, repairDispatched
+        takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* External user stop request (allowed while running or failed before settlement)
@@ -342,7 +398,8 @@ RequestStop ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopHandled, stopProvenFlag, retryRequested, retryCount,
-        retried, takeoverCount, repairDispatched
+        retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: handleStop (runs when gatePhase = "idle", after await runGate returns)
@@ -364,7 +421,8 @@ HandleStopPendingOrFailed ==
         gatePhase, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
         lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
-        stopRequested, retryCount, retried, takeoverCount, repairDispatched
+        stopRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/window.js: canStopWorker rejects step.window = "retained" -> unknown (fail-closed)
@@ -393,7 +451,8 @@ HandleStopActive ==
         lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
         stopRequested, retryRequested, retryCount, retried, takeoverCount,
-        repairDispatched
+        repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* Manual retry requested on failed step (proven ended or never dispatched)
@@ -413,16 +472,23 @@ RequestRetry ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag, retryCount,
-        retried, takeoverCount, repairDispatched
+        retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: handleRetry clears old success fields, keeps gateFixes (never resets repair quota!)
+\* P0 precondition: completed worker_done + gate_failed uses fresh_task (no --retry-of); genuine failed dispatch uses --retry-of.
 HandleRetry ==
     /\ retryRequested
     /\ stepStatus = "failed"
     /\ wfStatus \in {"running", "failed"}
     /\ (workerEndedProven \/ currentDispatch = 0)
     /\ oldDispatches' = IF currentDispatch # 0 THEN oldDispatches \cup {currentDispatch} ELSE oldDispatches
+    /\ IF dispatchOutcome = "succeeded" \/ currentDispatch = 0
+       THEN /\ retryMode' = "fresh_task"
+            /\ retryOfDispatch' = 0
+       ELSE /\ retryMode' = "retry_of"
+            /\ retryOfDispatch' = currentDispatch
     /\ currentDispatch' = 0
     /\ stepStatus' = "pending"
     /\ wfStatus' = "running"
@@ -440,14 +506,16 @@ HandleRetry ==
     /\ UNCHANGED <<
         hostSupported, attempt, gatePhase, gateEvalAttempt, lastGateAttempt,
         lastGatePassed, gateFixes, repairCount, releasePending, workerEndedProven,
-        stopRequested, stopHandled, stopProvenFlag, takeoverCount
+        stopRequested, stopHandled, stopProvenFlag, takeoverCount,
+        dispatchOutcome, completedDispatches, failedDispatches
         >>
 
-\* Takeover replay preserves gateFixes & oldDispatches (never resets repair quota)
+\* Takeover replay (including settled takeover when wfStatus = "failed" and retry-pending takeover when stepStatus = "pending")
+\* preserves gateFixes, oldDispatches, completed/failed dispatch evidence, and retryMode/retryOfDispatch.
 TakeoverReplay ==
-    /\ wfStatus = "running"
+    /\ wfStatus \in {"running", "failed"}
     /\ gatePhase = "idle"
-    /\ stepStatus \in {"running", "failed"}
+    /\ stepStatus \in {"pending", "running", "failed"}
     /\ takeoverCount < MaxTakeovers
     /\ takeoverCount' = takeoverCount + 1
     /\ UNCHANGED <<
@@ -456,7 +524,8 @@ TakeoverReplay ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, repairDispatched
+        retryRequested, retryCount, retried, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 SettleSucceeded ==
@@ -470,7 +539,8 @@ SettleSucceeded ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 SettleFailed ==
@@ -486,7 +556,8 @@ SettleFailed ==
         lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount,
         workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending,
         workerEndedProven, stopRequested, stopHandled, stopProvenFlag,
-        retryRequested, retryCount, retried, takeoverCount, repairDispatched
+        retryRequested, retryCount, retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* Genuine terminal state self-loop so TLC deadlock check only flags unintended stuck states
@@ -501,6 +572,7 @@ Next ==
     \/ HostCheckFail
     \/ AcquireAndIntent
     \/ WorkerStartOk
+    \/ WorkerFailed
     \/ WorkerDoneStartGate
     \/ GateResolvePass
     \/ GateResolveFail
@@ -538,6 +610,12 @@ TypeOK ==
     /\ repairCount \in 0..MaxRepairs
     /\ retryCount \in 0..MaxRetries
     /\ takeoverCount \in 0..MaxTakeovers
+    /\ dispatchOutcome \in DispatchOutcomes
+    /\ completedDispatches \subseteq 1..MaxAttempts
+    /\ failedDispatches \subseteq 1..MaxAttempts
+    /\ completedDispatches \cap failedDispatches = {}
+    /\ retryMode \in RetryModes
+    /\ retryOfDispatch \in 0..MaxAttempts
 
 V05_1_GatedAcceptanceRequiresPassingGate ==
     stepStatus = "accepted" => (acceptedGatePassed /\ acceptedFromAttempt = attempt /\ gatePassedForAttempt = attempt)
@@ -549,9 +627,16 @@ V05_3_RepairBound ==
     gateFixes <= 1 /\ repairCount <= 1 /\ gateFixes <= MaxRepairs
 
 V05_4_NoReuseOfOldSuccessOnRetry ==
-    (retried /\ stepStatus \in {"pending", "dispatching", "running"}) =>
+    /\ (retried /\ stepStatus \in {"pending", "dispatching", "running"}) =>
         (acceptedFromAttempt = 0 /\ ~acceptedGatePassed /\
          (gatePassedForAttempt = 0 \/ (gatePhase = "passed" /\ gatePassedForAttempt = attempt)))
+    /\ (retried /\ stepStatus = "pending" /\ dispatchOutcome = "succeeded" =>
+        (retryMode = "fresh_task" /\ retryOfDispatch = 0))
+    /\ (retryMode = "fresh_task" => retryOfDispatch = 0)
+    /\ (retryOfDispatch # 0 =>
+        (retryMode = "retry_of" /\ retryOfDispatch \in failedDispatches /\ retryOfDispatch \notin completedDispatches))
+    /\ (stepStatus = "dispatching" /\ retryMode = "retry_of" =>
+        (retryOfDispatch \in failedDispatches /\ retryOfDispatch \notin completedDispatches))
 
 V05_5_UnsupportedHostFailsBeforeDispatch ==
     ~hostSupported => (attempt = 0 /\ ~lockHeld /\ stepStatus \in {"pending", "failed", "cancelled"} /\ wfStatus # "succeeded")

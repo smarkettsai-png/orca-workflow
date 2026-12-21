@@ -1,11 +1,37 @@
 # V03 / V04 驗證證據與覆蓋報告（`lock-worker`）
 
 - **群組**：`lock-worker`（僅涵蓋 `V03.1`–`V03.6`、`V04.1`–`V04.6`）
-- **同步 commit**：`a88ea38bd56e2e12603a437610cfd7d25d053d94`
+- **同步 commit**：`0f033a89e3ff762e7c7c316336a5683c7dffbf67`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 
 V04 新增成功後解鎖與 settled_live。成功、失敗兩條路徑分別驗證。V04 產生 13,502 個狀態，相異 7,332 個。另有 V04.6 成功路徑隔離變異。舊版 V04.4 follow-up 人工保留缺陷已修正，以下舊數字與反例供歷史比較。
+
+## V04.6 Accepted Gate Repair `follow_up` 終端所有權轉移與安全清理擴充
+
+本次僅更新 `.pi/skills/verify-orca-workflow/models/lock-worker/`（保留 40 項性質註冊表），對應已實作之 `src/orca/client.js`、`src/coordinator/window.js` 與 `src/coordinator/run.js` 修正：
+
+- **TLA+ 模型（`V04WindowLifecycle.tla` / `.cfg`）**：
+  - 新增 `w1Owner`、`w1Origin`、`w1PriorOwner`、`w1HandedOn`、`w1FollowUpValid` 狀態變數，以及 `FollowUpTransfer` 轉移（涵蓋 `agy_retained` 與 `user_kept_open` 保留終端從 `wk1` attempt 1 轉移至 `wk2` attempt 2，枚舉 `chainOk`、`handedOn` 與 `newOwner \in {"wk2", "wk1", "wk3"}`）。
+  - 新增 `FollowUpChainOk` 與不變量 `V04_6_FollowUpOwnershipTransferSafe`（任何 `follow_up` 自動釋放必須同時滿足 `accepted`、鏈有效、`w1Owner = w1Worker`、`~w1HandedOn`、`w1Origin = w1PriorOwner`、異於當前 worker 且為 `agy_retained`）；同步將 `FollowUpChainOk`、`w1Owner = w1Worker` 與 `~w1HandedOn` 納入 `CanAutoReleaseRetained` 與 `EligibleRetained`，確保不安全情況 fail-closed 且維持 `V04_6_EligibleRetainedEventuallyCleaned`。
+  - **TLC 實測**（TLC 2.19，`CHECK_DEADLOCK TRUE`）：
+    - `V03WriteLock`：`947` 產生狀態、`436` 相異狀態、深度 `15`、0 死結、exit `0`。
+    - `V04WindowLifecycle`：`63,962` 產生狀態、`36,162` 相異狀態、深度 `7`、0 死結、exit `0`（含 `V04_6_FollowUpOwnershipTransferSafe`）。
+  - **非空洞性反事實驗證**：於暫存複本移除 `CanAutoReleaseRetained` 中的 `(w1PriorOwner = NULL \/ FollowUpChainOk)` 後，TLC 立即以 exit `12` 捕捉 `V04_6_FollowUpOwnershipTransferSafe` 違反。
+- **生產 JS 探針與 `--proof` 隔離變異（`check.mjs`）**：
+  - 修正既有 `proveAcceptedCleanup` 變異錨點以對應更新後的多行 `options` 物件（基線與變異皆通過）。
+  - 新增 `realFollowUpShowPayload`（依真實 `ctx_599f15ea7522` 巢狀結構）與 `probeAcceptedFollowUpCleanup`：
+    - `client` 邊界：驗證合法 `follow_up` 正規化（保留 `liveness: 'live'`、`isWorkerProvenEnded === false`、`priorOwnerDispatchIds`、`handedOnTo: null`），並確認 `7` 項不安全變體（`handedOnTo` 非空、`originDispatchId` 不符、`priorOwnerDispatchIds` 含當前 dispatch、`endpointIncarnation` 不符、`projection.resource.ownerDispatchId` 不符、`releaseRequestedAt` 非空、`terminal.orphaned === true`）皆省略 `settledRetained`。
+    - `window` 邊界：驗證 `canReleaseAcceptedSettledRetainedWorker` 放行精確鏈並拒絕 `7` 項不符（未預期鏈、非 `follow_up` 證明、`followUpOf`、`originDispatchId`、`priorOwnerDispatchIds`、`handedOnTo`、`terminal`）。
+    - `live` 邊界：完整 `runCoordinator` 雙階段 gate repair（`keptOpen: true` → gate 失敗 → `follow_up` → gate 通過）確認釋放 `ctx_599f15ea7522`、`window === 'released'`、`pendingCleanup === []`、寫鎖清空、記錄 `worker_released`、0 次 `worker-stop`、1 次 `worker-release`。
+    - `takeover` 與 journal 防護：重複接管具冪等性（`worker-release` 僅 1 次），且 `6` 項不安全情境（`prev_task_mismatch`、`attempt_gap`、`root_not_kept_open`、`missing_step_accepted`、`manual_window_kept_open`、`cli_keep_open`）皆維持 `window === 'retained'`、0 次 `worker-release`／`worker-stop`。
+  - 新增 `runFollowUpMutationProof`（3 項隔離 `src/` 單點語意變異，於 `--proof` 全數由專屬 `V04.6-follow-up` `AssertionError` 捕捉）：
+    - `run_disable_follow_up_chain`（`coordinator/run.js`）：捕捉 `'retained' !== 'released'`。
+    - `window_skip_chain_match`（`coordinator/window.js`）：捕捉 `true !== false`（未預期鏈時放行 `follow_up` 證明）。
+    - `client_ignore_handed_on`（`orca/client.js`）：捕捉 `handedOnTo set must omit settledRetained`。
+- **完整執行結果**：`node .pi/skills/verify-orca-workflow/models/lock-worker/check.mjs --proof` 耗時 `85s`（低於 `240s` 門檻），exit `0`，`status: "passed"`、`findings: []`、12/12 標準性質與 12/12 標準變異全數通過，3/3 `follow_up` 隔離變異全數捕捉，突變後完成基線複查。
+- **驗證環境**：Node `v24.19.0`、Java `openjdk version "17.0.20" 2026-07-21`、TLC `2.19 of 08 August 2024 (rev: 5a47802)`、`gitHead: c4e7d64c3aa85c1daa4caecfd41eeaf5c256a9f3`。
+- **注意**：原 `lock-worker` 基線紀錄中的 3 項舊 `FINDING`（`V03.3`、`V03.5`、`V04.4`）於本輪基線實測均為 0 筆（`findings: []`），以下舊版段落保留作歷史比較。
 - **驗證範圍**：`.pi/skills/verify-orca-workflow/models/lock-worker`（未修改任何產品程式碼）
 - **最終狀態**：`passed_with_findings`（驗證器健康、12/12 性質通過基線守護檢查、12/12 突變被性質專屬斷言捕捉、另檢出 3 項真實基線 `FINDING`）
 

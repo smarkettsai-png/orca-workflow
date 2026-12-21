@@ -398,7 +398,10 @@ async function runV05_4() {
     const out1 = await runCoordinator({ workflowId, home: sb.home, env: { ...sb.env, ORCA_TERMINAL_HANDLE: 'term_c' } });
     checkAssert('V05.4', out1.status === 'failed', `expected failed before marker exists, got ${out1.status}`);
 
-    // Now manual retry with fresh failure on invalid report: old summary/evidence/checks/verdict must NOT linger
+    // Now settled takeover manual retry with fresh failure on invalid report:
+    // - Orca precondition: completed worker_done + gate_failed MUST dispatch a fresh task (no --retry-of / --task, new --spec-file)
+    // - Old summary/evidence/checks/verdict must NOT linger
+    const beforeRetryStarts = sb.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length;
     store.appendControlRequest(workflowId, {
       requestId: 'req_retry_v05_4',
       action: 'retry',
@@ -411,16 +414,110 @@ async function runV05_4() {
       { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_c2' } }, exitCode: 0 },
       { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
       { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
-      { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_2', runId, taskId: 'task_2', terminal: 'term_1', ended: true }) }, exitCode: 0, once: true },
-      workerStartRule({ runId, dispatchId: 'ctx_3', taskId: 'task_2', terminal: 'term_3' }),
-      checkRule([doneMessage({ id: 'm3', dispatchId: 'ctx_3', taskId: 'task_2', bodyOverride: 'not-json' })]),
-      { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_3', runId, taskId: 'task_2', terminal: 'term_3', ended: true }) }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_2'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_2', runId, taskId: 'task_2', terminal: 'term_1', ended: true }) }, exitCode: 0, once: true },
+      {
+        match: ['orchestration', 'worker-start'],
+        matchContains: ['--retry-of', 'ctx_2'],
+        stdout: { ok: false, error: { code: 'dispatch_completed', message: 'Cannot retry completed dispatch ctx_2.' } },
+        exitCode: 1,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        matchContains: ['--spec-file'],
+        stdout: {
+          ok: true,
+          result: { dispatchId: 'ctx_3', taskId: 'task_3', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_3', workspace: 'ws::current', keptOpen: true },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      checkRule([doneMessage({ id: 'm3', dispatchId: 'ctx_3', taskId: 'task_3', bodyOverride: 'not-json' })]),
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_3'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_3', runId, taskId: 'task_3', terminal: 'term_3', ended: true }) }, exitCode: 0 },
     ]);
     const out2 = await runCoordinator({ workflowId, home: sb.home, env: { ...sb.env, ORCA_TERMINAL_HANDLE: 'term_c2' }, takeover: true });
+    const retryStartCalls = sb.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').slice(beforeRetryStarts);
+    const retryArgv = retryStartCalls[0]?.argv ?? [];
+    checkAssert(
+      'V05.4',
+      retryStartCalls.length === 1 && !retryArgv.includes('--retry-of') && !retryArgv.includes('--task') && retryArgv.includes('--spec-file'),
+      `FRESH_RETRY_PRECONDITION: expected fresh task worker-start without --retry-of/--task after completed worker_done + gate_failed, got ${JSON.stringify(retryStartCalls.map((c) => c.argv))}`,
+    );
+    const retryEvents = store.readEvents(workflowId).events;
+    const retriedEv = retryEvents.find((e) => e.type === 'step_retried' && e.requestId === 'req_retry_v05_4');
+    const retryIntent = retryEvents.find((e) => e.type === 'dispatch_intent' && e.attempt === 3);
+    checkAssert(
+      'V05.4',
+      retriedEv?.payload?.retryMode === 'fresh_task' && retryIntent?.payload?.retryMode === 'fresh_task' && retryIntent?.payload?.retryOf === undefined,
+      `FRESH_RETRY_PRECONDITION: expected retryMode=fresh_task persisted on step_retried and dispatch_intent without retryOf, got retried=${JSON.stringify(retriedEv?.payload)} intent=${JSON.stringify(retryIntent?.payload)}`,
+    );
     checkAssert('V05.4', out2.result.steps.edit.status === 'failed', `expected failed after bad report on retry, got ${out2.result.steps.edit.status}`);
     checkAssert('V05.4', out2.result.steps.edit.summary === null, 'stale summary survived retry');
     checkAssert('V05.4', out2.result.steps.edit.evidence.length === 0, 'stale evidence survived retry');
-    return { ok: true, detail: `retryAttempt=${out2.result.steps.edit.attempt}, summaryCleared=${out2.result.steps.edit.summary === null}` };
+    checkAssert('V05.4', out2.result.steps.edit.dispatchId === 'ctx_3' && out2.result.steps.edit.taskId === 'task_3', `expected fresh dispatchId/taskId ctx_3/task_3, got ${out2.result.steps.edit.dispatchId}/${out2.result.steps.edit.taskId}`);
+
+    // Contrast: genuine failed dispatch (worker_done invalid JSON before gate) keeps --retry-of/--task on settled takeover retry
+    const sbFail = makeSandbox('v05-4-genuine');
+    try {
+      const failWf = initWorkflow(sbFail.home, sbFail.workspace, [{
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Genuine dispatch failure keeps --retry-of.',
+        access: 'read',
+        accept: 'report',
+        gate: { command: nodeCommand('process.exit(0)') },
+      }]);
+      const failRunId = 'run_v05_4_genuine';
+      sbFail.setRules([
+        ...startRule(failRunId),
+        workerStartRule({ runId: failRunId, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1' }),
+        checkRule([doneMessage({ id: 'm1', dispatchId: 'ctx_1', taskId: 'task_1', bodyOverride: 'invalid-json' })]),
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_1', runId: failRunId, taskId: 'task_1', terminal: 'term_1', ended: true }) }, exitCode: 0 },
+      ]);
+      const failOut1 = await runCoordinator({ workflowId: failWf.workflowId, home: sbFail.home, env: { ...sbFail.env, ORCA_TERMINAL_HANDLE: 'term_c1' } });
+      checkAssert('V05.4', failOut1.status === 'failed', `expected failed workflow for invalid JSON worker_done, got ${failOut1.status}`);
+      checkAssert('V05.4', failWf.store.readEvents(failWf.workflowId).events.filter((e) => e.type === 'gate_failed').length === 0, 'unexpected gate_failed on genuine dispatch failure');
+      const beforeGenuineRetry = sbFail.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length;
+      failWf.store.appendControlRequest(failWf.workflowId, {
+        requestId: 'req_retry_genuine_v05_4',
+        action: 'retry',
+        stepId: 'edit',
+        expectedAttempt: 1,
+        snapshotSeq: failWf.store.readSnapshot(failWf.workflowId).lastSeq,
+        params: {},
+      });
+      sbFail.setRules([
+        { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: failRunId, coordinatorHandle: 'term_c2' } }, exitCode: 0 },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: failRunId } }, exitCode: 0 },
+        { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_1', runId: failRunId, taskId: 'task_1', terminal: 'term_1', ended: true }) }, exitCode: 0, once: true },
+        {
+          match: ['orchestration', 'worker-start'],
+          matchContains: ['--retry-of', 'ctx_1', '--task', 'task_1'],
+          stdout: {
+            ok: true,
+            result: { dispatchId: 'ctx_2', taskId: 'task_1', runId: failRunId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_2', workspace: 'ws::current', keptOpen: true },
+          },
+          exitCode: 0,
+          once: true,
+        },
+        checkRule([doneMessage({ id: 'm2', dispatchId: 'ctx_2', taskId: 'task_1' })]),
+        { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_2'], stdout: { ok: true, result: realWorkerShow({ dispatchId: 'ctx_2', runId: failRunId, taskId: 'task_1', terminal: 'term_2', ended: true }) }, exitCode: 0 },
+      ]);
+      const failOut2 = await runCoordinator({ workflowId: failWf.workflowId, home: sbFail.home, env: { ...sbFail.env, ORCA_TERMINAL_HANDLE: 'term_c2' }, takeover: true });
+      const genuineStartCalls = sbFail.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').slice(beforeGenuineRetry);
+      const genuineArgv = genuineStartCalls[0]?.argv ?? [];
+      checkAssert(
+        'V05.4',
+        genuineStartCalls.length === 1 && genuineArgv.includes('--retry-of') && genuineArgv.includes('ctx_1') && genuineArgv.includes('--task') && genuineArgv.includes('task_1') && !genuineArgv.includes('--spec-file'),
+        `GENUINE_RETRY_PRECONDITION: expected --retry-of ctx_1 --task task_1 without --spec-file for genuine failed dispatch, got ${JSON.stringify(genuineArgv)}`,
+      );
+      checkAssert('V05.4', failOut2.status === 'succeeded', `expected succeeded after genuine retry, got ${failOut2.status}`);
+    } finally {
+      sbFail.cleanup();
+    }
+
+    return { ok: true, detail: `retryAttempt=${out2.result.steps.edit.attempt}, summaryCleared=${out2.result.steps.edit.summary === null}, freshRetryNoRetryOf=true, genuineRetryUsesRetryOf=true` };
   } finally {
     sb.cleanup();
   }

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const GROUP = 'lock-worker';
-const SYNC_COMMIT = 'a88ea38bd56e2e12603a437610cfd7d25d053d94';
+const SYNC_COMMIT = '0f033a89e3ff762e7c7c316336a5683c7dffbf67';
 const PROOF_MODE = process.argv.includes('--proof');
 const REPO_ROOT = process.cwd();
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -148,13 +148,14 @@ function runTlcModel(scratchDir, moduleName, cfgName, tlaName) {
 
 async function loadApi(srcRoot) {
   const imp = (rel) => import(`${pathToFileURL(path.join(srcRoot, rel)).href}?v=${crypto.randomBytes(4).toString('hex')}`);
-  const [writeLock, paths, windowMod, coordinator, storeMod, planMod] = await Promise.all([
+  const [writeLock, paths, windowMod, coordinator, storeMod, planMod, clientMod] = await Promise.all([
     imp('store/write-lock.js'),
     imp('plan/paths.js'),
     imp('coordinator/window.js'),
     imp('coordinator/run.js'),
     imp('store/store.js'),
     imp('plan/validate.js'),
+    imp('orca/client.js'),
   ]);
   return {
     createWriteLockManager: writeLock.createWriteLockManager,
@@ -162,11 +163,13 @@ async function loadApi(srcRoot) {
     verifyWorkerIdentity: windowMod.verifyWorkerIdentity,
     isWorkerProvenEnded: windowMod.isWorkerProvenEnded,
     canReleaseRetainedWorker: windowMod.canReleaseRetainedWorker,
+    canReleaseAcceptedSettledRetainedWorker: windowMod.canReleaseAcceptedSettledRetainedWorker,
     proveWorkerEnded: windowMod.proveWorkerEnded,
     deriveWindowState: windowMod.deriveWindowState,
     runCoordinator: coordinator.runCoordinator,
     createStore: storeMod.createStore,
     validatePlan: planMod.validatePlan,
+    createOrcaClient: clientMod.createOrcaClient,
     writeLockUrl: pathToFileURL(path.join(srcRoot, 'store/write-lock.js')).href,
   };
 }
@@ -1024,6 +1027,430 @@ async function runMutationProof(spec, scratch) {
   }
 }
 
+function realFollowUpShowPayload({
+  dispatchId = 'ctx_599f15ea7522',
+  taskId = 'task_ecd958d275b6',
+  runId = 'run_52d2e332b3c2',
+  terminal = 'term_9db82f8e-b92d-401f-b91e-0e57d00fc42e',
+  workspace = 'ws::current',
+  followUpOf = 'ctx_f73186f2d8f7',
+  originDispatchId = 'ctx_f73186f2d8f7',
+  priorOwnerDispatchIds = ['ctx_f73186f2d8f7'],
+  runtimeEpoch = '824888d1-2d92-4687-84ca-8380595a60ee',
+  ptyId = 'ws::current@@3a5be8b1',
+  incarnationId = '594d2e0b-ad9f-4518-bb2c-5ae78e7034d0',
+  resourceId = 'wtr_0f249d6e034b',
+} = {}) {
+  const incarnation = `${ptyId}:${incarnationId}`;
+  return {
+    dispatch: {
+      id: dispatchId,
+      runId,
+      taskId,
+      task_id: taskId,
+      assigneeHandle: terminal,
+      processIncarnation: incarnation,
+      capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+      retryOfDispatchId: null,
+      creatorDispatchId: null,
+      followUpOf,
+      status: 'completed',
+      completedAt: '2026-12-21T15:00:41.026Z',
+    },
+    worker: {
+      dispatchId,
+      runtimeEpoch,
+      state: 'succeeded',
+      stage: 'settled',
+      worktreeId: workspace,
+      agentTerminalHandle: terminal,
+      effects: [
+        { kind: 'worktree', action: 'reused', id: workspace },
+        { kind: 'setup', action: 'not_applicable', state: 'not_applicable' },
+        { kind: 'terminal', role: 'agent', action: 'reused', id: terminal },
+        { kind: 'dispatch_input', role: 'agent', id: terminal, state: 'accepted' },
+      ],
+      residualResources: [],
+      startOptions: {
+        resolvedWorktreeId: workspace,
+        terminal,
+      },
+    },
+    projection: {
+      id: dispatchId,
+      dispatchId,
+      taskId,
+      runId,
+      stage: {
+        worker: 'succeeded',
+        dispatch: 'completed',
+        detail: 'settled',
+        activity: 'done',
+      },
+      outcome: 'succeeded',
+      liveness: {
+        verdict: 'live',
+        observedAt: 1797865244882,
+        source: 'agent_status',
+      },
+      resource: {
+        state: 'owned',
+        id: resourceId,
+        ownerDispatchId: dispatchId,
+        releaseState: 'retained',
+        terminalState: 'retained',
+      },
+      nextAction: { kind: 'none', argv: [] },
+      attention: {
+        categories: ['root_completion'],
+        requiresAction: false,
+      },
+    },
+    handedOnTo: null,
+    terminalResource: {
+      id: resourceId,
+      ownershipState: 'owned',
+      releaseState: 'retained',
+      retainedReason: 'user_requested',
+      terminalHandle: terminal,
+      worktreeId: workspace,
+      endpointId: runtimeEpoch,
+      endpointIncarnation: incarnation,
+      originDispatchId,
+      ownerDispatchId: dispatchId,
+      priorOwnerDispatchIds,
+      releaseRequestedAt: null,
+      releaseCompletedAt: null,
+      releaseError: null,
+      recoveryAttemptCount: 0,
+      lastRecoveryAt: null,
+      autoReleaseAt: null,
+    },
+    terminal: {
+      handle: terminal,
+      ptyId,
+      incarnationId,
+      orphaned: false,
+      worktreeId: workspace,
+      connected: true,
+      writable: true,
+      agentWait: null,
+    },
+    observation: {
+      status: 'live',
+      exactWorker: true,
+      agentWait: null,
+    },
+    autoReleaseAt: null,
+    coordinatedFrom: null,
+  };
+}
+
+async function probeFollowUpClient(api, scratch) {
+  const sb = makeSandbox(scratch, 'fu-client');
+  try {
+    const base = realFollowUpShowPayload();
+    const unsafe = [
+      ['handedOnTo set', (p) => { p.handedOnTo = 'ctx_next'; }],
+      ['originDispatchId mismatch', (p) => { p.terminalResource.originDispatchId = 'ctx_other'; }],
+      ['priorOwner includes current', (p) => { p.terminalResource.priorOwnerDispatchIds = ['ctx_f73186f2d8f7', 'ctx_599f15ea7522']; }],
+      ['endpointIncarnation mismatch', (p) => { p.terminalResource.endpointIncarnation = 'other:inc'; }],
+      ['resource owner mismatch', (p) => { p.projection.resource.ownerDispatchId = 'ctx_other'; }],
+      ['releaseRequestedAt set', (p) => { p.terminalResource.releaseRequestedAt = '2026-12-21T15:01:00.000Z'; }],
+      ['terminal orphaned', (p) => { p.terminal.orphaned = true; }],
+    ];
+    const rules = [
+      { match: ['orchestration', 'worker-show'], once: true, stdout: { ok: true, result: base } },
+      ...unsafe.map(([, mutate]) => {
+        const copy = structuredClone(base);
+        mutate(copy);
+        return { match: ['orchestration', 'worker-show'], once: true, stdout: { ok: true, result: copy } };
+      }),
+    ];
+    const orca = sb.makeOrca(rules);
+    const client = api.createOrcaClient({ env: orca.env });
+    const shown = await client.workerShow({ dispatch: 'ctx_599f15ea7522', full: true });
+    assert.equal(shown.liveness, 'live', 'V04.6-follow-up: live follow-up must preserve liveness=live');
+    assert.equal(api.isWorkerProvenEnded(shown), false, 'V04.6-follow-up: live follow-up must never be proven ended');
+    assert.deepEqual(shown.settledRetained?.priorOwnerDispatchIds, ['ctx_f73186f2d8f7'], 'V04.6-follow-up: client must normalize priorOwnerDispatchIds');
+    assert.equal(shown.settledRetained?.handedOnTo, null, 'V04.6-follow-up: client must preserve handedOnTo=null');
+    for (const [label] of unsafe) {
+      const bad = await client.workerShow({ dispatch: 'ctx_599f15ea7522', full: true });
+      assert.equal(bad.settledRetained, undefined, `V04.6-follow-up: ${label} must omit settledRetained`);
+      assert.equal(api.isWorkerProvenEnded(bad), false, `V04.6-follow-up: ${label} must not be proven ended`);
+    }
+    return { unsafeCasesChecked: unsafe.length };
+  } finally {
+    sb.cleanup();
+  }
+}
+
+function probeFollowUpWindow(api) {
+  const expected = {
+    originDispatchId: 'ctx_f73186f2d8f7',
+    followUpOf: 'ctx_f73186f2d8f7',
+    priorOwnerDispatchIds: ['ctx_f73186f2d8f7'],
+    terminal: 'term_fu_same',
+  };
+  const proof = () => ({
+    observationStatus: 'live',
+    exactWorker: true,
+    agentWait: null,
+    dispatchStatus: 'completed',
+    completedAt: '2026-12-21T15:00:41.026Z',
+    capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+    workerState: 'succeeded',
+    workerStage: 'settled',
+    projectionStage: { worker: 'succeeded', dispatch: 'completed', detail: 'settled', activity: 'done' },
+    outcome: 'succeeded',
+    nextActionKind: 'none',
+    requiresAction: false,
+    ownershipState: 'owned',
+    ownerDispatchId: 'ctx_599f15ea7522',
+    releaseState: 'retained',
+    retainedReason: 'user_requested',
+    followUpOf: 'ctx_f73186f2d8f7',
+    handedOnTo: null,
+    originDispatchId: 'ctx_f73186f2d8f7',
+    priorOwnerDispatchIds: ['ctx_f73186f2d8f7'],
+  });
+  const info = (settledRetained, terminal = expected.terminal) => ({
+    dispatchId: 'ctx_599f15ea7522',
+    taskId: 'task_ecd958d275b6',
+    runId: 'run_52d2e332b3c2',
+    terminal,
+    state: 'succeeded',
+    liveness: 'live',
+    terminalState: 'retained',
+    observation: { exactWorker: true },
+    settledRetained,
+  });
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info(proof()), { expectedFollowUpChain: expected }), true, 'V04.6-follow-up: exact follow-up chain must be allowed');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info(proof())), false, 'V04.6-follow-up: follow-up proof must be rejected when no chain expected');
+  const rootProof = proof();
+  delete rootProof.followUpOf;
+  delete rootProof.handedOnTo;
+  delete rootProof.originDispatchId;
+  delete rootProof.priorOwnerDispatchIds;
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info(rootProof), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: non-follow-up proof must be rejected when chain expected');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info({ ...proof(), followUpOf: 'ctx_other' }), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: followUpOf mismatch must be rejected');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info({ ...proof(), originDispatchId: 'ctx_other' }), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: originDispatchId mismatch must be rejected');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info({ ...proof(), priorOwnerDispatchIds: ['ctx_other', 'ctx_f73186f2d8f7'] }), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: priorOwnerDispatchIds mismatch must be rejected');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info({ ...proof(), handedOnTo: 'ctx_next' }), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: handedOnTo set must be rejected');
+  assert.equal(api.canReleaseAcceptedSettledRetainedWorker(info(proof(), 'term_other'), { expectedFollowUpChain: expected }), false, 'V04.6-follow-up: terminal mismatch must be rejected');
+  return { mismatchesChecked: 7 };
+}
+
+async function probeFollowUpLiveCleanup(api, scratch) {
+  const sb = makeSandbox(scratch, 'fu-live');
+  try {
+    const runId = 'run_52d2e332b3c2';
+    const prevDispatchId = 'ctx_f73186f2d8f7';
+    const prevTaskId = 'task_9ad10827da33';
+    const dispatchId = 'ctx_599f15ea7522';
+    const taskId = 'task_ecd958d275b6';
+    const terminal = 'term_9db82f8e-b92d-401f-b91e-0e57d00fc42e';
+    const targetFile = path.join(sb.ws, 'repair.txt');
+    const gateCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`const fs=require('node:fs');if(!fs.existsSync(${JSON.stringify(targetFile)})){fs.writeFileSync(${JSON.stringify(targetFile)},'draft\\n');process.exit(1);}process.exit(0);`)}`;
+    const wf = initWorkflow(api, sb.home, sb.ws, simpleWritePlan(['repair.txt'], { accept: 'report', gate: { command: gateCmd } }), '0010');
+    const locks = api.createWriteLockManager(sb.home);
+    const orca = sb.makeOrca([
+      ...bindRules(runId),
+      startRule(runId, prevDispatchId, prevTaskId, { terminal, keptOpen: true }),
+      { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMsg('m_fu_1', runId, prevDispatchId, prevTaskId)] } } },
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } } },
+      { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: prevDispatchId, dispatchId, taskId, runId, state: 'ready', terminal, workspace: 'ws::current' } } },
+      { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMsg('m_fu_2', runId, dispatchId, taskId)] } } },
+      { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: realFollowUpShowPayload({ dispatchId, taskId, runId, terminal, followUpOf: prevDispatchId, originDispatchId: prevDispatchId, priorOwnerDispatchIds: [prevDispatchId] }) } },
+      { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } } },
+    ]);
+    let settled = false;
+    const outPromise = api.runCoordinator({ workflowId: wf.workflowId, home: sb.home, env: orca.env })
+      .then((res) => { settled = true; return res; });
+    const deadline = Date.now() + 8000;
+    while (!settled && Date.now() < deadline) {
+      await sleep(25);
+    }
+    if (!settled) {
+      wf.store.appendControlRequest(wf.workflowId, { requestId: 'req_stop_fu_live', action: 'stop', params: {} });
+    }
+    const out = await outPromise;
+    assert.equal(out.status, 'succeeded', 'V04.6-follow-up: live workflow must succeed');
+    assert.equal(out.result.steps.edit.dispatchId, dispatchId, 'V04.6-follow-up: accepted dispatchId must be follow-up');
+    assert.equal(out.result.steps.edit.window, 'released', 'V04.6-follow-up: accepted follow_up retained worker must be released');
+    assert.deepEqual(out.result.pendingCleanup, [], 'V04.6-follow-up: pendingCleanup must be empty after release');
+    assert.equal(locks.list({ workspaceRoot: sb.ws }).length, 0, 'V04.6-follow-up: no write locks may remain');
+    const released = wf.store.readEvents(wf.workflowId).events.filter((e) => e.type === 'worker_released').map((e) => e.dispatchId);
+    assert.deepEqual(released, [dispatchId], 'V04.6-follow-up: worker_released event must record follow-up dispatch');
+    assert.equal(orca.calls().filter((c) => c.argv[1] === 'worker-stop').length, 0, 'V04.6-follow-up: worker-stop must not be called');
+    assert.equal(orca.calls().filter((c) => c.argv[1] === 'worker-release').length, 1, 'V04.6-follow-up: worker-release must be called once');
+    return { dispatchId, window: out.result.steps.edit.window };
+  } finally {
+    sb.cleanup();
+  }
+}
+
+async function probeFollowUpTakeoverAndGuards(api, scratch) {
+  const sb = makeSandbox(scratch, 'fu-guard');
+  try {
+    const plan = agyGatedPlan(['repair.txt']);
+    // Positive takeover idempotency
+    const runId = 'run_fu_takeover';
+    const terminal = 'term_fu_same';
+    const tk = initWorkflow(api, sb.home, sb.ws, plan, '0011');
+    tk.store.appendEvent(tk.workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    tk.store.appendEvent(tk.workflowId, { type: 'dispatched', runId, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+    tk.store.appendEvent(tk.workflowId, { type: 'gate_fix_dispatched', runId, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: false } });
+    tk.store.appendEvent(tk.workflowId, { type: 'step_accepted', runId, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+    tk.store.writeSnapshot(tk.workflowId, {
+      status: 'running', runId, coordinatorTerminal: 'term_old', paused: false,
+      steps: { edit: { status: 'accepted', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', terminal, window: 'retained', verdict: 'passed', summary: 'Fixed', evidence: ['ok'], checks: [], attempts: [], gateFixes: 1 } },
+    });
+    const tkOrca = sb.makeOrca([
+      { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } } },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } } },
+      { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } } },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_2', '--full'], stdout: { ok: true, result: realFollowUpShowPayload({ dispatchId: 'ctx_2', taskId: 'task_2', runId, terminal, followUpOf: 'ctx_1', originDispatchId: 'ctx_1', priorOwnerDispatchIds: ['ctx_1'] }) } },
+      { match: ['orchestration', 'worker-release'], matchContains: ['ctx_2'], stdout: { ok: true, result: { dispatchId: 'ctx_2', state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } } },
+    ], 'term_new');
+    const first = await api.runCoordinator({ workflowId: tk.workflowId, home: sb.home, env: tkOrca.env, takeover: true });
+    const second = await api.runCoordinator({ workflowId: tk.workflowId, home: sb.home, env: tkOrca.env, takeover: true });
+    assert.equal(first.result.steps.edit.window, 'released', 'V04.6-follow-up: takeover must release eligible follow_up worker');
+    assert.deepEqual(second.result, first.result, 'V04.6-follow-up: repeated takeover must be idempotent');
+    assert.equal(tkOrca.calls().filter((c) => c.argv[1] === 'worker-release').length, 1, 'V04.6-follow-up: repeated takeover must release only once');
+
+    // Negative fail-closed journal & manual keep guards
+    const guards = [
+      { name: 'prev_task_mismatch', attempt: 2, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_wrong', terminal, keptOpen: false } });
+        s.appendEvent(wf, { type: 'step_accepted', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      } },
+      { name: 'attempt_gap', attempt: 3, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 3, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: false } });
+        s.appendEvent(wf, { type: 'step_accepted', runId: r, stepId: 'edit', attempt: 3, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      } },
+      { name: 'root_not_kept_open', attempt: 2, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: false } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'step_accepted', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      } },
+      { name: 'missing_step_accepted', attempt: 2, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: false } });
+      } },
+      { name: 'manual_window_kept_open', attempt: 2, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'window_kept_open', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', payload: { window: 'retained' } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: false } });
+        s.appendEvent(wf, { type: 'step_accepted', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      } },
+      { name: 'cli_keep_open', attempt: 2, setup: (s, wf, r) => {
+        s.appendEvent(wf, { type: 'dispatched', runId: r, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal, keptOpen: true } });
+        s.appendEvent(wf, { type: 'gate_fix_dispatched', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal, keptOpen: false } });
+        s.appendEvent(wf, { type: 'step_accepted', runId: r, stepId: 'edit', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+        s.keepWindowOpen(wf, terminal);
+      } },
+    ];
+    for (const guard of guards) {
+      const gRun = `run_guard_${guard.name}`;
+      const wf = initWorkflow(api, sb.home, sb.ws, plan, '0012');
+      wf.store.appendEvent(wf.workflowId, { type: 'run_bound', runId: gRun, payload: { runId: gRun, coordinatorTerminal: 'term_old' } });
+      guard.setup(wf.store, wf.workflowId, gRun);
+      wf.store.writeSnapshot(wf.workflowId, {
+        status: 'running', runId: gRun, coordinatorTerminal: 'term_old', paused: false,
+        steps: { edit: { status: 'accepted', attempt: guard.attempt, taskId: 'task_2', dispatchId: 'ctx_2', terminal, window: 'retained', verdict: 'passed', summary: 'Fixed', evidence: ['ok'], checks: [], attempts: [], gateFixes: 1 } },
+      });
+      const gOrca = sb.makeOrca([
+        { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId: gRun, coordinatorHandle: 'term_new' } } },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: gRun } } },
+        { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } } },
+        { match: ['orchestration', 'worker-show'], matchContains: ['ctx_2', '--full'], stdout: { ok: true, result: realFollowUpShowPayload({ dispatchId: 'ctx_2', taskId: 'task_2', runId: gRun, terminal, followUpOf: 'ctx_1', originDispatchId: 'ctx_1', priorOwnerDispatchIds: ['ctx_1'] }) } },
+      ], 'term_new');
+      const out = await api.runCoordinator({ workflowId: wf.workflowId, home: sb.home, env: gOrca.env, takeover: true });
+      assert.equal(out.result.steps.edit.window, 'retained', `V04.6-follow-up: guard ${guard.name} must remain retained`);
+      assert.equal(gOrca.calls().some((c) => c.argv[1] === 'worker-release'), false, `V04.6-follow-up: guard ${guard.name} must not release`);
+      assert.equal(gOrca.calls().some((c) => c.argv[1] === 'worker-stop'), false, `V04.6-follow-up: guard ${guard.name} must not stop`);
+    }
+    return { takeoverIdempotent: true, guardsChecked: guards.length };
+  } finally {
+    sb.cleanup();
+  }
+}
+
+async function probeAcceptedFollowUpCleanup(api, scratch) {
+  const client = await probeFollowUpClient(api, scratch);
+  const windowCheck = probeFollowUpWindow(api);
+  const live = await probeFollowUpLiveCleanup(api, scratch);
+  const takeover = await probeFollowUpTakeoverAndGuards(api, scratch);
+  return { status: 'passed', client, window: windowCheck, live, takeover };
+}
+
+async function runFollowUpMutationProof(scratch) {
+  const cases = [
+    {
+      name: 'run_disable_follow_up_chain',
+      file: 'coordinator/run.js',
+      target: '        const expectedFollowUpChain = isFollowUp\n          ? resolveAcceptedFollowUpChain(retention, st, runId)\n          : null;',
+      replacement: '        const expectedFollowUpChain = null;',
+      check: (api, sc) => probeFollowUpLiveCleanup(api, sc),
+    },
+    {
+      name: 'window_skip_chain_match',
+      file: 'coordinator/window.js',
+      target: '    matchesExpectedFollowUpChain(proof, workerInfo, expectedFollowUpChain)',
+      replacement: '    true',
+      check: (api) => probeFollowUpWindow(api),
+    },
+    {
+      name: 'client_ignore_handed_on',
+      file: 'orca/client.js',
+      target: '  const validFollowUp =\n    raw.handedOnTo === null &&',
+      replacement: '  const validFollowUp =\n    true &&',
+      check: (api, sc) => probeFollowUpClient(api, sc),
+    },
+  ];
+  const results = [];
+  for (const spec of cases) {
+    const copyRoot = path.join(scratch, `mut-fu-${spec.name}`);
+    const copySrc = path.join(copyRoot, 'src');
+    fs.cpSync(path.join(REPO_ROOT, 'src'), copySrc, { recursive: true });
+    try {
+      const targetPath = path.join(copySrc, spec.file);
+      const source = fs.readFileSync(targetPath, 'utf8');
+      const count = source.split(spec.target).length - 1;
+      if (count !== 1) {
+        results.push({ name: spec.name, file: spec.file, caught: false, reason: `Expected 1 anchor, found ${count}` });
+        continue;
+      }
+      fs.writeFileSync(targetPath, source.replace(spec.target, spec.replacement), 'utf8');
+      let api;
+      try {
+        api = await loadApi(copySrc);
+      } catch (loadError) {
+        results.push({ name: spec.name, file: spec.file, caught: false, reason: `Load error: ${loadError.message}` });
+        continue;
+      }
+      try {
+        await spec.check(api, scratch);
+        results.push({ name: spec.name, file: spec.file, caught: false, reason: 'Mutation was NOT caught' });
+      } catch (err) {
+        const caught = err instanceof assert.AssertionError && String(err.message).includes('V04.6-follow-up');
+        results.push({
+          name: spec.name,
+          file: spec.file,
+          caught,
+          ...(caught ? { assertionMessage: err.message } : { reason: `Unexpected error: ${err?.name}: ${err?.message}` }),
+        });
+      }
+    } finally {
+      fs.rmSync(copyRoot, { recursive: true, force: true });
+    }
+  }
+  return results;
+}
+
 function checkAcceptedCleanup(root, mutated = false) {
   const result = spawnSync(process.execPath, [
     '--test', '--test-reporter=tap', '--test-name-pattern=releases real nested live settled retained workers',
@@ -1048,9 +1475,15 @@ function proveAcceptedCleanup(scratch) {
   checkAcceptedCleanup(root);
   const file = path.join(root, 'src', 'coordinator', 'run.js');
   const source = fs.readFileSync(file, 'utf8');
-  const target = '        const options = { allowReleaseRetained: true, allowAcceptedSettledRetained };';
+  const target = [
+    '        const options = {',
+    '          allowReleaseRetained: true,',
+    '          allowAcceptedSettledRetained,',
+    '          ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),',
+    '        };',
+  ].join('\n');
   assert.equal(source.split(target).length, 2);
-  fs.writeFileSync(file, source.replace(target, '        const options = { allowReleaseRetained: true, allowAcceptedSettledRetained: false };'));
+  fs.writeFileSync(file, source.replace(target, target.replace('allowAcceptedSettledRetained,', 'allowAcceptedSettledRetained: false,')));
   checkAcceptedCleanup(root, true);
 }
 
@@ -1068,6 +1501,7 @@ async function main() {
   let tlcResults = [];
   let propertyResults = [];
   let mutationResults = [];
+  let acceptedFollowUp = null;
   let findings = [];
 
   try {
@@ -1086,6 +1520,10 @@ async function main() {
     checkAcceptedCleanup(REPO_ROOT);
     if (PROOF_MODE) proveAcceptedCleanup(scratch);
     const baselineApi = await loadApi(path.join(REPO_ROOT, 'src'));
+    acceptedFollowUp = {
+      probe: await probeAcceptedFollowUpCleanup(baselineApi, scratch),
+      mutations: [],
+    };
     for (const spec of PROPERTY_SPECS) {
       try {
         const res = await spec.check(baselineApi, scratch);
@@ -1101,6 +1539,12 @@ async function main() {
 
     // 4. --proof: single semantic mutation per property + baseline recheck
     if (PROOF_MODE) {
+      acceptedFollowUp.mutations = await runFollowUpMutationProof(scratch);
+      for (const m of acceptedFollowUp.mutations) {
+        if (!m.caught) {
+          verifierError ??= `Follow-up mutation proof missed for ${m.name}: ${m.reason}`;
+        }
+      }
       for (const spec of PROPERTY_SPECS) {
         const m = await runMutationProof(spec, scratch);
         mutationResults.push(m);
@@ -1113,6 +1557,7 @@ async function main() {
       for (const spec of PROPERTY_SPECS) {
         await spec.check(recheckApi, scratch);
       }
+      await probeAcceptedFollowUpCleanup(recheckApi, scratch);
     }
 
     // 5. Evidence completeness guard
@@ -1139,6 +1584,7 @@ async function main() {
     tlc: tlcResults,
     properties: propertyResults,
     mutations: mutationResults,
+    acceptedFollowUp,
     findings,
     status: verifierError ? 'failed' : (findings.length > 0 ? 'passed_with_findings' : 'passed'),
     ...(verifierError ? { error: verifierError } : {}),
