@@ -71,6 +71,84 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function isTimestampString(value) {
+  return isNonEmptyString(value) && Number.isFinite(Date.parse(value));
+}
+
+function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminalState) {
+  const { dispatch, worker, projection, observation, terminalResource } = raw;
+  if (!dispatch || !worker || !projection || !observation || !terminalResource) {
+    return null;
+  }
+  const agentWaitValues = [raw.agentWait, dispatch.agentWait, worker.agentWait, projection.agentWait];
+  const hasNullAgentWait = observation.agentWait === null &&
+    agentWaitValues.every((value) => value === undefined || value === null);
+  const hasFollowUp = [raw.followUpOf, dispatch.followUpOf, worker.followUpOf]
+    .some((value) => value !== undefined && value !== null);
+  const stage = projection.stage;
+  const attention = projection.attention;
+  const nextAction = projection.nextAction;
+  if (
+    normalized.owned === false ||
+    normalized.borrowed === true ||
+    normalized.retained === false ||
+    normalized.keptOpen === false ||
+    terminalResource.ownershipState !== 'owned' ||
+    terminalResource.ownerDispatchId !== identity.dispatchId ||
+    terminalState !== 'retained' ||
+    terminalResource.retainedReason !== 'user_requested' ||
+    (raw.retainedReason !== undefined && raw.retainedReason !== 'user_requested') ||
+    (raw.waitingOnHuman !== undefined && raw.waitingOnHuman !== null) ||
+    hasFollowUp ||
+    (raw.stage !== undefined && raw.stage !== 'settled') ||
+    (raw.window !== undefined && raw.window !== 'retained') ||
+    observation.exactWorker !== true ||
+    observation.status !== 'live' ||
+    projection.liveness?.verdict !== 'live' ||
+    !hasNullAgentWait ||
+    dispatch.status !== 'completed' ||
+    !isTimestampString(dispatch.completedAt) ||
+    !isTimestampString(dispatch.capabilityRevokedAt) ||
+    worker.state !== 'succeeded' ||
+    worker.stage !== 'settled' ||
+    !isPlainObject(stage) ||
+    stage.worker !== 'succeeded' ||
+    stage.dispatch !== 'completed' ||
+    stage.detail !== 'settled' ||
+    stage.activity !== 'done' ||
+    projection.outcome !== 'succeeded' ||
+    !isPlainObject(nextAction) ||
+    nextAction.kind !== 'none' ||
+    !isPlainObject(attention) ||
+    attention.requiresAction !== false
+  ) {
+    return null;
+  }
+  return {
+    observationStatus: observation.status,
+    exactWorker: observation.exactWorker,
+    agentWait: null,
+    dispatchStatus: dispatch.status,
+    completedAt: dispatch.completedAt,
+    capabilityRevokedAt: dispatch.capabilityRevokedAt,
+    workerState: worker.state,
+    workerStage: worker.stage,
+    projectionStage: {
+      worker: stage.worker,
+      dispatch: stage.dispatch,
+      detail: stage.detail,
+      activity: stage.activity,
+    },
+    outcome: projection.outcome,
+    nextActionKind: nextAction.kind,
+    requiresAction: attention.requiresAction,
+    ownershipState: terminalResource.ownershipState,
+    ownerDispatchId: terminalResource.ownerDispatchId,
+    releaseState: terminalState,
+    retainedReason: terminalResource.retainedReason,
+  };
+}
+
 function invalidArg(message) {
   return new OrcaError({
     code: ORCA_ERROR_CODES.INVALID_ARGUMENT,
@@ -370,6 +448,7 @@ function readWorkerResult(result, runResult, command, requestedDispatch) {
 }
 
 function parseWorkerShow(result, runResult, requestedDispatch) {
+  const raw = result;
   const { identity, agree, values, reject } = readWorkerResult(result, runResult, 'worker-show', requestedDispatch);
   const { dispatch, worker, projection, observation, terminalResource } = result;
   agree('ownerDispatchId', [identity.dispatchId, terminalResource?.ownerDispatchId]);
@@ -414,6 +493,12 @@ function parseWorkerShow(result, runResult, requestedDispatch) {
         runResult,
       );
     }
+  }
+  const settledRetained = dispatch && worker
+    ? readAcceptedSettledRetainedEvidence(raw, result, identity, terminalState)
+    : null;
+  if (settledRetained !== null) {
+    result.settledRetained = settledRetained;
   }
   return { ...result };
 }

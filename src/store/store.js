@@ -694,8 +694,23 @@ export function createStore(root) {
     });
   }
 
+  function keepOpenPath(id, terminal) {
+    const key = crypto.createHash('sha256').update(terminal).digest('hex');
+    return path.join(requireWorkflowDir(id), `keep-open-${key}.json`);
+  }
+
+  function keepWindowOpen(id, terminal) {
+    writeFileAtomic(keepOpenPath(id, terminal), serializeJson({ terminal }, 'keep-open'));
+  }
+
+  function isWindowKeptOpen(id, terminal) {
+    return Boolean(terminal) && readJsonObjectOrNull(keepOpenPath(id, terminal), 'CORRUPT_WINDOW', 'keep-open') !== null;
+  }
+
   return {
     root: storeRoot,
+    keepWindowOpen,
+    isWindowKeptOpen,
     initWorkflow,
     readPlan,
     readSource,

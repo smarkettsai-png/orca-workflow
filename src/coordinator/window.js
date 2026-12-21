@@ -158,6 +158,57 @@ export function canReleaseRetainedWorker(workerInfo) {
   return ENDED_LIVENESS_STATES.has(liveness) && SETTLED_WORKER_STATES.has(workerState);
 }
 
+export function canReleaseAcceptedSettledRetainedWorker(workerInfo) {
+  if (!workerInfo || typeof workerInfo !== 'object') {
+    return false;
+  }
+  const proof = workerInfo.settledRetained;
+  if (!proof || typeof proof !== 'object') {
+    return false;
+  }
+  if (workerInfo.observation?.exactWorker !== true || hasOwnershipVeto(workerInfo, { allowRetained: true })) {
+    return false;
+  }
+  const termState =
+    typeof workerInfo.terminalState === 'string' ? workerInfo.terminalState.trim().toLowerCase() : '';
+  const liveness =
+    typeof workerInfo.liveness === 'string' ? workerInfo.liveness.trim().toLowerCase() : '';
+  const workerState =
+    typeof workerInfo.state === 'string' ? workerInfo.state.trim().toLowerCase() : '';
+  const stage = proof.projectionStage;
+  return (
+    workerInfo.borrowed !== true &&
+    workerInfo.owned !== false &&
+    termState === 'retained' &&
+    liveness === 'live' &&
+    workerState === 'succeeded' &&
+    proof.exactWorker === true &&
+    proof.observationStatus === 'live' &&
+    proof.agentWait === null &&
+    proof.dispatchStatus === 'completed' &&
+    typeof proof.completedAt === 'string' &&
+    proof.completedAt.trim().length > 0 &&
+    Number.isFinite(Date.parse(proof.completedAt)) &&
+    typeof proof.capabilityRevokedAt === 'string' &&
+    proof.capabilityRevokedAt.trim().length > 0 &&
+    Number.isFinite(Date.parse(proof.capabilityRevokedAt)) &&
+    proof.workerState === 'succeeded' &&
+    proof.workerStage === 'settled' &&
+    Boolean(stage && typeof stage === 'object') &&
+    stage.worker === 'succeeded' &&
+    stage.dispatch === 'completed' &&
+    stage.detail === 'settled' &&
+    stage.activity === 'done' &&
+    proof.outcome === 'succeeded' &&
+    proof.nextActionKind === 'none' &&
+    proof.requiresAction === false &&
+    proof.ownershipState === 'owned' &&
+    proof.ownerDispatchId === workerInfo.dispatchId &&
+    proof.releaseState === 'retained' &&
+    proof.retainedReason === 'user_requested'
+  );
+}
+
 function isNonEmptyId(value) {
   return typeof value === 'string' && value.length > 0;
 }
@@ -188,7 +239,12 @@ function canStopWorker(show, step) {
     step.window !== 'retained' && !hasWorkerOwnershipVeto(show);
 }
 
-export async function proveWorkerEnded(orca, step, runId, { forStop = false, allowReleaseRetained = false } = {}) {
+export async function proveWorkerEnded(
+  orca,
+  step,
+  runId,
+  { forStop = false, allowReleaseRetained = false, allowAcceptedSettledRetained = false } = {},
+) {
   const unproven = {
     ended: false,
     authorizedToStop: false,
@@ -202,7 +258,7 @@ export async function proveWorkerEnded(orca, step, runId, { forStop = false, all
   try {
     const show = await orca.workerShow({
       dispatch: step.dispatchId,
-      ...(forStop || allowReleaseRetained ? { full: true } : {}),
+      ...(forStop || allowReleaseRetained || allowAcceptedSettledRetained ? { full: true } : {}),
     });
     if (!verifyWorkerIdentity(show, step, runId)) {
       return unproven;
@@ -218,7 +274,9 @@ export async function proveWorkerEnded(orca, step, runId, { forStop = false, all
     return {
       ...unproven,
       authorizedToStop: forStop && canStopWorker(show, step),
-      releasableRetained: allowReleaseRetained && canReleaseRetainedWorker(show),
+      releasableRetained:
+        (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
+        (allowAcceptedSettledRetained && !forStop && canReleaseAcceptedSettledRetainedWorker(show)),
       window,
       liveness,
     };

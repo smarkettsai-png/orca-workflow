@@ -282,6 +282,7 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
 
     const nextAction = formatStatusCommand(workflowId);
     if (!release) {
+      store.keepWindowOpen(workflowId, latest.terminal);
       await orca.workerKeepOpen({ dispatchId });
       return writeJson(okResponse({ ...context, window: 'retained', nextAction }), EXIT_OK);
     }

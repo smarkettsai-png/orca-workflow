@@ -946,6 +946,7 @@ test('inspect keep-open does not overwrite a snapshot settled while Orca was pen
   const deadline = Date.now() + 4000;
   while (!called() && Date.now() < deadline) await delay(15);
   assert.equal(called(), true);
+  const protectedWhilePending = store.isWindowKeptOpen?.(workflowId, windowStep.terminal);
   store.appendEvent(workflowId, { type: 'completed', payload: null });
   store.writeSnapshot(workflowId, { ...windowRun, status: 'succeeded', steps: { scan: windowStep, build: { status: 'accepted', attempt: 1 } } });
   const settled = store.readSnapshot(workflowId);
@@ -955,6 +956,8 @@ test('inspect keep-open does not overwrite a snapshot settled while Orca was pen
   assert.equal(response.exitCode, 0);
   assert.equal(parseEnvelope(response).data.window, 'retained');
   assert.deepEqual(store.readSnapshot(workflowId), settled);
+  assert.equal(protectedWhilePending, true);
+  assert.equal(store.isWindowKeptOpen(workflowId, 'another-terminal'), false);
 });
 
 test('help prints supported commands and usage envelope', async () => {

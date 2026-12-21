@@ -455,33 +455,120 @@ export async function runCoordinator({
       }
     }
 
-    function isWorkflowRetainedDispatch(step, events, stepId, dispatchId) {
+    function analyzeStepRetention(events, stepId, expectedRunId = null) {
+      const retainedDispatches = new Set();
+      const autoKeptOpenDispatches = new Set();
+      const autoKeptOpenAttempts = new Map();
+      const followUpDispatches = new Set();
+      const userKeptDispatches = new Set();
+      const userKeptTerminals = new Set();
+      const dispatchTerminals = new Map();
+      const releasedWindows = new Map();
+      let stepUserKept = false;
+      for (const ev of events) {
+        const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+        const evTerminal = normalizeHandle(ev.payload?.terminal);
+        const matchesRun = expectedRunId !== null && ev.runId === expectedRunId;
+        if (ev.stepId === stepId && evDispatch && evTerminal) {
+          dispatchTerminals.set(evDispatch, evTerminal);
+        }
+        if (ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {
+          if (ev.stepId === stepId && !evDispatch) {
+            stepUserKept = true;
+          } else if (evDispatch) {
+            userKeptDispatches.add(evDispatch);
+            if (evTerminal) {
+              userKeptTerminals.add(evTerminal);
+            }
+          }
+        }
+        if (ev.stepId !== stepId) {
+          continue;
+        }
+        if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
+          retainedDispatches.add(evDispatch);
+          if (matchesRun) {
+            autoKeptOpenDispatches.add(evDispatch);
+            if (typeof ev.attempt === 'number') {
+              autoKeptOpenAttempts.set(evDispatch, ev.attempt);
+            }
+          }
+        } else if (ev.type === 'gate_fix_dispatched' && evDispatch) {
+          if (ev.payload?.mode === 'follow_up') {
+            followUpDispatches.add(evDispatch);
+          } else if (ev.payload?.keptOpen === true && matchesRun) {
+            autoKeptOpenDispatches.add(evDispatch);
+            if (typeof ev.attempt === 'number') {
+              autoKeptOpenAttempts.set(evDispatch, ev.attempt);
+            }
+          }
+          if (ev.payload?.keptOpen === true ||
+              (ev.payload?.mode === 'follow_up' && retainedDispatches.has(ev.payload?.previousDispatchId))) {
+            retainedDispatches.add(evDispatch);
+          }
+        } else if (ev.type === 'worker_released' && evDispatch) {
+          releasedWindows.set(evDispatch, typeof ev.payload?.window === 'string' ? ev.payload.window : 'released');
+        }
+      }
+      for (const keptDispatch of userKeptDispatches) {
+        const term = dispatchTerminals.get(keptDispatch);
+        if (term) {
+          userKeptTerminals.add(term);
+        }
+      }
+      let propagated = true;
+      while (propagated) {
+        propagated = false;
+        for (const ev of events) {
+          if (ev.stepId !== stepId || ev.type !== 'gate_fix_dispatched') {
+            continue;
+          }
+          const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+          if (evDispatch && ev.payload?.mode === 'follow_up' &&
+              userKeptDispatches.has(ev.payload?.previousDispatchId) &&
+              !userKeptDispatches.has(evDispatch)) {
+            userKeptDispatches.add(evDispatch);
+            const term = dispatchTerminals.get(evDispatch);
+            if (term) {
+              userKeptTerminals.add(term);
+            }
+            propagated = true;
+          }
+        }
+      }
+      return {
+        retainedDispatches,
+        autoKeptOpenDispatches,
+        autoKeptOpenAttempts,
+        followUpDispatches,
+        userKeptDispatches,
+        userKeptTerminals,
+        dispatchTerminals,
+        releasedWindows,
+        stepUserKept,
+      };
+    }
+
+    function isRetentionAllowed(step, retention, dispatchId, terminal) {
       if (!dispatchId) {
         return false;
       }
-      if (events.some((ev) => ev.stepId === stepId && ev.type === 'window_kept_open' &&
-          (!ev.dispatchId || ev.dispatchId === dispatchId))) {
+      const effectiveTerminal = normalizeHandle(terminal) ?? retention.dispatchTerminals.get(dispatchId) ?? null;
+      if (retention.stepUserKept || retention.userKeptDispatches.has(dispatchId) ||
+          (effectiveTerminal && retention.userKeptTerminals.has(effectiveTerminal))) {
         return false;
       }
       if (isAgyGatedStep(step)) {
         return true;
       }
-      const retainedDispatches = new Set();
-      for (const ev of events) {
-        if (ev.stepId !== stepId) {
-          continue;
-        }
-        const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
-        if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
-          retainedDispatches.add(evDispatch);
-        } else if (ev.type === 'gate_fix_dispatched' && evDispatch) {
-          if (ev.payload?.keptOpen === true ||
-              (ev.payload?.mode === 'follow_up' && retainedDispatches.has(ev.payload?.previousDispatchId))) {
-            retainedDispatches.add(evDispatch);
-          }
-        }
+      return retention.retainedDispatches.has(dispatchId);
+    }
+
+    function isWorkflowRetainedDispatch(step, events, stepId, dispatchId, terminal = null) {
+      if (!dispatchId) {
+        return false;
       }
-      return retainedDispatches.has(dispatchId);
+      return isRetentionAllowed(step, analyzeStepRetention(events, stepId), dispatchId, terminal);
     }
 
     async function releaseRetainedWorker(st, expectedRun = runId) {
@@ -503,6 +590,88 @@ export async function runCoordinator({
       }
     }
 
+    async function cleanupRetainedAcceptedSteps() {
+      const pendingCleanup = [];
+      const { events, tailCorrupt } = store.readEvents(workflowId);
+      if (tailCorrupt) {
+        for (const [stepId, st] of stepStates) {
+          const step = stepById.get(stepId);
+          if (st.status === 'accepted' && isAgyGatedStep(step) &&
+              normalizeHandle(st.dispatchId) && st.window === 'retained') {
+            pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+          }
+        }
+        return pendingCleanup;
+      }
+
+      for (const [stepId, st] of stepStates) {
+        const step = stepById.get(stepId);
+        if (st.status !== 'accepted' || !isAgyGatedStep(step) || !normalizeHandle(st.dispatchId)) {
+          continue;
+        }
+        const retention = analyzeStepRetention(events, stepId, runId);
+        if (retention.releasedWindows.has(st.dispatchId)) {
+          st.window = retention.releasedWindows.get(st.dispatchId);
+          continue;
+        }
+        if (st.window === 'released' || st.window === 'recycled') {
+          continue;
+        }
+        if (st.window !== 'retained' && !retention.retainedDispatches.has(st.dispatchId)) {
+          continue;
+        }
+        if (!isRetentionAllowed(step, retention, st.dispatchId, st.terminal) ||
+            store.isWindowKeptOpen(workflowId, st.terminal)) {
+          continue;
+        }
+        const allowAcceptedSettledRetained =
+          retention.autoKeptOpenDispatches.has(st.dispatchId) &&
+          !retention.followUpDispatches.has(st.dispatchId) &&
+          retention.autoKeptOpenAttempts.get(st.dispatchId) === st.attempt;
+        const options = { allowReleaseRetained: true, allowAcceptedSettledRetained };
+        let proof = await proveWorkerEnded(orca, st, runId, options);
+        for (const delay of [500, 1500, 3000]) {
+          if (!allowAcceptedSettledRetained || proof.ended || proof.releasableRetained ||
+              proof.window !== 'retained' || proof.liveness !== 'live') {
+            break;
+          }
+          await sleep(delay);
+          proof = await proveWorkerEnded(orca, st, runId, options);
+        }
+        if (proof.ended) {
+          if (proof.window !== undefined) {
+            st.window = proof.window;
+          }
+          continue;
+        }
+        if (!proof.releasableRetained) {
+          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+          continue;
+        }
+        if (store.isWindowKeptOpen(workflowId, st.terminal)) continue;
+        const releaseResult = await releaseRetainedWorker(st, runId);
+        if (!releaseResult.released) {
+          pendingCleanup.push(buildCleanupEntry(st.dispatchId));
+          continue;
+        }
+        st.window = releaseResult.window;
+        store.appendEvent(workflowId, {
+          type: 'worker_released',
+          ...(runId !== null ? { runId } : {}),
+          stepId,
+          attempt: st.attempt,
+          ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+          dispatchId: st.dispatchId,
+          payload: {
+            window: releaseResult.window,
+            releasedBy: workflowId,
+            reason: 'step_accepted',
+          },
+        });
+      }
+      return pendingCleanup;
+    }
+
     async function tryReleaseFailedStepWriteLock(stepId) {
       const step = stepById.get(stepId);
       const st = stepStates.get(stepId);
@@ -511,7 +680,8 @@ export async function runCoordinator({
       }
       const { events, tailCorrupt } = store.readEvents(workflowId);
       const allowReleaseRetained = !tailCorrupt &&
-        isWorkflowRetainedDispatch(step, events, stepId, st.dispatchId);
+        !store.isWindowKeptOpen(workflowId, st.terminal) &&
+        isWorkflowRetainedDispatch(step, events, stepId, st.dispatchId, st.terminal);
       const proof = await proveWorkerEnded(orca, st, runId, { allowReleaseRetained });
       if (proof.window !== undefined) {
         st.window = proof.window;
@@ -557,7 +727,8 @@ export async function runCoordinator({
       const holderStep = holderPlan?.steps?.find((entry) => entry.id === holder.stepId) ?? null;
       const { events: holderEvents, tailCorrupt } = store.readEvents(holder.workflowId);
       const allowReleaseRetained = !tailCorrupt &&
-        isWorkflowRetainedDispatch(holderStep, holderEvents, holder.stepId, holder.dispatchId);
+        !store.isWindowKeptOpen(holder.workflowId, writer.terminal) &&
+        isWorkflowRetainedDispatch(holderStep, holderEvents, holder.stepId, holder.dispatchId, writer.terminal);
       const proof = await proveWorkerEnded(orca, writer, snapshot.runId, { allowReleaseRetained });
       if (!proof.ended && !proof.releasableRetained) {
         return false;
@@ -3156,7 +3327,8 @@ export async function runCoordinator({
 
       const evaluation = evaluateWorkflow();
       if (evaluation.settleStatus !== null) {
-        return settle({ status: evaluation.settleStatus });
+        const pendingCleanup = await cleanupRetainedAcceptedSteps();
+        return settle({ status: evaluation.settleStatus, pendingCleanup });
       }
       if (stateChanged || evaluation.status !== lastWrittenStatus) {
         writeNonTerminalSnapshot(evaluation.status, evaluation.blockedMap);
@@ -3230,7 +3402,8 @@ export async function runCoordinator({
       if (msgChanged || probeChanged) {
         const postMsgEval = evaluateWorkflow();
         if (postMsgEval.settleStatus !== null) {
-          return settle({ status: postMsgEval.settleStatus });
+          const pendingCleanup = await cleanupRetainedAcceptedSteps();
+          return settle({ status: postMsgEval.settleStatus, pendingCleanup });
         }
         writeNonTerminalSnapshot(postMsgEval.status, postMsgEval.blockedMap);
         lastWrittenStatus = postMsgEval.status;
