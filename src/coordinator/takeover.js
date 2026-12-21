@@ -200,7 +200,7 @@ export async function startTakeoverCoordinator({
     );
   }
 
-  const quarantine = store.quarantineEventsTail(workflowId);
+  const quarantine = store.quarantineEventsTail(workflowId, { ownership: token });
   if (quarantine.quarantined) {
     store.appendEvent(workflowId, {
       type: 'tail_quarantined',
@@ -210,7 +210,7 @@ export async function startTakeoverCoordinator({
         bytes: quarantine.bytes,
         validEvents: quarantine.validEvents,
       },
-    });
+    }, { ownership: token });
   }
 
   store.appendEvent(workflowId, {
@@ -222,7 +222,7 @@ export async function startTakeoverCoordinator({
       generation: token.generation,
       awaitControl,
     },
-  });
+  }, { ownership: token });
 
   const command = buildCoordinatorCommand({
     nodePath: process.execPath,
@@ -286,11 +286,15 @@ export async function startTakeoverCoordinator({
       process.stderr.write(`Could not record takeover terminal for ${workflowId}: ${error.message}\n`);
     }
   }
-  store.appendEvent(workflowId, {
-    type: 'coordinator_terminal_created',
-    ...(snapshot?.runId ? { runId: snapshot.runId } : {}),
-    payload: { coordinatorTerminal, takeover: true },
-  });
+  try {
+    store.appendEvent(workflowId, {
+      type: 'coordinator_terminal_created',
+      ...(snapshot?.runId ? { runId: snapshot.runId } : {}),
+      payload: { coordinatorTerminal, takeover: true },
+    }, { ownership: token });
+  } catch (error) {
+    if (!['OWNERSHIP_MISMATCH', 'OWNERSHIP_NOT_HELD'].includes(error.code)) throw error;
+  }
 
   async function cleanupFailedTakeover() {
     try {

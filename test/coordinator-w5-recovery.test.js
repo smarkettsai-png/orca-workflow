@@ -1729,7 +1729,7 @@ test('takeover terminal ownership race preserves the replacement owner and warns
           type: 'run_taken_over',
           runId,
           payload: { coordinatorTerminal: terminal },
-        });
+        }, { ownership: store.readOwnership(workflowId) });
         const result = await launch;
         assert.equal(result.workflowId, workflowId);
         assert.equal(result.status, 'running');
@@ -1744,7 +1744,7 @@ test('takeover terminal ownership race preserves the replacement owner and warns
           type: 'run_taken_over',
           runId,
           payload: { coordinatorTerminal: terminal },
-        });
+        }, { ownership: launcherOwner });
         const result = await launch;
         assert.equal(result.workflowId, workflowId);
         assert.equal(result.status, 'running');

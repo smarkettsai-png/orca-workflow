@@ -206,10 +206,12 @@ export function createWriteLockManager(root, options = {}) {
             return {
               ok: false,
               holder: {
+                key: data.key,
                 workflowId: data.workflowId,
                 stepId: data.stepId,
                 attempt: data.attempt ?? 0,
                 dispatchId: data.dispatchId ?? null,
+                owner: data.owner ?? null,
                 paths: data.paths,
               },
             };
@@ -235,13 +237,39 @@ export function createWriteLockManager(root, options = {}) {
     });
   }
 
-  function modifyHolder({ workflowId, stepId, workspaceRoot, platform = process.platform }, field, fn) {
+  function matchesHolderIdentity(data, input, { matchAttempt = true, matchDispatch = true } = {}) {
+    if (input.owner !== undefined && (data.owner ?? null) !== input.owner) {
+      return false;
+    }
+    if (input.key !== undefined && data.key !== input.key) {
+      return false;
+    }
+    const expectedAttempt = input.expectedAttempt !== undefined
+      ? input.expectedAttempt
+      : (matchAttempt ? input.attempt : undefined);
+    if (expectedAttempt !== undefined && (data.attempt ?? 0) !== expectedAttempt) {
+      return false;
+    }
+    const expectedDispatchId = input.expectedDispatchId !== undefined
+      ? input.expectedDispatchId
+      : (matchDispatch ? input.dispatchId : undefined);
+    if (expectedDispatchId !== undefined && (data.dispatchId ?? null) !== expectedDispatchId) {
+      return false;
+    }
+    return true;
+  }
+
+  function modifyHolder(input, field, fn, matchOptions) {
+    const { workflowId, stepId, workspaceRoot, platform = process.platform } = input;
     return withLocks(platform, () => ({ [field]: false, busy: true }), (locks) => {
       const root = resolveCanonicalWorkspaceRoot(workspaceRoot);
       const lock = root.ok && locks.find((entry) => entry.data.workflowId === workflowId &&
         entry.data.stepId === stepId && sameWorkspace(entry, workspaceRoot, root.realWorkspaceRoot, platform));
       if (!lock) {
         return { [field]: false };
+      }
+      if (!matchesHolderIdentity(lock.data, input, matchOptions)) {
+        return { [field]: false, mismatch: true };
       }
       fn(lock);
       return { [field]: true };
@@ -254,6 +282,18 @@ export function createWriteLockManager(root, options = {}) {
         ...data,
         dispatchId: input.dispatchId,
         ...(Number.isSafeInteger(input.attempt) ? { attempt: input.attempt } : {}),
+      }));
+    }, { matchAttempt: false, matchDispatch: false });
+  }
+
+  function transferOwner(input) {
+    if (!validId(input?.nextOwner)) {
+      return { transferred: false };
+    }
+    return modifyHolder(input, 'transferred', ({ filePath, data }) => {
+      writeFileAtomic(filePath, JSON.stringify({
+        ...data,
+        owner: input.nextOwner,
       }));
     });
   }
@@ -276,5 +316,5 @@ export function createWriteLockManager(root, options = {}) {
       .map((entry) => entry.data);
   }
 
-  return { acquire, updateDispatch, release, list, listAll };
+  return { acquire, updateDispatch, transferOwner, release, list, listAll };
 }

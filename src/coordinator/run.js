@@ -209,23 +209,40 @@ export async function runCoordinator({
   awaitControlTimeoutMs = 30000,
 } = {}) {
   const resolvedHome = path.resolve(home ?? resolveHome(env));
-  const store = createStore(resolvedHome);
+  const rawStore = createStore(resolvedHome);
   const writeLocks = createWriteLockManager(resolvedHome);
   const handle = normalizeHandle(env?.ORCA_TERMINAL_HANDLE);
   const owner = `coordinator:${process.pid}@${handle ?? 'missing'}`;
   const token =
     takeover && typeof takeoverGeneration === 'string' && takeoverGeneration.length > 0
-      ? store.takeoverOwnership(workflowId, {
+      ? rawStore.takeoverOwnership(workflowId, {
           owner,
           pid: process.pid,
           terminal: handle,
           expectedGeneration: takeoverGeneration,
         })
-      : store.acquireOwnership(workflowId, {
+      : rawStore.acquireOwnership(workflowId, {
           owner,
           pid: process.pid,
           terminal: handle,
         });
+  const ownership = { ownership: token };
+  const store = {
+    ...rawStore,
+    appendEvent: (id, event, options) =>
+      rawStore.appendEvent(id, event, options ?? (id === workflowId ? ownership : undefined)),
+    writeSnapshot: (id, snapshot, options) =>
+      rawStore.writeSnapshot(id, snapshot, options ?? (id === workflowId ? ownership : undefined)),
+    writeResult: (id, result, options) =>
+      rawStore.writeResult(id, result, options ?? (id === workflowId ? ownership : undefined)),
+    appendControlReceipt: (id, receipt, options) =>
+      rawStore.appendControlReceipt(id, receipt, options ?? (id === workflowId ? ownership : undefined)),
+    quarantineEventsTail: (id, options) =>
+      rawStore.quarantineEventsTail(id, options ?? (id === workflowId ? ownership : undefined)),
+    quarantineControlReceiptsTail: (id, options) =>
+      rawStore.quarantineControlReceiptsTail(id, options ?? (id === workflowId ? ownership : undefined)),
+  };
+  const stepLockIdentity = new Map();
 
   try {
     const plan = store.readPlan(workflowId);
@@ -398,15 +415,7 @@ export async function runCoordinator({
         ? 'retained'
         : 'open';
       dispatchToStepId.set(started.dispatchId, step.id);
-      if (step.access === 'write' && source?.workspaceRoot) {
-        writeLocks.updateDispatch({
-          workflowId,
-          stepId: step.id,
-          workspaceRoot: source.workspaceRoot,
-          dispatchId: started.dispatchId,
-          attempt: st.attempt,
-        });
-      }
+      updateStepLockDispatch(step.id, started.dispatchId, st.attempt);
       store.appendEvent(workflowId, {
         type: 'gate_fix_dispatched',
         runId,
@@ -434,20 +443,52 @@ export async function runCoordinator({
       return true;
     }
 
-    function releaseStepWriteLock(stepId) {
+    function updateStepLockDispatch(stepId, dispatchId, attempt = undefined) {
+      const step = stepById.get(stepId);
+      if (!step || step.access !== 'write' || !source?.workspaceRoot) {
+        return;
+      }
+      const lockIdentity = stepLockIdentity.get(stepId);
+      const updated = writeLocks.updateDispatch({
+        workflowId,
+        stepId,
+        workspaceRoot: source.workspaceRoot,
+        dispatchId,
+        ...(attempt !== undefined ? { attempt } : {}),
+        ...(lockIdentity ? {
+          owner: lockIdentity.owner,
+          expectedAttempt: lockIdentity.attempt,
+          expectedDispatchId: lockIdentity.dispatchId,
+          key: lockIdentity.key,
+        } : { owner }),
+      });
+      if (updated.updated && lockIdentity) {
+        lockIdentity.dispatchId = dispatchId;
+        if (attempt !== undefined) {
+          lockIdentity.attempt = attempt;
+        }
+      }
+    }
+
+    function releaseStepWriteLock(stepId, overrides = null) {
       const step = stepById.get(stepId);
       const st = stepStates.get(stepId);
       if (!step || step.access !== 'write' || !source?.workspaceRoot) {
         return;
       }
       lockBlockedSteps.delete(stepId);
+      const identity = overrides ?? stepLockIdentity.get(stepId);
       try {
         const released = writeLocks.release({
           workflowId,
           stepId,
           workspaceRoot: source.workspaceRoot,
+          ...(identity ?? { owner }),
         });
-        st.lockHeld = Boolean(released.busy);
+        st.lockHeld = Boolean(released.busy || released.mismatch);
+        if (released.released) {
+          stepLockIdentity.delete(stepId);
+        }
       } catch (error) {
         process.stderr.write(
           `Failed to release write lock for "${workflowId}/${stepId}": ${error.message}\n`,
@@ -768,6 +809,10 @@ export async function runCoordinator({
           workflowId: holder.workflowId,
           stepId: holder.stepId,
           workspaceRoot: holderSource.workspaceRoot,
+          attempt: holder.attempt,
+          dispatchId: holder.dispatchId,
+          ...(holder.owner !== undefined ? { owner: holder.owner } : {}),
+          ...(holder.key !== undefined ? { key: holder.key } : {}),
         });
         if (released) {
           latest.steps[holder.stepId].lockHeld = false;
@@ -785,10 +830,10 @@ export async function runCoordinator({
                 releasedBy: workflowId,
                 reason: 'reclaimed_stopped_writer',
               },
-            });
+            }, { ownership: claim });
             delete latest.lastSeq;
           }
-          store.writeSnapshot(holder.workflowId, latest);
+          store.writeSnapshot(holder.workflowId, latest, { ownership: claim });
         }
         return released;
       } finally {
@@ -1190,7 +1235,13 @@ export async function runCoordinator({
           (event.dispatchId || ['dispatch_intent', 'dispatched', 'dispatch_failed', 'intent_adopted', 'intent_unresolved'].includes(event.type)))) {
         return;
       }
-      releaseStepWriteLock(stepId);
+      const known = stepLockIdentity.get(stepId);
+      releaseStepWriteLock(stepId, {
+        owner: known?.owner ?? lock.owner ?? null,
+        attempt: st.attempt + 1,
+        dispatchId: null,
+        key: known?.key ?? lock.key,
+      });
     }
 
     function cancelUnfinishedSteps(stopReason) {
@@ -1896,6 +1947,12 @@ export async function runCoordinator({
             continue;
           }
           st.lockHeld = true;
+          stepLockIdentity.set(stepId, {
+            owner,
+            attempt: st.attempt + 1,
+            dispatchId: null,
+            key: lockRes.key,
+          });
           if (lockBlockedSteps.has(stepId)) {
             lockBlockedSteps.delete(stepId);
             changed = true;
@@ -2040,14 +2097,7 @@ export async function runCoordinator({
         st.lastActivityAt = new Date().toISOString();
         dispatchToStepId.set(started.dispatchId, step.id);
 
-        if (step.access === 'write' && source?.workspaceRoot) {
-          writeLocks.updateDispatch({
-            workflowId,
-            stepId: step.id,
-            workspaceRoot: source.workspaceRoot,
-            dispatchId: started.dispatchId,
-          });
-        }
+        updateStepLockDispatch(step.id, started.dispatchId);
 
         store.appendEvent(workflowId, {
           type: 'dispatched',
@@ -2880,15 +2930,7 @@ export async function runCoordinator({
           st.reason = null;
           st.reasons = [];
           dispatchToStepId.set(match.dispatchId, intent.stepId);
-          const intentStep = stepById.get(intent.stepId);
-          if (intentStep?.access === 'write' && source?.workspaceRoot) {
-            writeLocks.updateDispatch({
-              workflowId,
-              stepId: intent.stepId,
-              workspaceRoot: source.workspaceRoot,
-              dispatchId: match.dispatchId,
-            });
-          }
+          updateStepLockDispatch(intent.stepId, match.dispatchId);
           store.appendEvent(workflowId, {
             type: 'intent_adopted',
             runId,
@@ -3187,6 +3229,14 @@ export async function runCoordinator({
       const heldLocks = source?.workspaceRoot && plan.steps.some((step) => step.access === 'write')
         ? writeLocks.list({ workspaceRoot: source.workspaceRoot }).filter((lock) => lock.workflowId === workflowId)
         : [];
+      for (const lock of heldLocks) {
+        stepLockIdentity.set(lock.stepId, {
+          owner: lock.owner ?? null,
+          attempt: lock.attempt ?? 0,
+          dispatchId: lock.dispatchId ?? null,
+          key: lock.key,
+        });
+      }
       for (const [id, st] of stepStates) {
         st.lockHeld = heldLocks.some((lock) => lock.stepId === id);
       }
@@ -3242,6 +3292,22 @@ export async function runCoordinator({
           generation: token.generation,
         },
       });
+      if (source?.workspaceRoot) {
+        for (const [stepId, lockIdentity] of stepLockIdentity) {
+          if (lockIdentity.owner !== owner) {
+            const transferred = writeLocks.transferOwner({
+              workflowId,
+              stepId,
+              workspaceRoot: source.workspaceRoot,
+              ...lockIdentity,
+              nextOwner: owner,
+            });
+            if (transferred.transferred) {
+              lockIdentity.owner = owner;
+            }
+          }
+        }
+      }
       if (awaitControlActive) {
         awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
       }

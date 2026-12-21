@@ -101,6 +101,41 @@ function assertNonNegativeInteger(value, label) {
   }
 }
 
+function resolveOwnershipAuth(options) {
+  if (options === undefined) {
+    return null;
+  }
+  if (!isPlainObject(options)) {
+    throw createStoreError('INVALID_ARGUMENT', 'Store write options must be a plain object.');
+  }
+  const hasOwnership = Object.hasOwn(options, 'ownership') && options.ownership !== undefined;
+  const hasToken = Object.hasOwn(options, 'token') && options.token !== undefined;
+  const hasGeneration = Object.hasOwn(options, 'generation') && options.generation !== undefined;
+  if (!hasOwnership && !hasToken && !hasGeneration) {
+    return null;
+  }
+  if (hasOwnership || hasToken) {
+    const token = hasOwnership ? options.ownership : options.token;
+    if (!isPlainObject(token) || typeof token.generation !== 'string' || token.generation.length === 0) {
+      throw createStoreError(
+        'INVALID_ARGUMENT',
+        'Ownership token must be an object with a non-empty generation.',
+      );
+    }
+    if (token.owner !== undefined && (typeof token.owner !== 'string' || token.owner.length === 0)) {
+      throw createStoreError('INVALID_ARGUMENT', 'Ownership token owner must be a non-empty string.');
+    }
+    return {
+      generation: token.generation,
+      ...(token.owner !== undefined ? { owner: token.owner } : {}),
+    };
+  }
+  if (typeof options.generation !== 'string' || options.generation.length === 0) {
+    throw createStoreError('INVALID_ARGUMENT', 'Ownership generation must be a non-empty string.');
+  }
+  return { generation: options.generation };
+}
+
 export function createStore(root) {
   const storeRoot = resolveStoreRoot(root);
   const workflowsRoot = path.join(storeRoot, WORKFLOWS_DIR);
@@ -216,7 +251,34 @@ export function createStore(root) {
     return readJsonOrNull(path.join(dir, SOURCE_FILE), 'CORRUPT_SOURCE', 'source.json');
   }
 
-  function appendEvent(id, event) {
+  function withOwnershipCheck(id, options, fn) {
+    const auth = resolveOwnershipAuth(options);
+    const dir = requireWorkflowDir(id);
+    return withTakeoverLock(dir, id, () => {
+      const current = readOwnership(id);
+      if (current === null && auth === null) return fn();
+      if (current === null) {
+        throw createStoreError(
+          'OWNERSHIP_NOT_HELD',
+          `Workflow "${id}" has no active ownership record.`,
+          { details: { workflowId: id } },
+        );
+      }
+      if (
+        auth === null || current.generation !== auth.generation ||
+        (auth.owner !== undefined && current.owner !== auth.owner)
+      ) {
+        throw createStoreError(
+          'OWNERSHIP_MISMATCH',
+          `Ownership generation mismatch for workflow "${id}".`,
+          { details: { workflowId: id, owner: current.owner } },
+        );
+      }
+      return fn();
+    });
+  }
+
+  function appendEvent(id, event, options) {
     if (!isPlainObject(event)) {
       throw createStoreError('INVALID_ARGUMENT', 'event must be a plain object.');
     }
@@ -227,22 +289,24 @@ export function createStore(root) {
       assertNonNegativeInteger(event.attempt, 'event.attempt');
     }
 
-    return appendJournalRecord(id, EVENTS_FILE, EVENTS_FILE, (seq) => {
-      const stored = {
-        schemaVersion: STORE_SCHEMA_VERSION,
-        workflowId: id,
-        seq,
-        time: new Date().toISOString(),
-        type: event.type,
-        payload: event.payload === undefined ? null : event.payload,
-      };
-      for (const field of OPTIONAL_EVENT_FIELDS) {
-        if (event[field] !== undefined) {
-          stored[field] = event[field];
+    return withOwnershipCheck(id, options, () =>
+      appendJournalRecord(id, EVENTS_FILE, EVENTS_FILE, (seq) => {
+        const stored = {
+          schemaVersion: STORE_SCHEMA_VERSION,
+          workflowId: id,
+          seq,
+          time: new Date().toISOString(),
+          type: event.type,
+          payload: event.payload === undefined ? null : event.payload,
+        };
+        for (const field of OPTIONAL_EVENT_FIELDS) {
+          if (event[field] !== undefined) {
+            stored[field] = event[field];
+          }
         }
-      }
-      return stored;
-    });
+        return stored;
+      }),
+    );
   }
 
   function readEvents(id) {
@@ -273,40 +337,46 @@ export function createStore(root) {
     return { quarantined: true, file: quarantinePath, bytes: corruptTail.length, validRecords: records.length };
   }
 
-  function quarantineEventsTail(id) {
-    const { validRecords, ...quarantine } = quarantineJournalTail(id, EVENTS_FILE);
-    return { ...quarantine, validEvents: validRecords };
+  function quarantineEventsTail(id, options) {
+    return withOwnershipCheck(id, options, () => {
+      const { validRecords, ...quarantine } = quarantineJournalTail(id, EVENTS_FILE);
+      return { ...quarantine, validEvents: validRecords };
+    });
   }
 
-  function quarantineControlReceiptsTail(id) {
-    return quarantineJournalTail(id, CONTROL_RECEIPTS_FILE);
+  function quarantineControlReceiptsTail(id, options) {
+    return withOwnershipCheck(id, options, () => quarantineJournalTail(id, CONTROL_RECEIPTS_FILE));
   }
 
-  function writeSnapshot(id, snapshot) {
+  function writeSnapshot(id, snapshot, options) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(snapshot)) {
       throw createStoreError('INVALID_ARGUMENT', 'snapshot must be a plain object.');
     }
-
-    let lastSeq;
     if (snapshot.lastSeq !== undefined) {
       assertNonNegativeInteger(snapshot.lastSeq, 'snapshot.lastSeq');
-      lastSeq = snapshot.lastSeq;
-    } else {
-      const { records } = readJsonlObjects(path.join(dir, EVENTS_FILE), EVENTS_FILE);
-      lastSeq = getLastSeq(records);
     }
 
-    const stored = {
-      ...snapshot,
-      schemaVersion: STORE_SCHEMA_VERSION,
-      workflowId: id,
-      lastSeq,
-      updatedAt: new Date().toISOString(),
-    };
-    const json = serializeJson(stored, 'snapshot');
-    writeFileAtomic(path.join(dir, SNAPSHOT_FILE), json);
-    return JSON.parse(json);
+    return withOwnershipCheck(id, options, () => {
+      let lastSeq;
+      if (snapshot.lastSeq !== undefined) {
+        lastSeq = snapshot.lastSeq;
+      } else {
+        const { records } = readJsonlObjects(path.join(dir, EVENTS_FILE), EVENTS_FILE);
+        lastSeq = getLastSeq(records);
+      }
+
+      const stored = {
+        ...snapshot,
+        schemaVersion: STORE_SCHEMA_VERSION,
+        workflowId: id,
+        lastSeq,
+        updatedAt: new Date().toISOString(),
+      };
+      const json = serializeJson(stored, 'snapshot');
+      writeFileAtomic(path.join(dir, SNAPSHOT_FILE), json);
+      return JSON.parse(json);
+    });
   }
 
   function readSnapshot(id) {
@@ -314,52 +384,54 @@ export function createStore(root) {
     return readJsonObjectOrNull(path.join(dir, SNAPSHOT_FILE), 'CORRUPT_SNAPSHOT', SNAPSHOT_FILE);
   }
 
-  function writeResult(id, result) {
+  function writeResult(id, result, options) {
     const dir = requireWorkflowDir(id);
     if (!isPlainObject(result)) {
       throw createStoreError('INVALID_ARGUMENT', 'result must be a plain object.');
     }
 
-    const existing = listResultVersions(dir);
-    const nextVersion = existing.length === 0 ? 1 : existing[existing.length - 1] + 1;
+    return withOwnershipCheck(id, options, () => {
+      const existing = listResultVersions(dir);
+      const nextVersion = existing.length === 0 ? 1 : existing[existing.length - 1] + 1;
 
-    let version = nextVersion;
-    if (result.version !== undefined) {
-      assertPositiveInteger(result.version, 'result.version');
-      const requestedPath = path.join(dir, `result-${result.version}.json`);
-      if (fs.existsSync(requestedPath)) {
-        throw createStoreError(
-          'IMMUTABLE_FILE_EXISTS',
-          `Result version ${result.version} already exists for workflow "${id}".`,
-          { details: { workflowId: id, version: result.version } },
-        );
+      let version = nextVersion;
+      if (result.version !== undefined) {
+        assertPositiveInteger(result.version, 'result.version');
+        const requestedPath = path.join(dir, `result-${result.version}.json`);
+        if (fs.existsSync(requestedPath)) {
+          throw createStoreError(
+            'IMMUTABLE_FILE_EXISTS',
+            `Result version ${result.version} already exists for workflow "${id}".`,
+            { details: { workflowId: id, version: result.version } },
+          );
+        }
+        if (result.version !== nextVersion) {
+          throw createStoreError(
+            'INVALID_ARGUMENT',
+            `Expected result.version ${nextVersion} for workflow "${id}", got ${result.version}.`,
+            { details: { workflowId: id, expectedVersion: nextVersion, version: result.version } },
+          );
+        }
+        version = result.version;
       }
-      if (result.version !== nextVersion) {
-        throw createStoreError(
-          'INVALID_ARGUMENT',
-          `Expected result.version ${nextVersion} for workflow "${id}", got ${result.version}.`,
-          { details: { workflowId: id, expectedVersion: nextVersion, version: result.version } },
-        );
-      }
-      version = result.version;
-    }
 
-    const stored = {
-      ...result,
-      schemaVersion: STORE_SCHEMA_VERSION,
-      workflowId: id,
-      version,
-      createdAt: new Date().toISOString(),
-    };
-    const json = serializeJson(stored, 'result');
-    const filePath = path.join(dir, `result-${version}.json`);
-    writeExclusiveFile(
-      filePath,
-      json,
-      'IMMUTABLE_FILE_EXISTS',
-      `Result version ${version} already exists for workflow "${id}".`,
-    );
-    return JSON.parse(json);
+      const stored = {
+        ...result,
+        schemaVersion: STORE_SCHEMA_VERSION,
+        workflowId: id,
+        version,
+        createdAt: new Date().toISOString(),
+      };
+      const json = serializeJson(stored, 'result');
+      const filePath = path.join(dir, `result-${version}.json`);
+      writeExclusiveFile(
+        filePath,
+        json,
+        'IMMUTABLE_FILE_EXISTS',
+        `Result version ${version} already exists for workflow "${id}".`,
+      );
+      return JSON.parse(json);
+    });
   }
 
   function readResult(id, version) {
@@ -449,8 +521,10 @@ export function createStore(root) {
     return { requests: records, tailCorrupt };
   }
 
-  function appendControlReceipt(id, receipt) {
-    return appendAuxiliaryRecord(id, CONTROL_RECEIPTS_FILE, CONTROL_RECEIPTS_FILE, receipt);
+  function appendControlReceipt(id, receipt, options) {
+    return withOwnershipCheck(id, options, () =>
+      appendAuxiliaryRecord(id, CONTROL_RECEIPTS_FILE, CONTROL_RECEIPTS_FILE, receipt),
+    );
   }
 
   function readControlReceipts(id) {

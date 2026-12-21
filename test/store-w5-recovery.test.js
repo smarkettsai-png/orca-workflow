@@ -134,24 +134,24 @@ test('receipt quarantine preserves raw tail bytes and refuses middle corruption'
   const store = createStore(temp.home);
   const id = newWorkflowId();
   initMinimal(store, id);
-  store.acquireOwnership(id, { owner: 'test', pid: process.pid });
+  const ownership = store.acquireOwnership(id, { owner: 'test', pid: process.pid });
   const dir = path.join(temp.home, 'workflows', id);
   const receiptPath = path.join(dir, 'control-receipts.jsonl');
   const valid = Buffer.from('{"seq":1,"requestId":"req_first"}\r\n');
   const tail = Buffer.concat([Buffer.from('{"reason":"'), Buffer.from([0xe5, 0xa4])]);
   fs.writeFileSync(receiptPath, Buffer.concat([valid, tail]));
 
-  const { file, bytes, validRecords } = store.quarantineControlReceiptsTail(id);
+  const { file, bytes, validRecords } = store.quarantineControlReceiptsTail(id, { ownership });
   assert.equal(bytes, tail.length);
   assert.equal(validRecords, 1);
   assert.deepEqual(fs.readFileSync(file), tail);
   assert.deepEqual(fs.readFileSync(receiptPath), valid);
-  assert.equal(store.appendControlReceipt(id, { requestId: 'req_next' }).seq, 2);
-  assert.equal(store.quarantineControlReceiptsTail(id).quarantined, false);
+  assert.equal(store.appendControlReceipt(id, { requestId: 'req_next' }, { ownership }).seq, 2);
+  assert.equal(store.quarantineControlReceiptsTail(id, { ownership }).quarantined, false);
 
   const middle = Buffer.concat([valid, Buffer.from('{bad}\n{"seq":2}\n')]);
   fs.writeFileSync(receiptPath, middle);
-  assert.throws(() => store.quarantineControlReceiptsTail(id), { code: 'CORRUPT_JOURNAL' });
+  assert.throws(() => store.quarantineControlReceiptsTail(id, { ownership }), { code: 'CORRUPT_JOURNAL' });
   assert.deepEqual(fs.readFileSync(receiptPath), middle);
   assert.deepEqual(fs.readdirSync(dir).filter((entry) => entry.startsWith('control-receipts.corrupt-')), [path.basename(file)]);
 });

@@ -291,10 +291,14 @@ export async function submitWorkflow({
   }
 
   const coordinatorTerminal = created.handle;
-  store.appendEvent(id, {
-    type: 'coordinator_terminal_created',
-    payload: { coordinatorTerminal },
-  });
+  try {
+    store.appendEvent(id, {
+      type: 'coordinator_terminal_created',
+      payload: { coordinatorTerminal },
+    });
+  } catch (error) {
+    if (error.code !== 'OWNERSHIP_MISMATCH') throw error;
+  }
 
   const deadline = Date.now() + Math.max(0, readyTimeoutMs);
   while (true) {

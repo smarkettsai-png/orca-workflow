@@ -947,8 +947,8 @@ test('inspect keep-open does not overwrite a snapshot settled while Orca was pen
   while (!called() && Date.now() < deadline) await delay(15);
   assert.equal(called(), true);
   const protectedWhilePending = store.isWindowKeptOpen?.(workflowId, windowStep.terminal);
-  store.appendEvent(workflowId, { type: 'completed', payload: null });
-  store.writeSnapshot(workflowId, { ...windowRun, status: 'succeeded', steps: { scan: windowStep, build: { status: 'accepted', attempt: 1 } } });
+  store.appendEvent(workflowId, { type: 'completed', payload: null }, { ownership: owner });
+  store.writeSnapshot(workflowId, { ...windowRun, status: 'succeeded', steps: { scan: windowStep, build: { status: 'accepted', attempt: 1 } } }, { ownership: owner });
   const settled = store.readSnapshot(workflowId);
   store.releaseOwnership(workflowId, owner);
   fs.writeFileSync(gate, 'settled');
