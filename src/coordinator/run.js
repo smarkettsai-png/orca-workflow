@@ -292,9 +292,17 @@ export async function runCoordinator({
 
     function readUnhandledRequests() {
       const { requests } = store.readControlRequests(workflowId);
-      return requests.filter(
+      const unhandled = requests.filter(
         (req) => typeof req.requestId === 'string' && !handledRequestIds.has(req.requestId),
       );
+      const seen = new Set();
+      return unhandled.filter((req) => {
+        if (seen.has(req.requestId)) {
+          return false;
+        }
+        seen.add(req.requestId);
+        return true;
+      });
     }
 
     function writeReceipt(req, outcome, reason = null) {
@@ -1039,7 +1047,12 @@ export async function runCoordinator({
     }
 
     function restoreControlReceipts(events) {
-      const requests = new Map(store.readControlRequests(workflowId).requests.map((req) => [req.requestId, req]));
+      const requests = new Map();
+      for (const req of store.readControlRequests(workflowId).requests) {
+        if (typeof req.requestId === 'string' && !requests.has(req.requestId)) {
+          requests.set(req.requestId, req);
+        }
+      }
       for (const ev of events) {
         const [action, outcome] = JOURNALED_CONTROLS.get(ev.type) ?? [];
         const req = requests.get(ev.requestId);
@@ -1509,12 +1522,17 @@ export async function runCoordinator({
         return false;
       }
       const requestedMessageId = req.params?.messageId;
+      const missingMessageId =
+        typeof requestedMessageId !== 'string' || requestedMessageId.trim().length === 0;
       if (
-        requestedMessageId !== undefined &&
-        requestedMessageId !== null &&
+        missingMessageId ||
         requestedMessageId !== st.question.messageId
       ) {
-        writeReceipt(req, 'rejected', 'stale question');
+        writeReceipt(
+          req,
+          'rejected',
+          missingMessageId ? 'reply requires params.messageId' : 'stale question',
+        );
         return false;
       }
       const text = typeof req.params?.text === 'string' ? req.params.text : '';
@@ -1809,6 +1827,26 @@ export async function runCoordinator({
       const deferredLockSteps = new Set();
 
       while (true) {
+        if (paused) {
+          break;
+        }
+        const pendingControls = readUnhandledRequests();
+        if (pendingControls.some((req) => req.action === 'pause' || req.action === 'stop')) {
+          const stopReason =
+            dispatchToStepId.size === 0
+              ? 'Stopped before worker dispatch.'
+              : 'Stopped by user request.';
+          const midControl = await handleControlRequests(stopReason);
+          if (midControl.changed) {
+            changed = true;
+          }
+          if (midControl.settled !== null) {
+            return { settled: midControl.settled, changed: true };
+          }
+          if (paused) {
+            break;
+          }
+        }
         const state = dispatchableSchedulerState();
         for (const id of deferredLockSteps) {
           if (state.steps[id]?.status === 'pending') {
