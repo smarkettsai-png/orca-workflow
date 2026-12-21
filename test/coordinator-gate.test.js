@@ -607,3 +607,71 @@ test('coordinator skips compact and repair dispatch if takeover runs a step whos
     temp.cleanup();
   }
 });
+
+test('takeover accepts a recorded gate pass exactly once without rerunning the gate', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const command = nodeCommand("require('node:fs').appendFileSync('gate.marker', 'ran'); process.stdout.write('passed')");
+  const stepId = 'scan';
+  const runId = 'run_gate_replay';
+  const attempt = 1;
+  const taskId = 'task_gate_replay';
+  const dispatchId = 'ctx_gate_replay';
+  const terminal = 'term_worker_gate';
+  const current = { runId, stepId, attempt, taskId, dispatchId };
+  const done = {
+    ...doneMessage({ id: 'msg_gate_done', dispatchId, taskId }),
+    runId,
+    from: `dispatch:${dispatchId}`,
+    to: 'term_old',
+  };
+  const stale = { ...done, id: 'msg_gate_stale', payload: { ...done.payload, attempt: 0 } };
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [done, stale] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+
+  try {
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+      id: stepId, agent: 'antigravity', task: 'Scan the workspace.', access: 'read', accept: 'report', gate: { command },
+    }]);
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    store.appendEvent(workflowId, { type: 'dispatch_intent', runId, stepId, attempt, payload: { specFile: 'old-spec.md' } });
+    store.appendEvent(workflowId, { type: 'dispatched', ...current, payload: { terminal } });
+    store.writeSnapshot(workflowId, {
+      status: 'running', runId, coordinatorTerminal: 'term_old',
+      steps: { [stepId]: { status: 'running', attempt, taskId, dispatchId, terminal, window: 'open' } },
+    });
+    store.appendEvent(workflowId, { type: 'message', ...current, messageId: done.id, payload: done });
+    const gate = await runGate({ command }, workspace);
+    assert.equal(gate.passed, true);
+    store.appendEvent(workflowId, {
+      type: 'gate_passed', ...current, messageId: done.id,
+      payload: { command, passed: true, exitCode: gate.exitCode, stdout: gate.stdout, stderr: gate.stderr, timedOut: false, error: null },
+    });
+
+    const options = { workflowId, home: temp.home, env: fake.env, takeover: true };
+    const out = await runCoordinator(options);
+    assert.equal(out.status, 'succeeded');
+    const step = out.result.steps[stepId];
+    assert.equal(step.status, 'accepted');
+    assert.equal(step.attempt, attempt);
+    assert.equal(step.summary, 'Done');
+    assert.deepEqual(step.evidence, ['test']);
+    assert.equal(step.gate.stdout, 'passed');
+    assert.deepEqual((await runCoordinator(options)).result, out.result);
+    assert.equal(fs.readFileSync(path.join(workspace, 'gate.marker'), 'utf8'), 'ran');
+    const { events } = store.readEvents(workflowId);
+    for (const type of ['message', 'gate_passed', 'step_accepted']) {
+      assert.deepEqual(events.filter((event) => event.type === type).map((event) => event.messageId), [done.id]);
+    }
+    assert.equal(events.filter((event) => event.type === 'settled').length, 1);
+    assert.deepEqual(fake.readCalls().map((call) => call.argv.slice(0, 2)), [
+      ['orchestration', 'run-use'], ['orchestration', 'run-current'], ['orchestration', 'inbox'],
+    ]);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

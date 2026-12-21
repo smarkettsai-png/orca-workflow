@@ -257,6 +257,7 @@ export async function runCoordinator({
     let awaitControlDeadline = null;
     let orca = null;
     const recordedMessages = new Map();
+    const recordedGatePasses = new Map();
     const formerRecipients = new Set();
     const appliedMessageIds = new Set();
     const handledRequestIds = new Set();
@@ -2095,7 +2096,12 @@ export async function runCoordinator({
           st.question = null;
           st.stalled = false;
 
-          if (validation.verdict === 'passed' && step.gate) {
+          const gatePass = recordedGatePasses.get(message.id);
+          const hasMatchingGatePass = gatePass && gatePass.runId === runId && gatePass.stepId === step.id &&
+            gatePass.attempt === st.attempt && gatePass.taskId === st.taskId && gatePass.dispatchId === st.dispatchId;
+          if (validation.verdict === 'passed' && step.gate && hasMatchingGatePass) {
+            st.gate = structuredClone(gatePass.payload);
+          } else if (validation.verdict === 'passed' && step.gate) {
             let gateResult;
             try {
               resolveGateCommand(step.gate.command);
@@ -2945,6 +2951,10 @@ export async function runCoordinator({
             ev.dispatchId === ev.payload.payload?.dispatchId &&
             (ev.taskId === undefined || ev.taskId === ev.payload.payload?.taskId)) {
           recordedMessages.set(ev.messageId, ev.payload);
+        } else if (ev.type === 'gate_passed') {
+          if (ev.runId === runId && ev.payload?.passed === true && recordedMessages.get(ev.messageId)?.type === 'worker_done') {
+            recordedGatePasses.set(ev.messageId, ev);
+          }
         } else if (ev.messageId) {
           appliedMessageIds.add(ev.messageId);
         }
