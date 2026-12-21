@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runCoordinator } from '../src/coordinator/index.js';
+import { canReleaseAcceptedSettledRetainedWorker } from '../src/coordinator/window.js';
 import { validatePlan } from '../src/plan/index.js';
 import { runGate } from '../src/gate/runner.js';
 import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
@@ -1446,5 +1447,450 @@ test('real nested live settled retained path blocks snapshot-only, follow-up, ma
   } finally {
     failFake.cleanup();
     tempFail.cleanup();
+  }
+});
+
+function realSettledLiveRetainedFollowUpShow({
+  dispatchId = 'ctx_599f15ea7522',
+  taskId = 'task_ecd958d275b6',
+  runId = 'run_52d2e332b3c2',
+  terminal = 'term_9db82f8e-b92d-401f-b91e-0e57d00fc42e',
+  workspace = 'ws::current',
+  followUpOf = 'ctx_f73186f2d8f7',
+  originDispatchId = 'ctx_f73186f2d8f7',
+  priorOwnerDispatchIds = ['ctx_f73186f2d8f7'],
+  runtimeEpoch = '824888d1-2d92-4687-84ca-8380595a60ee',
+  ptyId = 'ws::current@@3a5be8b1',
+  incarnationId = '594d2e0b-ad9f-4518-bb2c-5ae78e7034d0',
+  resourceId = 'wtr_0f249d6e034b',
+} = {}) {
+  const incarnation = `${ptyId}:${incarnationId}`;
+  return {
+    dispatch: {
+      id: dispatchId,
+      runId,
+      taskId,
+      task_id: taskId,
+      assigneeHandle: terminal,
+      processIncarnation: incarnation,
+      capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+      retryOfDispatchId: null,
+      creatorDispatchId: null,
+      followUpOf,
+      status: 'completed',
+      completedAt: '2026-12-21T15:00:41.026Z',
+    },
+    worker: {
+      dispatchId,
+      runtimeEpoch,
+      state: 'succeeded',
+      stage: 'settled',
+      worktreeId: workspace,
+      agentTerminalHandle: terminal,
+      effects: [
+        { kind: 'worktree', action: 'reused', id: workspace },
+        { kind: 'setup', action: 'not_applicable', state: 'not_applicable' },
+        { kind: 'terminal', role: 'agent', action: 'reused', id: terminal },
+        { kind: 'dispatch_input', role: 'agent', id: terminal, state: 'accepted' },
+      ],
+      residualResources: [],
+      startOptions: {
+        resolvedWorktreeId: workspace,
+        terminal,
+      },
+    },
+    projection: {
+      id: dispatchId,
+      dispatchId,
+      taskId,
+      runId,
+      stage: {
+        worker: 'succeeded',
+        dispatch: 'completed',
+        detail: 'settled',
+        activity: 'done',
+      },
+      outcome: 'succeeded',
+      liveness: {
+        verdict: 'live',
+        observedAt: 1797865244882,
+        source: 'agent_status',
+      },
+      resource: {
+        state: 'owned',
+        id: resourceId,
+        ownerDispatchId: dispatchId,
+        releaseState: 'retained',
+        terminalState: 'retained',
+      },
+      nextAction: { kind: 'none', argv: [] },
+      attention: {
+        categories: ['root_completion'],
+        requiresAction: false,
+      },
+    },
+    handedOnTo: null,
+    terminalResource: {
+      id: resourceId,
+      ownershipState: 'owned',
+      releaseState: 'retained',
+      retainedReason: 'user_requested',
+      terminalHandle: terminal,
+      worktreeId: workspace,
+      endpointId: runtimeEpoch,
+      endpointIncarnation: incarnation,
+      originDispatchId,
+      ownerDispatchId: dispatchId,
+      priorOwnerDispatchIds,
+      releaseRequestedAt: null,
+      releaseCompletedAt: null,
+      releaseError: null,
+      recoveryAttemptCount: 0,
+      lastRecoveryAt: null,
+      autoReleaseAt: null,
+    },
+    terminal: {
+      handle: terminal,
+      ptyId,
+      incarnationId,
+      orphaned: false,
+      worktreeId: workspace,
+      connected: true,
+      writable: true,
+      agentWait: null,
+    },
+    observation: {
+      status: 'live',
+      exactWorker: true,
+      agentWait: null,
+    },
+    autoReleaseAt: null,
+    coordinatedFrom: null,
+  };
+}
+
+test('successful gated AGY acceptance releases real nested live settled retained follow-up worker matching automatic journal chain', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const writeLocks = createWriteLockManager(temp.home);
+  const runId = 'run_52d2e332b3c2';
+  const prevDispatchId = 'ctx_f73186f2d8f7';
+  const prevTaskId = 'task_9ad10827da33';
+  const dispatchId = 'ctx_599f15ea7522';
+  const taskId = 'task_ecd958d275b6';
+  const terminal = 'term_9db82f8e-b92d-401f-b91e-0e57d00fc42e';
+  const target = path.join(workspace, 'repair.txt');
+  const gateScript = `const fs = require('node:fs'); if (!fs.existsSync(${JSON.stringify(target)})) { fs.writeFileSync(${JSON.stringify(target)}, 'draft\\n'); process.exit(1); } process.exit(0);`;
+
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'repair',
+    agent: 'antigravity',
+    task: 'Two-phase repair.',
+    access: 'write',
+    paths: ['repair.txt'],
+    accept: 'report',
+    gate: { command: nodeCommand(gateScript) },
+  }]);
+
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    workerStartKeptOpenRule(runId, prevDispatchId, prevTaskId, terminal),
+    { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'msg_1', dispatchId: prevDispatchId, taskId: prevTaskId })] } }, exitCode: 0 },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    {
+      match: ['orchestration', 'send'],
+      stdout: {
+        ok: true,
+        result: {
+          delivery: 'follow_up',
+          followUpOf: prevDispatchId,
+          dispatchId,
+          taskId,
+          runId,
+          state: 'ready',
+          terminal,
+          workspace: 'ws::current',
+        },
+      },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'check'],
+      once: true,
+      stdout: {
+        ok: true,
+        result: {
+          messages: [{ ...doneMessage({ id: 'msg_2', dispatchId, taskId }), from_handle: terminal }],
+        },
+      },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'worker-show'],
+      matchContains: [dispatchId, '--full'],
+      stdout: { ok: true, result: realSettledLiveRetainedFollowUpShow({ dispatchId, taskId, runId, terminal, followUpOf: prevDispatchId, originDispatchId: prevDispatchId, priorOwnerDispatchIds: [prevDispatchId] }) },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'worker-release'],
+      matchContains: [dispatchId],
+      stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } },
+      exitCode: 0,
+    },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_followup_release' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.repair.status, 'accepted');
+    assert.equal(out.result.steps.repair.attempt, 2);
+    assert.equal(out.result.steps.repair.dispatchId, dispatchId);
+    assert.equal(out.result.steps.repair.window, 'released');
+    assert.equal(store.readSnapshot(workflowId).steps.repair.window, 'released');
+    assert.deepEqual(out.result.pendingCleanup, []);
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    const { events } = store.readEvents(workflowId);
+    assert.deepEqual(events.filter((e) => e.type === 'worker_released').map((e) => e.dispatchId), [dispatchId]);
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 0);
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release').length, 1);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('takeover cleans real nested live settled retained follow-up worker once and stays idempotent', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const runId = 'run_followup_takeover';
+  const prevDispatchId = 'ctx_prev_1';
+  const prevTaskId = 'task_prev_1';
+  const dispatchId = 'ctx_follow_2';
+  const taskId = 'task_follow_2';
+  const terminal = 'term_follow_same';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'repair',
+    agent: 'antigravity',
+    task: 'Two-phase repair.',
+    access: 'write',
+    paths: ['repair.txt'],
+    accept: 'report',
+    gate: { command: nodeCommand('process.exit(0)') },
+  }]);
+
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+  store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: prevTaskId, dispatchId: prevDispatchId, agent: 'antigravity', payload: { dispatchId: prevDispatchId, taskId: prevTaskId, terminal, keptOpen: true } });
+  store.appendEvent(workflowId, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId, dispatchId, payload: { mode: 'follow_up', previousDispatchId: prevDispatchId, previousTaskId: prevTaskId, terminal, keptOpen: false } });
+  store.appendEvent(workflowId, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId, dispatchId, payload: { verdict: 'passed' } });
+  store.writeSnapshot(workflowId, {
+    status: 'running',
+    runId,
+    coordinatorTerminal: 'term_old',
+    steps: {
+      repair: { status: 'accepted', attempt: 2, taskId, dispatchId, terminal, window: 'retained', verdict: 'passed', summary: 'Fixed', evidence: ['ok'], checks: [], attempts: [{ attempt: 1, dispatchId: prevDispatchId, status: 'failed', reason: 'gate failed' }], gateFixes: 1 },
+    },
+  });
+
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: realSettledLiveRetainedFollowUpShow({ dispatchId, taskId, runId, terminal, followUpOf: prevDispatchId, originDispatchId: prevDispatchId, priorOwnerDispatchIds: [prevDispatchId] }) }, exitCode: 0 },
+    { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.repair.window, 'released');
+    assert.deepEqual(out.result.pendingCleanup, []);
+    const second = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+    assert.deepEqual(second.result, out.result);
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release').length, 1);
+    assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 0);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('canReleaseAcceptedSettledRetainedWorker rejects mismatched follow-up chain proofs', () => {
+  const baseProof = () => ({
+    observationStatus: 'live',
+    exactWorker: true,
+    agentWait: null,
+    dispatchStatus: 'completed',
+    completedAt: '2026-12-21T15:00:41.026Z',
+    capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+    workerState: 'succeeded',
+    workerStage: 'settled',
+    projectionStage: { worker: 'succeeded', dispatch: 'completed', detail: 'settled', activity: 'done' },
+    outcome: 'succeeded',
+    nextActionKind: 'none',
+    requiresAction: false,
+    ownershipState: 'owned',
+    ownerDispatchId: 'ctx_2',
+    releaseState: 'retained',
+    retainedReason: 'user_requested',
+    followUpOf: 'ctx_1',
+    handedOnTo: null,
+    originDispatchId: 'ctx_1',
+    priorOwnerDispatchIds: ['ctx_1'],
+  });
+  const baseInfo = () => ({
+    dispatchId: 'ctx_2',
+    taskId: 'task_2',
+    runId: 'run_1',
+    terminal: 'term_1',
+    state: 'succeeded',
+    liveness: 'live',
+    terminalState: 'retained',
+    observation: { exactWorker: true },
+    settledRetained: baseProof(),
+  });
+  const expected = {
+    originDispatchId: 'ctx_1',
+    followUpOf: 'ctx_1',
+    priorOwnerDispatchIds: ['ctx_1'],
+    terminal: 'term_1',
+  };
+  assert.equal(canReleaseAcceptedSettledRetainedWorker(baseInfo(), { expectedFollowUpChain: expected }), true);
+  assert.equal(canReleaseAcceptedSettledRetainedWorker(baseInfo()), false, 'follow-up proof rejected when no chain expected');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), followUpOf: undefined, handedOnTo: undefined, originDispatchId: undefined, priorOwnerDispatchIds: undefined } }, { expectedFollowUpChain: expected }), false, 'non-follow-up proof rejected when chain expected');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), followUpOf: 'ctx_other' } }, { expectedFollowUpChain: expected }), false, 'followUpOf mismatch');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), originDispatchId: 'ctx_other' } }, { expectedFollowUpChain: expected }), false, 'originDispatchId mismatch');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), priorOwnerDispatchIds: ['ctx_other', 'ctx_1'] } }, { expectedFollowUpChain: expected }), false, 'extra prior owner');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), handedOnTo: 'ctx_3' } }, { expectedFollowUpChain: expected }), false, 'handedOnTo set');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), terminal: 'term_other' }, { expectedFollowUpChain: expected }), false, 'terminal mismatch');
+  assert.equal(canReleaseAcceptedSettledRetainedWorker({ ...baseInfo(), settledRetained: { ...baseProof(), ownerDispatchId: 'ctx_1' } }, { expectedFollowUpChain: expected }), false, 'ownerDispatchId mismatch');
+});
+
+test('follow-up live settled retained journal guards fail closed for invalid chains, manual keep, and missing acceptance', async () => {
+  const cases = [
+    {
+      name: 'prev_task_mismatch',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_wrong', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'attempt_gap',
+      attempt: 3,
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 3, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 3, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'terminal_mismatch_in_journal',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_other', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'root_not_kept_open',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'missing_step_accepted',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'duplicate_follow_up_event',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: true,
+    },
+    {
+      name: 'manual_window_kept_open_on_root',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'window_kept_open', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', payload: { window: 'retained' } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+      },
+      expectPending: false,
+    },
+    {
+      name: 'cli_keep_open_on_terminal',
+      setup: (store, wf, runId) => {
+        store.appendEvent(wf, { type: 'dispatched', runId, stepId: 'repair', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', keptOpen: true } });
+        store.appendEvent(wf, { type: 'gate_fix_dispatched', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_1', previousTaskId: 'task_1', terminal: 'term_1', keptOpen: false } });
+        store.appendEvent(wf, { type: 'step_accepted', runId, stepId: 'repair', attempt: 2, taskId: 'task_2', dispatchId: 'ctx_2', payload: { verdict: 'passed' } });
+        store.keepWindowOpen(wf, 'term_1');
+      },
+      expectPending: false,
+    },
+  ];
+
+  for (const scenario of cases) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = `run_guard_${scenario.name}`;
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+      id: 'repair',
+      agent: 'antigravity',
+      task: 'Two-phase repair.',
+      access: 'write',
+      paths: ['repair.txt'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    }]);
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    scenario.setup(store, workflowId, runId);
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      runId,
+      coordinatorTerminal: 'term_old',
+      steps: {
+        repair: { status: 'accepted', attempt: scenario.attempt ?? 2, taskId: 'task_2', dispatchId: 'ctx_2', terminal: 'term_1', window: 'retained', verdict: 'passed', summary: 'Fixed', evidence: ['ok'], checks: [], attempts: [], gateFixes: 1 },
+      },
+    });
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_2', '--full'], stdout: { ok: true, result: realSettledLiveRetainedFollowUpShow({ dispatchId: 'ctx_2', taskId: 'task_2', runId, terminal: 'term_1', followUpOf: 'ctx_1', originDispatchId: 'ctx_1', priorOwnerDispatchIds: ['ctx_1'] }) }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+    try {
+      const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+      assert.equal(out.status, 'succeeded', scenario.name);
+      assert.equal(out.result.steps.repair.window, 'retained', scenario.name);
+      assert.deepEqual(
+        out.result.pendingCleanup.map((e) => e.dispatchId),
+        scenario.expectPending ? ['ctx_2'] : [],
+        scenario.name,
+      );
+      const calls = fake.readCalls();
+      assert.equal(calls.some((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release'), false, scenario.name);
+      assert.equal(calls.some((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop'), false, scenario.name);
+    } finally {
+      fake.cleanup();
+      temp.cleanup();
+    }
   }
 });

@@ -154,6 +154,7 @@ function createEmptyStepState() {
     gateFixes: 0,
     retryOfDispatchId: null,
     retryOfTaskId: null,
+    retryMode: null,
   };
 }
 
@@ -281,6 +282,8 @@ export async function runCoordinator({
     let orca = null;
     const recordedMessages = new Map();
     const recordedGatePasses = new Map();
+    const recordedGateFailures = new Map();
+    const dispatchTerminals = new Map();
     const formerRecipients = new Set();
     const appliedMessageIds = new Set();
     const handledRequestIds = new Set();
@@ -414,6 +417,9 @@ export async function runCoordinator({
       st.dispatchId = started.dispatchId;
       st.taskId = started.taskId;
       st.terminal = started.terminal ?? null;
+      if (st.terminal) {
+        dispatchTerminals.set(st.dispatchId, st.terminal);
+      }
       st.status = 'running';
       st.reason = null;
       st.reasons = [];
@@ -515,6 +521,9 @@ export async function runCoordinator({
       const autoKeptOpenDispatches = new Set();
       const autoKeptOpenAttempts = new Map();
       const followUpDispatches = new Set();
+      const dispatchRecords = new Map();
+      const attemptDispatches = new Map();
+      const acceptedEvents = new Map();
       const userKeptDispatches = new Set();
       const userKeptTerminals = new Set();
       const dispatchTerminals = new Map();
@@ -522,6 +531,13 @@ export async function runCoordinator({
       let stepUserKept = false;
       for (const ev of events) {
         const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+        const payloadDispatch = ev.payload?.dispatchId ?? null;
+        const evTaskId = ev.taskId ?? ev.payload?.taskId ?? null;
+        const payloadTaskId = ev.payload?.taskId ?? null;
+        const evAttempt = typeof ev.attempt === 'number' && Number.isInteger(ev.attempt) && ev.attempt > 0
+          ? ev.attempt
+          : null;
+        const evRunId = typeof ev.runId === 'string' && ev.runId.length > 0 ? ev.runId : null;
         const evTerminal = normalizeHandle(ev.payload?.terminal);
         const matchesRun = expectedRunId !== null && ev.runId === expectedRunId;
         if (ev.stepId === stepId && evDispatch && evTerminal) {
@@ -539,6 +555,50 @@ export async function runCoordinator({
         }
         if (ev.stepId !== stepId) {
           continue;
+        }
+        if ((ev.type === 'dispatched' || ev.type === 'gate_fix_dispatched') && evDispatch) {
+          const aliasConflict =
+            (ev.dispatchId !== undefined && payloadDispatch !== null && ev.dispatchId !== payloadDispatch) ||
+            (ev.taskId !== undefined && payloadTaskId !== null && ev.taskId !== payloadTaskId);
+          const existing = dispatchRecords.get(evDispatch);
+          if (existing) {
+            existing.conflict = true;
+          } else {
+            dispatchRecords.set(evDispatch, {
+              type: ev.type,
+              runId: evRunId,
+              attempt: evAttempt,
+              taskId: evTaskId,
+              dispatchId: evDispatch,
+              terminal: evTerminal,
+              keptOpen: ev.payload?.keptOpen === true,
+              mode: ev.payload?.mode ?? null,
+              previousDispatchId: normalizeHandle(ev.payload?.previousDispatchId),
+              previousTaskId: normalizeHandle(ev.payload?.previousTaskId),
+              conflict: aliasConflict,
+            });
+          }
+          if (matchesRun && evAttempt !== null) {
+            let ids = attemptDispatches.get(evAttempt);
+            if (!ids) {
+              ids = new Set();
+              attemptDispatches.set(evAttempt, ids);
+            }
+            ids.add(evDispatch);
+          }
+        } else if (ev.type === 'step_accepted' && evDispatch) {
+          const existingAccepted = acceptedEvents.get(evDispatch);
+          if (existingAccepted) {
+            existingAccepted.conflict = true;
+          } else {
+            acceptedEvents.set(evDispatch, {
+              runId: evRunId,
+              attempt: evAttempt,
+              taskId: evTaskId,
+              dispatchId: evDispatch,
+              conflict: false,
+            });
+          }
         }
         if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
           retainedDispatches.add(evDispatch);
@@ -596,12 +656,86 @@ export async function runCoordinator({
         autoKeptOpenDispatches,
         autoKeptOpenAttempts,
         followUpDispatches,
+        dispatchRecords,
+        attemptDispatches,
+        acceptedEvents,
         userKeptDispatches,
         userKeptTerminals,
         dispatchTerminals,
         releasedWindows,
         stepUserKept,
       };
+    }
+
+    function resolveAcceptedFollowUpChain(retention, st, expectedRunId) {
+      const dispatchId = normalizeHandle(st?.dispatchId);
+      const taskId = normalizeHandle(st?.taskId);
+      const terminal = normalizeHandle(st?.terminal);
+      if (
+        typeof expectedRunId !== 'string' || expectedRunId.length === 0 ||
+        !dispatchId || !taskId || !terminal ||
+        typeof st?.attempt !== 'number' || !Number.isInteger(st.attempt) || st.attempt < 2
+      ) {
+        return null;
+      }
+      const accepted = retention.acceptedEvents.get(dispatchId);
+      if (
+        !accepted || accepted.conflict ||
+        accepted.runId !== expectedRunId ||
+        accepted.attempt !== st.attempt ||
+        accepted.taskId !== taskId
+      ) {
+        return null;
+      }
+      const visited = new Set();
+      const reversePriorOwners = [];
+      let expectedDispatchId = dispatchId;
+      let expectedTaskId = taskId;
+      let expectedAttempt = st.attempt;
+      while (true) {
+        if (visited.has(expectedDispatchId)) {
+          return null;
+        }
+        visited.add(expectedDispatchId);
+        const record = retention.dispatchRecords.get(expectedDispatchId);
+        if (
+          !record || record.conflict ||
+          record.runId !== expectedRunId ||
+          record.attempt !== expectedAttempt ||
+          record.taskId !== expectedTaskId ||
+          record.terminal !== terminal ||
+          retention.attemptDispatches.get(record.attempt)?.size !== 1
+        ) {
+          return null;
+        }
+        if (record.type === 'gate_fix_dispatched' && record.mode === 'follow_up') {
+          if (
+            !record.previousDispatchId || !record.previousTaskId ||
+            record.previousDispatchId === record.dispatchId ||
+            record.attempt < 2
+          ) {
+            return null;
+          }
+          reversePriorOwners.push(record.previousDispatchId);
+          expectedDispatchId = record.previousDispatchId;
+          expectedTaskId = record.previousTaskId;
+          expectedAttempt = record.attempt - 1;
+          continue;
+        }
+        const isAutoKeptRoot =
+          (record.type === 'dispatched' && record.keptOpen === true) ||
+          (record.type === 'gate_fix_dispatched' && record.mode !== 'follow_up' && record.keptOpen === true);
+        if (!isAutoKeptRoot || reversePriorOwners.length === 0) {
+          return null;
+        }
+        const priorOwnerDispatchIds = reversePriorOwners.reverse();
+        return {
+          originDispatchId: priorOwnerDispatchIds[0],
+          followUpOf: priorOwnerDispatchIds[priorOwnerDispatchIds.length - 1],
+          priorOwnerDispatchIds,
+          terminal,
+        };
+      }
     }
 
     function isRetentionAllowed(step, retention, dispatchId, terminal) {
@@ -679,11 +813,19 @@ export async function runCoordinator({
             store.isWindowKeptOpen(workflowId, st.terminal)) {
           continue;
         }
-        const allowAcceptedSettledRetained =
-          retention.autoKeptOpenDispatches.has(st.dispatchId) &&
-          !retention.followUpDispatches.has(st.dispatchId) &&
-          retention.autoKeptOpenAttempts.get(st.dispatchId) === st.attempt;
-        const options = { allowReleaseRetained: true, allowAcceptedSettledRetained };
+        const isFollowUp = retention.followUpDispatches.has(st.dispatchId);
+        const expectedFollowUpChain = isFollowUp
+          ? resolveAcceptedFollowUpChain(retention, st, runId)
+          : null;
+        const allowAcceptedSettledRetained = isFollowUp
+          ? expectedFollowUpChain !== null
+          : retention.autoKeptOpenDispatches.has(st.dispatchId) &&
+            retention.autoKeptOpenAttempts.get(st.dispatchId) === st.attempt;
+        const options = {
+          allowReleaseRetained: true,
+          allowAcceptedSettledRetained,
+          ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),
+        };
         let proof = await proveWorkerEnded(orca, st, runId, options);
         for (const delay of [500, 1500, 3000]) {
           if (!allowAcceptedSettledRetained || proof.ended || proof.releasableRetained ||
@@ -919,6 +1061,7 @@ export async function runCoordinator({
           gateFixes: st.gateFixes,
           ...(st.retryOfDispatchId ? { retryOfDispatchId: st.retryOfDispatchId } : {}),
           ...(st.retryOfTaskId ? { retryOfTaskId: st.retryOfTaskId } : {}),
+          ...(st.retryMode ? { retryMode: st.retryMode } : {}),
         };
       }
       return {
@@ -1501,6 +1644,15 @@ export async function runCoordinator({
       const previousDispatchId = st.dispatchId ?? st.retryOfDispatchId;
       const previousTaskId = st.taskId ?? st.retryOfTaskId;
       const previousReason = st.reason ?? (st.reasons.length > 0 ? st.reasons.join('; ') : null);
+      const freshTask =
+        st.retryMode === 'fresh_task' ||
+        hasProvenCompletedGateFailure(
+          req.stepId,
+          previousAttempt,
+          previousDispatchId,
+          previousTaskId,
+          dispatchTerminals.get(previousDispatchId) ?? st.terminal,
+        );
 
       st.attempts.push({
         attempt: previousAttempt,
@@ -1513,8 +1665,9 @@ export async function runCoordinator({
         oldDispatchIds.add(previousDispatchId);
         dispatchToStepId.set(previousDispatchId, req.stepId);
       }
-      st.retryOfDispatchId = previousDispatchId;
-      st.retryOfTaskId = previousTaskId;
+      st.retryOfDispatchId = freshTask ? null : previousDispatchId;
+      st.retryOfTaskId = freshTask ? null : previousTaskId;
+      st.retryMode = freshTask ? 'fresh_task' : null;
       st.status = 'pending';
       st.dispatchId = null;
       st.taskId = null;
@@ -1550,6 +1703,7 @@ export async function runCoordinator({
           previousDispatchId,
           previousTaskId,
           previousReason,
+          ...(freshTask ? { retryMode: 'fresh_task' } : {}),
         },
       });
       writeReceipt(req, 'applied', null);
@@ -1639,6 +1793,60 @@ export async function runCoordinator({
       return null;
     }
 
+    function recordGateFailureEvidence(ev) {
+      if (ev?.type !== 'gate_failed' || ev.runId !== runId || ev.payload?.passed !== false) {
+        return;
+      }
+      if (typeof ev.stepId !== 'string' || typeof ev.dispatchId !== 'string' || !Number.isInteger(ev.attempt)) {
+        return;
+      }
+      recordedGateFailures.set(`${ev.stepId}:${ev.attempt}:${ev.dispatchId}`, ev);
+    }
+
+    function isCompletedReportMessage(step, message, expected) {
+      if (!message || message.type !== 'worker_done' || message.payload?.outcome !== 'succeeded') {
+        return false;
+      }
+      if (!matchesMessage(message, expected, 'journal', step.id)) {
+        return false;
+      }
+      const report = parseReport(message.body);
+      const validation = validateReport(
+        step,
+        { type: message.type, ...(message.payload ?? {}) },
+        report,
+        { dispatchId: expected.dispatchId },
+      );
+      return validation.verdict === 'passed' || validation.verdict === 'needs_review';
+    }
+
+    function hasProvenCompletedGateFailure(stepId, attempt, dispatchId, taskId, terminal = null) {
+      if (!stepId || !Number.isInteger(attempt) || !normalizeHandle(dispatchId) || !normalizeHandle(taskId)) {
+        return false;
+      }
+      const step = stepById.get(stepId);
+      if (!step) {
+        return false;
+      }
+      const gateEv = recordedGateFailures.get(`${stepId}:${attempt}:${dispatchId}`);
+      if (!gateEv || gateEv.runId !== runId || gateEv.payload?.passed !== false) {
+        return false;
+      }
+      if (gateEv.taskId !== undefined && gateEv.taskId !== taskId) {
+        return false;
+      }
+      const expected = { dispatchId, taskId, attempt, terminal };
+      if (gateEv.messageId) {
+        return isCompletedReportMessage(step, recordedMessages.get(gateEv.messageId), expected);
+      }
+      for (const message of recordedMessages.values()) {
+        if (isCompletedReportMessage(step, message, expected)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function formatGateFailure(commandLabel, gateResult) {
       return gateResult.error?.message
         ? `Node gate ${commandLabel} failed (${gateResult.error.message}).`
@@ -1696,7 +1904,7 @@ export async function runCoordinator({
         status: 'failed',
         evidence: `${gateEvidence} stdout=${gateRecord.stdout} stderr=${gateRecord.stderr}`,
       });
-      store.appendEvent(workflowId, {
+      const gateFailEvent = store.appendEvent(workflowId, {
         type: 'gate_failed',
         ...(runId !== null ? { runId } : {}),
         stepId,
@@ -1706,6 +1914,7 @@ export async function runCoordinator({
         ...eventFields,
         payload: gateRecord,
       });
+      recordGateFailureEvidence(gateFailEvent);
     }
 
     async function handleControlRequests(stopReason = 'Stopped by user request.') {
@@ -2171,6 +2380,23 @@ export async function runCoordinator({
           }
         }
 
+        const freshRetry =
+          st.retryMode === 'fresh_task' ||
+          Boolean(
+            st.retryOfDispatchId &&
+              hasProvenCompletedGateFailure(
+                stepId,
+                st.attempt,
+                st.retryOfDispatchId,
+                st.retryOfTaskId,
+                dispatchTerminals.get(st.retryOfDispatchId) ?? st.terminal,
+              ),
+          );
+        if (freshRetry) {
+          st.retryOfDispatchId = null;
+          st.retryOfTaskId = null;
+          st.retryMode = 'fresh_task';
+        }
         const nextAttempt = st.attempt + 1;
         let specPath = st.specFile;
         if (!st.retryOfDispatchId) {
@@ -2229,6 +2455,7 @@ export async function runCoordinator({
             specFile: specPath,
             ...(st.retryOfTaskId ? { taskId: st.retryOfTaskId } : {}),
             ...(retryOf ? { retryOf } : {}),
+            ...(freshRetry ? { retryMode: 'fresh_task' } : {}),
           },
         });
 
@@ -2257,6 +2484,7 @@ export async function runCoordinator({
             st.terminal = failed.terminal ?? null;
             st.retryOfDispatchId = null;
             st.retryOfTaskId = null;
+            st.retryMode = null;
             st.window = failed.window;
             st.reason = error.message;
             st.reasons = [error.message];
@@ -2300,11 +2528,15 @@ export async function runCoordinator({
         st.dispatchId = started.dispatchId;
         st.taskId = started.taskId;
         st.terminal = started.terminal ?? null;
+        if (st.terminal) {
+          dispatchTerminals.set(started.dispatchId, st.terminal);
+        }
         st.status = 'running';
         st.reason = null;
         st.reasons = [];
         st.retryOfDispatchId = null;
         st.retryOfTaskId = null;
+        st.retryMode = null;
         st.window = started.keptOpen === true ? 'retained' : 'open';
         st.lastActivityAt = new Date().toISOString();
         dispatchToStepId.set(started.dispatchId, step.id);
@@ -2327,6 +2559,7 @@ export async function runCoordinator({
             agent: started.agent ?? step.agent,
             keptOpen: started.keptOpen === true,
             ...(retryOf ? { retryOf } : {}),
+            ...(freshRetry ? { retryMode: 'fresh_task' } : {}),
           },
         });
         writeNonTerminalSnapshot(paused ? 'paused' : 'running');
@@ -2624,7 +2857,7 @@ export async function runCoordinator({
                 status: 'failed',
                 evidence: `${gateEvidence} stdout=${gateResult.stdout ?? ''} stderr=${gateResult.stderr ?? ''}`,
               });
-              store.appendEvent(workflowId, {
+              const gateFailEvent = store.appendEvent(workflowId, {
                 type: 'gate_failed',
                 runId,
                 stepId: step.id,
@@ -2634,6 +2867,7 @@ export async function runCoordinator({
                 messageId: message.id,
                 payload: gateRecord,
               });
+              recordGateFailureEvidence(gateFailEvent);
               if (!gateResult.timedOut && !isNonRepairableGateError(gateResult.error)) {
                 try {
                   if (await dispatchGateFix(step, st, gateResult)) {
@@ -2875,6 +3109,7 @@ export async function runCoordinator({
           time: ev.time ?? null,
           taskId: ev.taskId ?? ev.payload?.taskId ?? st.retryOfTaskId ?? null,
           retryOf: ev.payload?.retryOf ?? st.retryOfDispatchId ?? null,
+          retryMode: ev.payload?.retryMode ?? st.retryMode ?? null,
         });
         return;
       }
@@ -2883,10 +3118,14 @@ export async function runCoordinator({
         pendingIntents.delete(intentKey);
         st.retryOfDispatchId = null;
         st.retryOfTaskId = null;
+        st.retryMode = null;
         st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
         st.dispatchId = ev.dispatchId ?? ev.payload?.dispatchId ?? st.dispatchId;
         st.taskId = ev.taskId ?? ev.payload?.taskId ?? st.taskId;
         st.terminal = ev.payload?.terminal ?? st.terminal;
+        if (st.dispatchId && ev.payload?.terminal) {
+          dispatchTerminals.set(st.dispatchId, ev.payload.terminal);
+        }
         st.status = 'running';
         st.lastActivityAt = ev.time ?? st.lastActivityAt;
         st.window = ev.payload?.keptOpen === true ? 'retained' : 'open';
@@ -2898,6 +3137,9 @@ export async function runCoordinator({
 
       if (ev.type === 'gate_passed' || ev.type === 'gate_failed') {
         st.gate = ev.payload && typeof ev.payload === 'object' ? structuredClone(ev.payload) : null;
+        if (ev.type === 'gate_failed') {
+          recordGateFailureEvidence(ev);
+        }
         return;
       }
 
@@ -2911,6 +3153,9 @@ export async function runCoordinator({
         st.dispatchId = ev.dispatchId ?? st.dispatchId;
         st.taskId = ev.taskId ?? st.taskId;
         st.terminal = ev.payload?.terminal ?? st.terminal;
+        if (st.dispatchId && ev.payload?.terminal) {
+          dispatchTerminals.set(st.dispatchId, ev.payload.terminal);
+        }
         st.status = 'running';
         st.lastActivityAt = ev.time ?? st.lastActivityAt;
         st.window = ev.payload?.keptOpen === true || (ev.payload?.mode === 'follow_up' && st.window === 'retained')
@@ -2932,6 +3177,7 @@ export async function runCoordinator({
           st.taskId = ev.taskId;
           st.retryOfDispatchId = null;
           st.retryOfTaskId = null;
+          st.retryMode = null;
           st.terminal = ev.payload.terminal;
           st.window = ev.payload.window;
           st.endedAt = ev.time;
@@ -3048,9 +3294,15 @@ export async function runCoordinator({
       }
 
       if (ev.type === 'step_retried') {
+        const prevAttempt = ev.payload?.previousAttempt ?? ev.attempt ?? st.attempt;
         const prevDispatch = ev.payload?.previousDispatchId ?? ev.dispatchId ?? null;
+        const prevTask = ev.payload?.previousTaskId ?? ev.taskId ?? st.taskId;
+        const prevTerminal = dispatchTerminals.get(prevDispatch) ?? st.terminal;
+        const freshTask =
+          ev.payload?.retryMode === 'fresh_task' ||
+          hasProvenCompletedGateFailure(stepId, prevAttempt, prevDispatch, prevTask, prevTerminal);
         st.attempts.push({
-          attempt: ev.payload?.previousAttempt ?? st.attempt,
+          attempt: prevAttempt,
           dispatchId: prevDispatch,
           status: 'failed',
           reason: ev.payload?.previousReason ?? st.reason,
@@ -3059,9 +3311,10 @@ export async function runCoordinator({
           oldDispatchIds.add(prevDispatch);
           dispatchToStepId.set(prevDispatch, stepId);
         }
-        st.attempt = ev.payload?.previousAttempt ?? ev.attempt ?? st.attempt;
-        st.retryOfDispatchId = prevDispatch;
-        st.retryOfTaskId = ev.payload?.previousTaskId ?? ev.taskId ?? st.taskId;
+        st.attempt = prevAttempt;
+        st.retryOfDispatchId = freshTask ? null : prevDispatch;
+        st.retryOfTaskId = freshTask ? null : prevTask;
+        st.retryMode = freshTask ? 'fresh_task' : null;
         st.checks = [];
         st.gate = null;
         st.agentWait = undefined;
@@ -3153,9 +3406,16 @@ export async function runCoordinator({
             continue;
           }
           const { dispatchId, terminal } = shown;
+          const validFreshRetry =
+            intent.attempt > 1 &&
+            !intent.retryOf &&
+            intent.retryMode === 'fresh_task' &&
+            st.retryMode === 'fresh_task' &&
+            Boolean(intent.specFile) &&
+            st.attempts.length > 0;
           if (shown.taskId !== taskId || shown.runId !== runId || !terminal ||
               claimedDispatches.has(dispatchId) || shown.retryOfDispatchId !== intent.retryOf ||
-              intent.attempt !== st.attempt || (intent.attempt > 1 && !intent.retryOf)) {
+              intent.attempt !== st.attempt || (intent.attempt > 1 && !intent.retryOf && !validFreshRetry)) {
             continue;
           }
           const matching = inboxMessages.some((msg) =>
@@ -3200,6 +3460,7 @@ export async function runCoordinator({
           });
           st.retryOfDispatchId = null;
           st.retryOfTaskId = null;
+          st.retryMode = null;
           changed = true;
           continue;
         }
@@ -3377,6 +3638,7 @@ export async function runCoordinator({
           st.gateFixes = Number.isSafeInteger(raw.gateFixes) ? raw.gateFixes : 0;
           st.retryOfDispatchId = raw.retryOfDispatchId ?? null;
           st.retryOfTaskId = raw.retryOfTaskId ?? null;
+          st.retryMode = raw.retryMode ?? null;
           st.checks = Array.isArray(raw.checks) ? raw.checks : [];
           st.agentWait = raw.agentWait;
           if (st.dispatchId) {
@@ -3429,8 +3691,20 @@ export async function runCoordinator({
           if (ev.runId === runId && ev.payload?.passed === true && recordedMessages.get(ev.messageId)?.type === 'worker_done') {
             recordedGatePasses.set(ev.messageId, ev);
           }
+        } else if (ev.type === 'gate_failed') {
+          recordGateFailureEvidence(ev);
+          if (ev.messageId) {
+            appliedMessageIds.add(ev.messageId);
+          }
         } else if (ev.messageId) {
           appliedMessageIds.add(ev.messageId);
+        }
+        if ((ev.type === 'dispatched' || ev.type === 'intent_adopted' || ev.type === 'gate_fix_dispatched') &&
+            ev.payload?.terminal) {
+          const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+          if (evDispatch) {
+            dispatchTerminals.set(evDispatch, ev.payload.terminal);
+          }
         }
         if (ev.type === 'step_retried' && ev.payload?.previousDispatchId) {
           oldDispatchIds.add(ev.payload.previousDispatchId);
@@ -3451,6 +3725,7 @@ export async function runCoordinator({
               time: ev.time ?? null,
               taskId: ev.taskId ?? ev.payload?.taskId ?? null,
               retryOf: ev.payload?.retryOf ?? null,
+              retryMode: ev.payload?.retryMode ?? null,
             });
           } else if (
             ev.type === 'dispatched' ||

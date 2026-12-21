@@ -158,7 +158,38 @@ export function canReleaseRetainedWorker(workerInfo) {
   return ENDED_LIVENESS_STATES.has(liveness) && SETTLED_WORKER_STATES.has(workerState);
 }
 
-export function canReleaseAcceptedSettledRetainedWorker(workerInfo) {
+function matchesExpectedFollowUpChain(proof, workerInfo, expectedFollowUpChain) {
+  const proofIsFollowUp =
+    proof.followUpOf !== undefined ||
+    proof.originDispatchId !== undefined ||
+    proof.priorOwnerDispatchIds !== undefined ||
+    proof.handedOnTo !== undefined;
+  if (expectedFollowUpChain === null) {
+    return !proofIsFollowUp;
+  }
+  const expectedPrior = expectedFollowUpChain.priorOwnerDispatchIds;
+  const actualPrior = proof.priorOwnerDispatchIds;
+  return Boolean(
+    proofIsFollowUp &&
+    proof.handedOnTo === null &&
+    isNonEmptyId(expectedFollowUpChain.followUpOf) &&
+    proof.followUpOf === expectedFollowUpChain.followUpOf &&
+    isNonEmptyId(expectedFollowUpChain.originDispatchId) &&
+    proof.originDispatchId === expectedFollowUpChain.originDispatchId &&
+    isNonEmptyId(expectedFollowUpChain.terminal) &&
+    workerInfo.terminal === expectedFollowUpChain.terminal &&
+    Array.isArray(expectedPrior) &&
+    expectedPrior.length > 0 &&
+    Array.isArray(actualPrior) &&
+    actualPrior.length === expectedPrior.length &&
+    actualPrior.every((id, index) => isNonEmptyId(id) && id === expectedPrior[index]) &&
+    !actualPrior.includes(workerInfo.dispatchId) &&
+    proof.originDispatchId === actualPrior[0] &&
+    proof.followUpOf === actualPrior[actualPrior.length - 1],
+  );
+}
+
+export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFollowUpChain = null } = {}) {
   if (!workerInfo || typeof workerInfo !== 'object') {
     return false;
   }
@@ -205,7 +236,8 @@ export function canReleaseAcceptedSettledRetainedWorker(workerInfo) {
     proof.ownershipState === 'owned' &&
     proof.ownerDispatchId === workerInfo.dispatchId &&
     proof.releaseState === 'retained' &&
-    proof.retainedReason === 'user_requested'
+    proof.retainedReason === 'user_requested' &&
+    matchesExpectedFollowUpChain(proof, workerInfo, expectedFollowUpChain)
   );
 }
 
@@ -243,7 +275,12 @@ export async function proveWorkerEnded(
   orca,
   step,
   runId,
-  { forStop = false, allowReleaseRetained = false, allowAcceptedSettledRetained = false } = {},
+  {
+    forStop = false,
+    allowReleaseRetained = false,
+    allowAcceptedSettledRetained = false,
+    expectedFollowUpChain = null,
+  } = {},
 ) {
   const unproven = {
     ended: false,
@@ -276,7 +313,8 @@ export async function proveWorkerEnded(
       authorizedToStop: forStop && canStopWorker(show, step),
       releasableRetained:
         (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
-        (allowAcceptedSettledRetained && !forStop && canReleaseAcceptedSettledRetainedWorker(show)),
+        (allowAcceptedSettledRetained && !forStop &&
+          canReleaseAcceptedSettledRetainedWorker(show, { expectedFollowUpChain })),
       window,
       liveness,
     };

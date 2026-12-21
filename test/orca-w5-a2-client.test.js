@@ -265,3 +265,214 @@ test('worker-show omits settledRetained proof for near-miss live retained payloa
     assert.equal(isWorkerProvenEnded(shown), false, label);
   }
 });
+
+function realSettledRetainedFollowUpLiveShow({
+  dispatchId = 'ctx_599f15ea7522',
+  taskId = 'task_ecd958d275b6',
+  runId = 'run_52d2e332b3c2',
+  terminalHandle = 'term_9db82f8e-b92d-401f-b91e-0e57d00fc42e',
+  workspace = '5e6a3bec-c21d-42eb-9e74-412aa59a0503::D:\\Claude\\orca-workflow',
+  followUpOf = 'ctx_f73186f2d8f7',
+  originDispatchId = 'ctx_f73186f2d8f7',
+  priorOwnerDispatchIds = ['ctx_f73186f2d8f7'],
+  runtimeEpoch = '824888d1-2d92-4687-84ca-8380595a60ee',
+  ptyId = '5e6a3bec-c21d-42eb-9e74-412aa59a0503::D:\\Claude\\orca-workflow@@3a5be8b1',
+  incarnationId = '594d2e0b-ad9f-4518-bb2c-5ae78e7034d0',
+  resourceId = 'wtr_0f249d6e034b',
+} = {}) {
+  const incarnation = `${ptyId}:${incarnationId}`;
+  return {
+    dispatch: {
+      id: dispatchId,
+      runId,
+      taskId,
+      task_id: taskId,
+      assigneeHandle: terminalHandle,
+      processIncarnation: incarnation,
+      capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+      retryOfDispatchId: null,
+      creatorDispatchId: null,
+      followUpOf,
+      status: 'completed',
+      completedAt: '2026-12-21T15:00:41.026Z',
+    },
+    worker: {
+      dispatchId,
+      runtimeEpoch,
+      state: 'succeeded',
+      stage: 'settled',
+      worktreeId: workspace,
+      agentTerminalHandle: terminalHandle,
+      effects: [
+        { kind: 'worktree', action: 'reused', id: workspace },
+        { kind: 'setup', action: 'not_applicable', state: 'not_applicable' },
+        { kind: 'terminal', role: 'agent', action: 'reused', id: terminalHandle },
+        { kind: 'dispatch_input', role: 'agent', id: terminalHandle, state: 'accepted' },
+      ],
+      residualResources: [],
+      startOptions: {
+        resolvedWorktreeId: workspace,
+        terminal: terminalHandle,
+      },
+    },
+    projection: {
+      id: dispatchId,
+      dispatchId,
+      taskId,
+      runId,
+      stage: {
+        worker: 'succeeded',
+        dispatch: 'completed',
+        detail: 'settled',
+        activity: 'done',
+      },
+      outcome: 'succeeded',
+      liveness: {
+        verdict: 'live',
+        observedAt: 1797865244882,
+        source: 'agent_status',
+      },
+      resource: {
+        state: 'owned',
+        id: resourceId,
+        ownerDispatchId: dispatchId,
+        releaseState: 'retained',
+        terminalState: 'retained',
+      },
+      nextAction: { kind: 'none', argv: [] },
+      attention: {
+        categories: ['root_completion'],
+        requiresAction: false,
+      },
+    },
+    handedOnTo: null,
+    terminalResource: {
+      id: resourceId,
+      ownershipState: 'owned',
+      releaseState: 'retained',
+      retainedReason: 'user_requested',
+      terminalHandle,
+      worktreeId: workspace,
+      endpointId: runtimeEpoch,
+      endpointIncarnation: incarnation,
+      originDispatchId,
+      ownerDispatchId: dispatchId,
+      priorOwnerDispatchIds,
+      releaseRequestedAt: null,
+      releaseCompletedAt: null,
+      releaseError: null,
+      recoveryAttemptCount: 0,
+      lastRecoveryAt: null,
+      autoReleaseAt: null,
+    },
+    terminal: {
+      handle: terminalHandle,
+      ptyId,
+      incarnationId,
+      orphaned: false,
+      worktreeId: workspace,
+      connected: true,
+      writable: true,
+      agentWait: null,
+    },
+    observation: {
+      status: 'live',
+      exactWorker: true,
+      agentWait: null,
+    },
+    autoReleaseAt: null,
+    coordinatedFrom: null,
+  };
+}
+
+test('worker-show normalizes real settled live retained follow-up proof without treating live as ended', async (t) => {
+  const payload = realSettledRetainedFollowUpLiveShow();
+  const client = fakeClient(t, 'worker-show', payload);
+  const shown = await client.workerShow({ dispatch: 'ctx_599f15ea7522', full: true });
+  assert.equal(shown.liveness, 'live');
+  assert.equal(shown.terminalState, 'retained');
+  assert.equal(isWorkerProvenEnded(shown), false);
+  assert.deepEqual(shown.settledRetained, {
+    observationStatus: 'live',
+    exactWorker: true,
+    agentWait: null,
+    dispatchStatus: 'completed',
+    completedAt: '2026-12-21T15:00:41.026Z',
+    capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+    workerState: 'succeeded',
+    workerStage: 'settled',
+    projectionStage: {
+      worker: 'succeeded',
+      dispatch: 'completed',
+      detail: 'settled',
+      activity: 'done',
+    },
+    outcome: 'succeeded',
+    nextActionKind: 'none',
+    requiresAction: false,
+    ownershipState: 'owned',
+    ownerDispatchId: 'ctx_599f15ea7522',
+    releaseState: 'retained',
+    retainedReason: 'user_requested',
+    followUpOf: 'ctx_f73186f2d8f7',
+    handedOnTo: null,
+    originDispatchId: 'ctx_f73186f2d8f7',
+    priorOwnerDispatchIds: ['ctx_f73186f2d8f7'],
+  });
+});
+
+test('worker-show omits settledRetained proof for unsafe or mismatched follow-up live retained payloads', async (t) => {
+  const variants = [
+    ['handedOnTo set', (p) => { p.handedOnTo = 'ctx_next'; }],
+    ['handedOnTo missing', (p) => { delete p.handedOnTo; }],
+    ['originDispatchId missing', (p) => { delete p.terminalResource.originDispatchId; }],
+    ['originDispatchId equals current', (p) => { p.terminalResource.originDispatchId = 'ctx_599f15ea7522'; }],
+    ['originDispatchId mismatches priorOwner[0]', (p) => { p.terminalResource.originDispatchId = 'ctx_other'; }],
+    ['priorOwnerDispatchIds missing', (p) => { delete p.terminalResource.priorOwnerDispatchIds; }],
+    ['priorOwnerDispatchIds empty', (p) => { p.terminalResource.priorOwnerDispatchIds = []; }],
+    ['priorOwnerDispatchIds includes current', (p) => { p.terminalResource.priorOwnerDispatchIds = ['ctx_f73186f2d8f7', 'ctx_599f15ea7522']; }],
+    ['priorOwnerDispatchIds duplicate', (p) => { p.terminalResource.priorOwnerDispatchIds = ['ctx_f73186f2d8f7', 'ctx_f73186f2d8f7']; }],
+    ['priorOwnerDispatchIds last mismatches followUpOf', (p) => { p.terminalResource.priorOwnerDispatchIds = ['ctx_f73186f2d8f7', 'ctx_other']; }],
+    ['followUpOf conflict raw vs dispatch', (p) => { p.followUpOf = 'ctx_other'; }],
+    ['followUpOf conflict raw null vs dispatch', (p) => { p.followUpOf = null; }],
+    ['followUpOf equals current', (p) => { p.dispatch.followUpOf = 'ctx_599f15ea7522'; }],
+    ['retryOfDispatchId set', (p) => { p.dispatch.retryOfDispatchId = 'ctx_retry'; }],
+    ['terminal agentWait set', (p) => { p.terminal.agentWait = { kind: 'approval' }; }],
+    ['terminal orphaned true', (p) => { p.terminal.orphaned = true; }],
+    ['terminal worktreeId mismatch', (p) => { p.terminal.worktreeId = 'ws_other'; }],
+    ['terminalResource worktreeId mismatch', (p) => { p.terminalResource.worktreeId = 'ws_other'; }],
+    ['processIncarnation missing', (p) => { delete p.dispatch.processIncarnation; }],
+    ['endpointIncarnation mismatch', (p) => { p.terminalResource.endpointIncarnation = 'other:inc'; }],
+    ['terminal incarnationId mismatch', (p) => { p.terminal.incarnationId = 'other-inc'; }],
+    ['endpointId mismatches runtimeEpoch', (p) => { p.terminalResource.endpointId = 'other-epoch'; }],
+    ['projection resource missing', (p) => { delete p.projection.resource; }],
+    ['projection resource transferred', (p) => { p.projection.resource.state = 'transferred'; }],
+    ['projection resource owner mismatch', (p) => { p.projection.resource.ownerDispatchId = 'ctx_other'; }],
+    ['projection resource releaseState open', (p) => { p.projection.resource.releaseState = 'open'; }],
+    ['projection resource terminalState open', (p) => { p.projection.resource.terminalState = 'open'; }],
+    ['projection resource id mismatch', (p) => { p.projection.resource.id = 'wtr_other'; }],
+    ['startOptions terminal mismatch', (p) => { p.worker.startOptions.terminal = 'term_other'; }],
+    ['worker effect terminal mismatch', (p) => { p.worker.effects[2].id = 'term_other'; }],
+    ['worker residualResources non-empty', (p) => { p.worker.residualResources = [{ kind: 'terminal', id: 'term_other' }]; }],
+    ['releaseRequestedAt set', (p) => { p.terminalResource.releaseRequestedAt = '2026-12-21T15:01:00.000Z'; }],
+    ['releaseCompletedAt set', (p) => { p.terminalResource.releaseCompletedAt = '2026-12-21T15:01:00.000Z'; }],
+    ['releaseError set', (p) => { p.terminalResource.releaseError = 'boom'; }],
+    ['terminalResource autoReleaseAt set', (p) => { p.terminalResource.autoReleaseAt = '2026-12-21T15:02:00.000Z'; }],
+    ['raw autoReleaseAt set', (p) => { p.autoReleaseAt = '2026-12-21T15:02:00.000Z'; }],
+    ['borrowed true', (p) => { p.worker.borrowed = true; }],
+    ['ownershipState unowned', (p) => { p.terminalResource.ownershipState = 'unowned'; }],
+    ['projection activity working', (p) => { p.projection.stage.activity = 'working'; }],
+    ['requiresAction true', (p) => { p.projection.attention.requiresAction = true; }],
+  ];
+  const payloads = variants.map(([, mutate]) => {
+    const copy = realSettledRetainedFollowUpLiveShow();
+    mutate(copy);
+    return copy;
+  });
+  const client = fakeClient(t, 'worker-show', ...payloads);
+  for (const [label] of variants) {
+    const shown = await client.workerShow({ dispatch: 'ctx_599f15ea7522', full: true });
+    assert.equal(shown.settledRetained, undefined, label);
+    assert.equal(isWorkerProvenEnded(shown), false, label);
+  }
+});

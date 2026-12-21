@@ -75,16 +75,150 @@ function isTimestampString(value) {
   return isNonEmptyString(value) && Number.isFinite(Date.parse(value));
 }
 
+function hasValidPriorOwnerChain(originDispatchId, priorOwnerDispatchIds, followUpOf, currentDispatchId) {
+  if (
+    !isNonEmptyString(originDispatchId) ||
+    originDispatchId === currentDispatchId ||
+    !Array.isArray(priorOwnerDispatchIds) ||
+    priorOwnerDispatchIds.length === 0
+  ) {
+    return false;
+  }
+  const seen = new Set();
+  for (const owner of priorOwnerDispatchIds) {
+    if (!isNonEmptyString(owner) || owner === currentDispatchId || seen.has(owner)) {
+      return false;
+    }
+    seen.add(owner);
+  }
+  return (
+    priorOwnerDispatchIds[0] === originDispatchId &&
+    priorOwnerDispatchIds[priorOwnerDispatchIds.length - 1] === followUpOf
+  );
+}
+
+function readFollowUpChain(raw, dispatch, worker, projection, terminalResource, identity) {
+  const followUpValues = [raw.followUpOf, dispatch.followUpOf, worker.followUpOf]
+    .filter((value) => value !== undefined);
+  let followUpOf = null;
+  if (followUpValues.some((value) => value === null)) {
+    if (followUpValues.some((value) => value !== null)) {
+      return { valid: false };
+    }
+  } else if (followUpValues.length > 0) {
+    if (
+      followUpValues.some((value) => !isNonEmptyString(value) || value !== followUpValues[0]) ||
+      followUpValues[0] === identity.dispatchId
+    ) {
+      return { valid: false };
+    }
+    followUpOf = followUpValues[0];
+  }
+
+  if (followUpOf === null) {
+    const validRootTransfer =
+      (raw.handedOnTo === undefined || raw.handedOnTo === null) &&
+      (terminalResource.originDispatchId === undefined || terminalResource.originDispatchId === identity.dispatchId) &&
+      (terminalResource.priorOwnerDispatchIds === undefined ||
+        (Array.isArray(terminalResource.priorOwnerDispatchIds) && terminalResource.priorOwnerDispatchIds.length === 0));
+    return { valid: validRootTransfer, followUp: null };
+  }
+
+  const effectsSafe = worker.effects === undefined || (
+    Array.isArray(worker.effects) &&
+    worker.effects.every((effect) => isPlainObject(effect) && (
+      effect.kind !== 'terminal' ||
+      (effect.action === 'reused' && effect.id === identity.terminal)
+    ))
+  );
+  const residualSafe = worker.residualResources === undefined ||
+    (Array.isArray(worker.residualResources) && worker.residualResources.length === 0);
+  const validFollowUp =
+    raw.handedOnTo === null &&
+    hasValidPriorOwnerChain(
+      terminalResource.originDispatchId,
+      terminalResource.priorOwnerDispatchIds,
+      followUpOf,
+      identity.dispatchId,
+    ) &&
+    isPlainObject(projection.resource) &&
+    isNonEmptyString(worker.worktreeId) &&
+    terminalResource.worktreeId === worker.worktreeId &&
+    isNonEmptyString(dispatch.processIncarnation) &&
+    terminalResource.endpointIncarnation === dispatch.processIncarnation &&
+    (dispatch.retryOfDispatchId === undefined || dispatch.retryOfDispatchId === null) &&
+    effectsSafe &&
+    residualSafe;
+  if (!validFollowUp) {
+    return { valid: false };
+  }
+  return {
+    valid: true,
+    followUp: {
+      followUpOf,
+      handedOnTo: null,
+      originDispatchId: terminalResource.originDispatchId,
+      priorOwnerDispatchIds: [...terminalResource.priorOwnerDispatchIds],
+    },
+  };
+}
+
 function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminalState) {
   const { dispatch, worker, projection, observation, terminalResource } = raw;
   if (!dispatch || !worker || !projection || !observation || !terminalResource) {
     return null;
   }
-  const agentWaitValues = [raw.agentWait, dispatch.agentWait, worker.agentWait, projection.agentWait];
+  if (raw.terminal !== undefined && !isPlainObject(raw.terminal)) {
+    return null;
+  }
+  const agentWaitValues = [
+    raw.agentWait,
+    dispatch.agentWait,
+    worker.agentWait,
+    projection.agentWait,
+    raw.terminal?.agentWait,
+  ];
   const hasNullAgentWait = observation.agentWait === null &&
     agentWaitValues.every((value) => value === undefined || value === null);
-  const hasFollowUp = [raw.followUpOf, dispatch.followUpOf, worker.followUpOf]
-    .some((value) => value !== undefined && value !== null);
+  const noPendingRelease = [
+    raw.autoReleaseAt,
+    terminalResource.releaseRequestedAt,
+    terminalResource.releaseCompletedAt,
+    terminalResource.releaseError,
+    terminalResource.autoReleaseAt,
+  ].every((value) => value === undefined || value === null);
+  const terminalMetaSafe = raw.terminal === undefined || (
+    (raw.terminal.orphaned === undefined || raw.terminal.orphaned === false) &&
+    (raw.terminal.worktreeId === undefined || raw.terminal.worktreeId === worker.worktreeId)
+  );
+  const resourceMatches = projection.resource === undefined || (
+    isPlainObject(projection.resource) &&
+    projection.resource.state === 'owned' &&
+    projection.resource.ownerDispatchId === identity.dispatchId &&
+    projection.resource.releaseState === 'retained' &&
+    projection.resource.terminalState === 'retained' &&
+    (projection.resource.id === undefined || terminalResource.id === undefined ||
+      (isNonEmptyString(projection.resource.id) && projection.resource.id === terminalResource.id))
+  );
+  const worktreeMatches = terminalResource.worktreeId === undefined ||
+    terminalResource.worktreeId === worker.worktreeId;
+  const endpointMatches = terminalResource.endpointId === undefined ||
+    worker.runtimeEpoch === undefined ||
+    (isNonEmptyString(terminalResource.endpointId) && terminalResource.endpointId === worker.runtimeEpoch);
+  const startTerminalMatches = worker.startOptions?.terminal === undefined ||
+    worker.startOptions?.terminal === null ||
+    worker.startOptions.terminal === identity.terminal;
+  const expectedIncarnation = isNonEmptyString(raw.terminal?.ptyId) && isNonEmptyString(raw.terminal?.incarnationId)
+    ? `${raw.terminal.ptyId}:${raw.terminal.incarnationId}`
+    : null;
+  const incarnationMatches =
+    (dispatch.processIncarnation === undefined || terminalResource.endpointIncarnation === undefined ||
+      (isNonEmptyString(dispatch.processIncarnation) && dispatch.processIncarnation === terminalResource.endpointIncarnation)) &&
+    (expectedIncarnation === null || (
+      (dispatch.processIncarnation === undefined || dispatch.processIncarnation === expectedIncarnation) &&
+      (terminalResource.endpointIncarnation === undefined || terminalResource.endpointIncarnation === expectedIncarnation)
+    ));
+  const followUpChain = readFollowUpChain(raw, dispatch, worker, projection, terminalResource, identity);
   const stage = projection.stage;
   const attention = projection.attention;
   const nextAction = projection.nextAction;
@@ -99,7 +233,14 @@ function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminal
     terminalResource.retainedReason !== 'user_requested' ||
     (raw.retainedReason !== undefined && raw.retainedReason !== 'user_requested') ||
     (raw.waitingOnHuman !== undefined && raw.waitingOnHuman !== null) ||
-    hasFollowUp ||
+    !followUpChain.valid ||
+    !noPendingRelease ||
+    !terminalMetaSafe ||
+    !resourceMatches ||
+    !worktreeMatches ||
+    !endpointMatches ||
+    !startTerminalMatches ||
+    !incarnationMatches ||
     (raw.stage !== undefined && raw.stage !== 'settled') ||
     (raw.window !== undefined && raw.window !== 'retained') ||
     observation.exactWorker !== true ||
@@ -146,6 +287,7 @@ function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminal
     ownerDispatchId: terminalResource.ownerDispatchId,
     releaseState: terminalState,
     retainedReason: terminalResource.retainedReason,
+    ...(followUpChain.followUp ?? {}),
   };
 }
 
