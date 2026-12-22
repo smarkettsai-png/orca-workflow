@@ -748,6 +748,28 @@ test('Esc closes the screen without any control request, dispose clears timer, a
   }
 });
 
+test('initialWorkflowId opens that workflow directly and an unknown id falls back to the list', async (t) => {
+  const temp = makeTempHome();
+  t.after(() => temp.cleanup());
+  const store = createStore(temp.home);
+  const steps = { prep: { status: 'running', attempt: 1, dispatchId: 'ctx_init', taskId: 't_init', reason: null } };
+  const wanted = seedWorkflow(store, { plan: makeSamplePlan(), steps });
+  seedWorkflow(store, { plan: { ...makeSamplePlan(), title: 'Another workflow' }, steps });
+
+  const controller = createWorkflowScreenController({ store, sessionId: 'sess_a', initialWorkflowId: wanted });
+  assert.equal(controller.getState().view, 'workflow');
+  assert.equal(controller.getState().workflowId, wanted);
+  assert.match(controller.render(120, 24).join('\n'), /Prepare context/);
+  await controller.handleKey('escape');
+  assert.equal(controller.getState().view, 'list');
+  assert.equal(controller.getState().workflows[controller.getState().listIndex].workflowId, wanted);
+  controller.dispose();
+
+  const missing = createWorkflowScreenController({ store, sessionId: 'sess_a', initialWorkflowId: newWorkflowId() });
+  assert.equal(missing.getState().view, 'list');
+  missing.dispose();
+});
+
 test('scoped stop captures lastSeq and sorted active identities on first confirmation', async () => {
   const temp = makeTempHome();
   try {

@@ -77,7 +77,14 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 
 ## Accepting, controlling, and recovering
 
-Open the interactive management screen in Pi with `/orca-workflow`. It lists all local workflows from the store by title (marking workflows submitted by the current session, and showing `Untitled` with local creation time for older untitled workflows), hides internal IDs and CLI fallbacks, and preserves history across Pi reloads.
+While a workflow of the current session is live, Pi shows an inline list below the editor with each workflow's and subagent's title and status. In Pi fullscreen mode, clicking a subagent jumps to its Orca tab and clicking a workflow opens the management screen.
+
+`/orca-workflow` opens the same list with keyboard focus, plus all other local workflows: `Up`/`Down` move, `Enter` jumps to the subagent's tab or opens the workflow's management screen, `x` stops the selected subagent or workflow after `y` confirms, `Esc` closes the list without stopping anything.
+
+- Stopping one subagent also prevents its later dependent steps from running; the confirmation shows how many.
+- The coordinator tab still exists in the background in Orca until the workflow settles. Do not close it by hand.
+
+The management screen opens directly on the chosen workflow; `Esc` there goes back to its own list view, which lists all local workflows from the store by title (marking workflows submitted by the current session, and showing `Untitled` with local creation time for older untitled workflows), hides internal IDs and CLI fallbacks, and preserves history across Pi reloads.
 
 - Keys per view:
   - **List view**: `Up`/`Down` (or `j`/`k`) move, `Enter` opens a workflow, `R` refreshes the list, `Esc` closes the screen without cancelling anything.

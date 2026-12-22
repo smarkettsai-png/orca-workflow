@@ -63,6 +63,8 @@ export function deriveWindowState(workerInfo) {
   return 'unknown';
 }
 
+export const WORKER_ENDED_REASON = 'Worker ended without reporting a result.';
+
 export function isWorkerProvenEnded(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
     return false;

@@ -452,6 +452,8 @@ export function createStore(root) {
     return readJsonObjectOrNull(path.join(dir, fileName), 'CORRUPT_RESULT', fileName);
   }
 
+  const createdAtById = new Map();
+
   function listWorkflows() {
     let entries;
     try {
@@ -466,6 +468,11 @@ export function createStore(root) {
     const workflows = [];
     for (const entry of entries) {
       if (!entry.isDirectory() || !isValidWorkflowId(entry.name)) {
+        continue;
+      }
+      const knownCreatedAt = createdAtById.get(entry.name);
+      if (knownCreatedAt !== undefined) {
+        workflows.push({ workflowId: entry.name, createdAt: knownCreatedAt });
         continue;
       }
       const metaPath = path.join(workflowsRoot, entry.name, META_FILE);
@@ -485,6 +492,7 @@ export function createStore(root) {
       ) {
         continue;
       }
+      createdAtById.set(entry.name, meta.createdAt);
       workflows.push({
         workflowId: entry.name,
         createdAt: meta.createdAt,

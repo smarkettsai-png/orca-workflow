@@ -1450,6 +1450,254 @@ test('reload-settled workflow notifies once for v1 and delivers CLI retry v2 onc
   }
 });
 
+function setupInlineList(t, { sessionId = 'sess_list', seed = true, mode = 'tui', withWidget = true, extension = {} } = {}) {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi();
+  const commands = new Map();
+  pi.registerCommand = (name, command) => commands.set(name, command);
+  const world = {
+    temp, store, pi, widgetCalls: [], widget: null, dialogs: [], switched: [], submitted: [], renders: 0,
+    tui: { terminal: { rows: 30 }, focusedComponent: null, requestRender() { world.renders += 1; } },
+  };
+  const theme = { fg: (_color, text) => text };
+  world.makeCtx = (id = sessionId) => {
+    const ctx = createFakeCtx({ sessionId: id, sessionFile: null, cwd: temp.home });
+    ctx.mode = mode;
+    if (withWidget) {
+      ctx.ui.setWidget = (key, factory, options) => {
+        world.widgetCalls.push({ key, shown: factory !== undefined, options });
+        world.widget = factory ? factory(world.tui, theme) : null;
+      };
+    }
+    ctx.ui.custom = (factory, options) => new Promise((resolve) => {
+      const dialog = { options, open: true, widgetWhileOpen: world.widget };
+      world.dialogs.push(dialog);
+      dialog.component = factory(world.tui, theme, null, (value) => {
+        dialog.open = false;
+        resolve(value);
+      });
+    });
+    return ctx;
+  };
+  world.seed = (id = sessionId, title = 'Read docs') => {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: buildAgentPlan({ agent: 'antigravity', title, task: 'Read docs.' }),
+      source: {
+        submittedAt: new Date().toISOString(), workspaceRoot: temp.home, submitterTerminal: null,
+        host: 'pi', origin: { sessionId: id, sessionFile: null },
+      },
+    });
+    world.write(workflowId, 'running', 'running');
+    return workflowId;
+  };
+  world.write = (workflowId, status, stepStatus) => store.writeSnapshot(workflowId, {
+    status, runId: 'run_list1', coordinatorTerminal: 'term_coord_list1', paused: false,
+    steps: { task: { status: stepStatus, attempt: 1, dispatchId: 'ctx_list1', taskId: 'task_list1', terminal: 'term_list1', window: 'open' } },
+  });
+  world.workflowId = seed ? world.seed() : null;
+  world.ctx = world.makeCtx();
+  createOrcaWorkflowExtension({
+    env: temp.env,
+    home: temp.home,
+    pollMs: 20,
+    orca: { terminalSwitch: async (params) => { world.switched.push(params); } },
+    submitControlFn: async (args) => {
+      world.submitted.push(args);
+      return { requestId: 'req_list1', expectedAttempt: args.expectedAttempt, coordinatorLive: true };
+    },
+    ...extension,
+  })(pi);
+  world.start = (ctx = world.ctx) => pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+  world.command = () => commands.get('orca-workflow').handler('', world.ctx);
+  world.click = (y) => ['press', 'click'].map((type) => world.widget.handleMouse({ type, y, button: 'left' }));
+  t.after(() => {
+    pi.handlers.get('session_shutdown')({}, world.ctx);
+    for (const dialog of world.dialogs) dialog.component.dispose();
+    temp.cleanup();
+  });
+  return world;
+}
+
+test('live workflows show one widget below the editor instead of the footer status', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  assert.deepEqual(world.widgetCalls, [{ key: 'orca-workflow', shown: true, options: { placement: 'belowEditor' } }]);
+  assert.deepEqual(world.widget.render(80), ['Read docs  running', '  Read docs  running']);
+  world.write(world.workflowId, 'running', 'waiting_human');
+  await waitFor(() => world.renders > 0, 2000, 'widget redraw');
+  assert.deepEqual(world.widget.render(80), ['Read docs  running', '  Read docs  waiting_human']);
+  assert.equal(world.widgetCalls.length, 1);
+  assert.deepEqual(world.ctx.statuses, []);
+});
+
+test('widget appears on the next tick for a new workflow and stays away with nothing live', async (t) => {
+  const world = setupInlineList(t, { seed: false });
+  world.start();
+  await sleep(60);
+  assert.deepEqual(world.widgetCalls, []);
+  world.seed('sess_list', 'Fresh work');
+  await waitFor(() => world.widget !== null, 2000, 'widget shown');
+  assert.match(world.widget.render(80)[0], /^Fresh work/);
+});
+
+test('widget is cleared once settled rows expire', async (t) => {
+  const world = setupInlineList(t);
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  world.start();
+  world.write(world.workflowId, 'cancelled', 'cancelled');
+  await waitFor(() => world.widget.render(80)[0].endsWith('cancelled'), 2000, 'settled row');
+  Date.now = () => realNow() + 11_000;
+  for (let i = 0; i < 100 && world.widget !== null; i += 1) await sleep(20);
+  assert.equal(world.widget, null);
+  assert.equal(world.widgetCalls.at(-1).shown, false);
+});
+
+test('session change and shutdown clear the widget and stop its updates', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  world.start(world.makeCtx('sess_empty'));
+  assert.equal(world.widget, null);
+  await sleep(60);
+  assert.equal(world.widgetCalls.length, 2);
+  world.start();
+  assert.notEqual(world.widget, null);
+  world.pi.handlers.get('session_shutdown')({}, world.ctx);
+  assert.equal(world.widget, null);
+  const calls = world.widgetCalls.length;
+  await sleep(60);
+  assert.equal(world.widgetCalls.length, calls);
+});
+
+for (const [name, options] of [
+  ['RPC mode', { mode: 'rpc' }],
+  ['a TUI without setWidget', { withWidget: false }],
+]) {
+  test(name + ' keeps the footer status and shows no widget', async (t) => {
+    const world = setupInlineList(t, options);
+    world.start();
+    await waitFor(() => world.ctx.statuses.length > 0, 2000, 'footer status');
+    assert.deepEqual(world.widgetCalls, []);
+  });
+}
+
+test('a widget failure does not stop result delivery', async (t) => {
+  const world = setupInlineList(t);
+  world.ctx.ui.setWidget = () => { throw new Error('widget failed'); };
+  world.start();
+  await sleep(60);
+  world.store.writeResult(world.workflowId, {
+    status: 'succeeded',
+    steps: { task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Done.', evidence: ['a:1'] } },
+    reasons: [], pendingCleanup: [], deliveries: [],
+  });
+  world.write(world.workflowId, 'succeeded', 'accepted');
+  await waitFor(() => world.pi.messages.length === 1, 2000, 'result delivered');
+});
+
+test('widget clicks jump to a step tab only while the editor has focus', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  world.widget.render(80);
+  world.tui.focusedComponent = { handleInput() {} };
+  assert.deepEqual(world.click(1), [undefined, undefined]);
+  assert.deepEqual(world.switched, []);
+  world.tui.focusedComponent = { getText() {}, setText() {} };
+  assert.deepEqual(world.click(1), [{ handled: true }, { handled: true }]);
+  assert.deepEqual(world.switched, [{ terminal: 'term_list1' }]);
+});
+
+test('clicking a workflow row opens its management screen and ignores the widget meanwhile', async (t) => {
+  const world = setupInlineList(t);
+  world.seed('sess_other', 'Other work');
+  world.start();
+  const widget = world.widget;
+  widget.render(80);
+  world.click(0);
+  assert.equal(world.dialogs.length, 1);
+  const { component } = world.dialogs[0];
+  const text = component.render(120).join('\n');
+  assert.match(text, /Read docs/);
+  assert.doesNotMatch(text, /Other work/);
+  assert.equal(widget.handleMouse({ type: 'press', y: 1, button: 'left' }), undefined);
+  assert.equal(world.widget, null);
+  component.handleInput('\x1b');
+  component.handleInput('\x1b');
+  await waitFor(() => world.widget !== null, 2000, 'widget restored');
+});
+
+test('/orca-workflow focuses the list in the editor place and Escape restores the widget', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  const done = world.command();
+  const [dialog] = world.dialogs;
+  assert.equal(dialog.options?.overlay ?? false, false);
+  assert.equal(dialog.widgetWhileOpen, null);
+  assert.match(dialog.component.render(80)[0], /^> Read docs {2}running/);
+  await sleep(60);
+  assert.equal(world.widget, null);
+  dialog.component.handleInput('\x1b');
+  await done;
+  assert.equal(dialog.open, false);
+  assert.equal(world.dialogs.length, 1);
+  assert.notEqual(world.widget, null);
+});
+
+test('/orca-workflow stops one subagent after confirmation', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  const done = world.command();
+  const { component } = world.dialogs[0];
+  component.handleInput('\x1b[B');
+  component.handleInput('x');
+  assert.deepEqual(world.submitted, []);
+  component.handleInput('y');
+  await waitFor(() => world.submitted.length === 1, 2000, 'stop sent');
+  const { action, workflowId, stepId, expectedAttempt } = world.submitted[0];
+  assert.deepEqual({ action, workflowId, stepId, expectedAttempt }, {
+    action: 'skip', workflowId: world.workflowId, stepId: 'task', expectedAttempt: 1,
+  });
+  assert.match(component.render(80)[1], /stopping/);
+  component.handleInput('\x1b');
+  await done;
+});
+
+test('choosing a workflow in the focused list closes it and opens that workflow', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  const done = world.command();
+  world.dialogs[0].component.handleInput('\r');
+  await waitFor(() => world.dialogs.length === 2, 2000, 'management screen');
+  assert.equal(world.dialogs[0].open, false);
+  assert.equal(world.dialogs[1].widgetWhileOpen, null);
+  const { component } = world.dialogs[1];
+  assert.match(component.render(120).join('\n'), /running/);
+  component.handleInput('\x1b');
+  component.handleInput('\x1b');
+  await done;
+  assert.notEqual(world.widget, null);
+});
+
+test('session shutdown closes an open focused list without opening anything else', async (t) => {
+  const world = setupInlineList(t);
+  world.start();
+  const done = world.command();
+  world.pi.handlers.get('session_shutdown')({}, world.ctx);
+  await done;
+  assert.equal(world.dialogs[0].open, false);
+  assert.equal(world.dialogs.length, 1);
+  assert.equal(world.widget, null);
+});
+
+test('/orca-workflow outside TUI mode keeps the notice', async (t) => {
+  const world = setupInlineList(t, { mode: 'rpc' });
+  await world.command();
+  assert.equal(world.dialogs.length, 0);
+  assert.match(world.ctx.notices[0].text, /requires interactive TUI mode/);
+});
+
 test('polling ticks cache workflow title and do not re-read plan.json on every tick', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);

@@ -15,8 +15,10 @@ import {
   buildRetainedWorkerProofOptions,
   deriveWindowState,
   isRetentionAllowed,
+  isWorkerProvenEnded,
   isWorkflowRetainedDispatch,
   proveWorkerEnded,
+  WORKER_ENDED_REASON,
 } from './window.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
@@ -333,6 +335,7 @@ export async function runCoordinator({
     const lastShowActivity = new Map();
     const lastReadText = new Map();
     const lastProbeAt = new Map();
+    const endedProbeDispatches = new Set();
 
     for (const step of plan.steps) {
       stepById.set(step.id, step);
@@ -3290,6 +3293,32 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
+    async function failEndedWorkerStep(stepId, st, endedAt) {
+      const proof = await proveWorkerEnded(orca, st, runId);
+      if (!proof.ended) {
+        return false;
+      }
+      st.status = 'failed';
+      st.reason = WORKER_ENDED_REASON;
+      st.reasons = [WORKER_ENDED_REASON];
+      st.endedAt = endedAt;
+      st.window = proof.window;
+      st.question = null;
+      st.stalled = false;
+      st.agentWait = undefined;
+      await tryReleaseFailedStepWriteLock(stepId);
+      store.appendEvent(workflowId, {
+        type: 'step_failed',
+        runId,
+        stepId,
+        attempt: st.attempt,
+        taskId: st.taskId ?? undefined,
+        dispatchId: st.dispatchId,
+        payload: { reasons: st.reasons },
+      });
+      return true;
+    }
+
     async function probeActiveSteps() {
       if (orca === null) {
         return false;
@@ -3309,6 +3338,7 @@ export async function runCoordinator({
           continue;
         }
         lastProbeAt.set(st.dispatchId, nowMs);
+        const endedAtPreviousProbe = endedProbeDispatches.delete(st.dispatchId);
 
         let showInfo = null;
         let sawActivity = false;
@@ -3332,6 +3362,16 @@ export async function runCoordinator({
           }
         } catch {
           showInfo = null;
+        }
+
+        const looksEnded = consecutiveCheckErrors === 0 && showInfo !== null && showInfo.state !== 'succeeded' &&
+          (showInfo.state === 'failed' || showInfo.state === 'stopped' || isWorkerProvenEnded(showInfo));
+        if (looksEnded) {
+          endedProbeDispatches.add(st.dispatchId);
+          if (endedAtPreviousProbe && await failEndedWorkerStep(stepId, st, nowIso)) {
+            changed = true;
+            continue;
+          }
         }
 
         const wait = showInfo?.observation?.agentWait;

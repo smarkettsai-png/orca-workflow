@@ -59,12 +59,19 @@ function charDisplayWidth(codePoint) {
         codePoint === 0x2329 ||
         codePoint === 0x232a ||
         (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+        (codePoint >= 0x2630 && codePoint <= 0x2637) ||
+        (codePoint >= 0x268a && codePoint <= 0x268f) ||
+        (codePoint >= 0xa960 && codePoint <= 0xa97c) ||
         (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
         (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
         (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
         (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
         (codePoint >= 0xff00 && codePoint <= 0xff60) ||
         (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+        (codePoint >= 0x16fe0 && codePoint <= 0x18df2) ||
+        (codePoint >= 0x1aff0 && codePoint <= 0x1b2fb) ||
+        (codePoint >= 0x1d300 && codePoint <= 0x1d376) ||
+        (codePoint >= 0x1f200 && codePoint <= 0x1f265) ||
         (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
         (codePoint >= 0x20000 && codePoint <= 0x3fffd))) ||
     EMOJI_PRESENTATION.test(String.fromCodePoint(codePoint))
@@ -1866,6 +1873,7 @@ export function createWorkflowScreenController({
   takeoverFn,
   onClose = () => {},
   now = () => Date.now(),
+  initialWorkflowId = null,
 } = {}) {
   const listCache = new Map();
   let state = createScreenState({
@@ -2291,6 +2299,13 @@ export function createWorkflowScreenController({
     }
   }
 
+  const initialIndex = state.workflows.findIndex((row) => row.workflowId === initialWorkflowId);
+  if (initialIndex >= 0) {
+    state = handleScreenKey({ ...state, listIndex: initialIndex }, 'enter').state;
+    refreshWorkflowData(initialWorkflowId, { force: true });
+    void refreshRetry();
+  }
+
   return {
     getState() {
       return state;
@@ -2362,6 +2377,7 @@ export async function openWorkflowScreen({
   takeoverFn,
   onControlSubmitted = null,
   refreshMs = 500,
+  initialWorkflowId = null,
 }) {
   if (ctx?.mode !== 'tui' || typeof ctx?.ui?.custom !== 'function') {
     ctx?.ui?.notify?.(
@@ -2401,6 +2417,7 @@ export async function openWorkflowScreen({
       submitControlFn,
       takeoverFn,
       onControlSubmitted,
+      initialWorkflowId,
       onChange() {
         tui?.requestRender?.();
       },

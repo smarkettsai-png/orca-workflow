@@ -20,11 +20,13 @@ import {
   getStepTitles,
   getWorkflowTitle,
 } from './format.js';
+import { createInlineList } from './inline-list.js';
 import { buildAgentPlan } from './plan.js';
-import { openWorkflowScreen, stripAnsi, truncateLine, wrapLine } from './screen.js';
+import { openWorkflowScreen, parseTerminalKey, stripAnsi, truncateLine, wrapLine } from './screen.js';
 
 const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DORMANT_CHECK_TICKS = 5;
+const LIST_WIDGET_KEY = 'orca-workflow';
 
 const ORCA_AGENT_PARAMETERS = {
   type: 'object',
@@ -68,6 +70,19 @@ const ORCA_WORKFLOW_PARAMETERS = {
 
 function statusKeyFor(workflowId) {
   return `orca-workflow:${workflowId}`;
+}
+
+function canOpenDialog(ctx) {
+  return ctx?.mode === 'tui' && typeof ctx.ui?.custom === 'function';
+}
+
+function canShowWidget(ctx) {
+  return ctx?.mode === 'tui' && typeof ctx.ui?.setWidget === 'function';
+}
+
+function editorHasFocus(tui) {
+  const focused = tui?.focusedComponent;
+  return !focused || (typeof focused.getText === 'function' && typeof focused.setText === 'function');
 }
 
 function cleanSingleLine(text) {
@@ -277,6 +292,204 @@ export function createOrcaWorkflowExtension({
     let timer = null;
     let tickSeq = 0;
     const watched = new Map();
+    let list = null;
+    let listTui = null;
+    let widgetShown = false;
+    let openDialog = null;
+    let closeFocusedList = null;
+
+    function redrawList() {
+      listTui?.requestRender?.();
+    }
+
+    function createList(ctx, sessionId) {
+      return createInlineList({
+        store,
+        sessionId,
+        getOrca: getOrcaClient,
+        env,
+        home: resolvedHome,
+        submitControlFn,
+        onChange: redrawList,
+        notify: (message) => ctx.ui.notify(message, 'warning'),
+        openWorkflow(workflowId) {
+          if (closeFocusedList !== null) {
+            closeFocusedList(workflowId);
+            return undefined;
+          }
+          return withDialog(() => openScreen(ctx, sessionId, workflowId));
+        },
+      });
+    }
+
+    function syncWidget() {
+      if (!canShowWidget(activeCtx)) {
+        return;
+      }
+      const wanted = openDialog === null && list !== null && list.hasLiveRows();
+      if (wanted === widgetShown) {
+        return;
+      }
+      if (!wanted) {
+        activeCtx.ui.setWidget(LIST_WIDGET_KEY, undefined);
+        widgetShown = false;
+        return;
+      }
+      const shownList = list;
+      activeCtx.ui.setWidget(
+        LIST_WIDGET_KEY,
+        (tui, theme) => {
+          listTui = tui;
+          return {
+            render: (width) => shownList.render(width, { theme }),
+            invalidate() {},
+            handleMouse(event) {
+              return openDialog === null && editorHasFocus(tui) ? shownList.handleMouse(event) : undefined;
+            },
+          };
+        },
+        { placement: 'belowEditor' },
+      );
+      widgetShown = true;
+    }
+
+    function refreshList() {
+      try {
+        if (list === null) {
+          if (!canShowWidget(activeCtx)) {
+            return;
+          }
+          list = createList(activeCtx, activeSessionId);
+        } else if (list.refresh()) {
+          redrawList();
+        }
+        syncWidget();
+      } catch {
+        return;
+      }
+    }
+
+    function closeList() {
+      list?.dispose();
+      list = null;
+      openDialog = null;
+      try {
+        closeFocusedList?.();
+        syncWidget();
+      } catch {
+        return;
+      } finally {
+        closeFocusedList = null;
+        widgetShown = false;
+        listTui = null;
+      }
+    }
+
+    async function withDialog(run) {
+      if (openDialog !== null) {
+        return;
+      }
+      const dialog = {};
+      openDialog = dialog;
+      try {
+        syncWidget();
+        await run(() => openDialog === dialog);
+      } finally {
+        if (openDialog === dialog) {
+          openDialog = null;
+          refreshList();
+        }
+      }
+    }
+
+    function openFocusedList(ctx, focusedList) {
+      return ctx.ui.custom((tui, theme, keybindings, done) => {
+        let finished = false;
+        listTui = tui;
+
+        function finish(workflowId) {
+          if (finished) {
+            return;
+          }
+          finished = true;
+          closeFocusedList = null;
+          done(workflowId);
+        }
+        closeFocusedList = finish;
+
+        async function handleKey(key) {
+          try {
+            if ((await focusedList.handleKey(key)) === 'close') {
+              finish();
+            }
+          } catch {
+            ctx.ui.notify('That action failed. Try again.', 'warning');
+          }
+        }
+
+        return {
+          focused: true,
+          render: (width) => focusedList.render(width, { focused: true, theme }),
+          handleInput(data) {
+            const key = finished ? null : parseTerminalKey(data, keybindings);
+            if (key !== null) {
+              void handleKey(key);
+            }
+          },
+          handleMouse: (event) => (finished ? undefined : focusedList.handleMouse(event)),
+          invalidate() {},
+          dispose() {
+            if (closeFocusedList === finish) {
+              closeFocusedList = null;
+            }
+            finished = true;
+          },
+        };
+      });
+    }
+
+    function openScreen(ctx, sessionId, initialWorkflowId = null) {
+      return openWorkflowScreen({
+        ctx,
+        store,
+        sessionId,
+        getOrca: getOrcaClient,
+        env,
+        home: resolvedHome,
+        submitControlFn,
+        takeoverFn,
+        initialWorkflowId,
+        onControlSubmitted({ workflowId, action, res, afterVersion }) {
+          if (action !== 'retry' && action !== 'resume') {
+            return;
+          }
+          try {
+            const source = store.readSource(workflowId);
+            if (!matchesSession(source, sessionId)) {
+              return;
+            }
+            watchWorkflow(workflowId, true, {
+              afterVersion: afterVersion ?? null,
+              pendingRequestId: res?.requestId ?? null,
+            });
+          } catch {
+            return;
+          }
+        },
+      });
+    }
+
+    function updateFooterStatus(ctx, workflowId, entry, snapshot) {
+      if (canShowWidget(ctx) || entry.lastSeq === snapshot.lastSeq) {
+        return;
+      }
+      entry.lastSeq = snapshot.lastSeq;
+      entry.hasStatus = true;
+      ctx.ui.setStatus(
+        statusKeyFor(workflowId),
+        formatWorkflowStatusLine(entry.title, snapshot, entry.stepTitles),
+      );
+    }
 
     function stopTimer() {
       if (timer !== null) {
@@ -454,6 +667,7 @@ export function createOrcaWorkflowExtension({
     }
 
     function tick() {
+      refreshList();
       if (activeCtx === null || activeSessionId === null) {
         return;
       }
@@ -534,14 +748,7 @@ export function createOrcaWorkflowExtension({
 
           if (!settled) {
             entry.seenLive = true;
-            if (entry.lastSeq !== snapshot.lastSeq) {
-              entry.lastSeq = snapshot.lastSeq;
-              entry.hasStatus = true;
-              ctx.ui.setStatus(
-                statusKeyFor(workflowId),
-                formatWorkflowStatusLine(entry.title, snapshot, entry.stepTitles),
-              );
-            }
+            updateFooterStatus(ctx, workflowId, entry, snapshot);
             continue;
           }
 
@@ -562,14 +769,7 @@ export function createOrcaWorkflowExtension({
               entry.awaitingDelivery = null;
               entry.notified = false;
             }
-            if (entry.lastSeq !== snapshot.lastSeq) {
-              entry.lastSeq = snapshot.lastSeq;
-              entry.hasStatus = true;
-              ctx.ui.setStatus(
-                statusKeyFor(workflowId),
-                formatWorkflowStatusLine(entry.title, snapshot, entry.stepTitles),
-              );
-            }
+            updateFooterStatus(ctx, workflowId, entry, snapshot);
             const outcome = deliverResult({
               store,
               workflowId,
@@ -724,35 +924,20 @@ export function createOrcaWorkflowExtension({
 
     if (typeof pi.registerCommand === 'function') {
       pi.registerCommand('orca-workflow', {
-        description: 'Open the orca-workflow management screen.',
+        description: 'Open the orca-workflow list.',
         handler: async (_args, ctx) => {
           const sessionId = ctx?.sessionManager?.getSessionId?.() ?? activeSessionId;
-          await openWorkflowScreen({
-            ctx,
-            store,
-            sessionId,
-            getOrca: getOrcaClient,
-            env,
-            home: resolvedHome,
-            submitControlFn,
-            takeoverFn,
-            onControlSubmitted({ workflowId, action, res, afterVersion }) {
-              if (action !== 'retry' && action !== 'resume') {
-                return;
-              }
-              try {
-                const source = store.readSource(workflowId);
-                if (!matchesSession(source, sessionId)) {
-                  return;
-                }
-                watchWorkflow(workflowId, true, {
-                  afterVersion: afterVersion ?? null,
-                  pendingRequestId: res?.requestId ?? null,
-                });
-              } catch {
-                return;
-              }
-            },
+          if (!canOpenDialog(ctx)) {
+            await openScreen(ctx, sessionId);
+            return;
+          }
+          await withDialog(async (isCurrent) => {
+            list ??= createList(ctx, sessionId);
+            list.refresh();
+            const workflowId = await openFocusedList(ctx, list);
+            if (workflowId !== undefined && isCurrent()) {
+              await openScreen(ctx, sessionId, workflowId);
+            }
           });
         },
       });
@@ -823,10 +1008,12 @@ export function createOrcaWorkflowExtension({
 
     pi.on('session_start', (event, ctx) => {
       stopTimer();
+      closeList();
       watched.clear();
       tickSeq = 0;
       activeCtx = ctx;
       activeSessionId = ctx.sessionManager.getSessionId() ?? null;
+      refreshList();
 
       if (activeSessionId !== null) {
         let workflows = [];
@@ -855,6 +1042,7 @@ export function createOrcaWorkflowExtension({
 
     pi.on('session_shutdown', () => {
       stopTimer();
+      closeList();
       activeCtx = null;
       activeSessionId = null;
       watched.clear();
