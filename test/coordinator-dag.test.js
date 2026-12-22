@@ -2245,3 +2245,238 @@ test('skipped leaf step with no dependents makes the workflow failed', async () 
     temp.cleanup();
   }
 });
+
+test('pending write step waits for skipped peer lock, re-probes until end is proven, then runs before workflow fails', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  const runId = 'run_peer_lock_recover';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    maxParallel: 2,
+    steps: [
+      { id: 'a', agent: 'antigravity', task: 'Write A.', access: 'write', paths: ['src'], accept: 'review' },
+      { id: 'b', agent: 'antigravity', task: 'Write B.', access: 'write', paths: ['src'], accept: 'review' },
+    ],
+  });
+  const baseRules = [
+    ...bindRules(runId),
+    workerStartRule(runId, 'ctx_a', 'task_a'),
+    workerStartRule(runId, 'ctx_b', 'task_b'),
+  ];
+  const aLiveShow = {
+    match: ['orchestration', 'worker-show'],
+    matchContains: ['ctx_a'],
+    stdout: {
+      ok: true,
+      result: {
+        runId, dispatchId: 'ctx_a', taskId: 'task_a', terminal: 'term_ctx_a',
+        state: 'running', workspace: 'ws_1::ws', liveness: 'alive', terminalState: 'active',
+        observation: { exactWorker: true },
+      },
+    },
+  };
+  const aEndedShow = {
+    match: ['orchestration', 'worker-show'],
+    matchContains: ['ctx_a'],
+    stdout: {
+      ok: true,
+      result: {
+        runId, dispatchId: 'ctx_a', taskId: 'task_a', terminal: 'term_ctx_a',
+        state: 'succeeded', workspace: 'ws_1::ws', liveness: 'exited', terminalState: 'released',
+        observation: { exactWorker: true },
+      },
+    },
+  };
+  const checkMsg = (messages) => ({
+    match: ['orchestration', 'check'],
+    stdout: { ok: true, result: { messages } },
+    exitCode: 0,
+  });
+  const updateScenario = (rules) => {
+    const tmp = `${fake.scenarioPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(rules, null, 2), 'utf8');
+    fs.renameSync(tmp, fake.scenarioPath);
+  };
+  const aDone = doneMessage({
+    id: 'msg_a_done',
+    dispatchId: 'ctx_a',
+    taskId: 'task_a',
+    report: { summary: 'A done', evidence: ['a'], checks: [], blockers: [] },
+  });
+  const bDone = doneMessage({
+    id: 'msg_b_done',
+    dispatchId: 'ctx_b',
+    taskId: 'task_b',
+    report: { summary: 'B done', evidence: ['b'], checks: [], blockers: [] },
+  });
+  const fake = makeFakeOrca([...baseRules, aLiveShow, checkMsg([aDone])], {
+    env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_peer_lock_recover' },
+  });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  let settled = false;
+  runPromise.finally(() => { settled = true; });
+  try {
+    const waitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.a?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'step a awaiting_acceptance');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_skip_a',
+      action: 'skip',
+      stepId: 'a',
+      expectedAttempt: waitSnap.steps.a.attempt,
+      snapshotSeq: waitSnap.lastSeq,
+      params: {},
+    });
+    const waitingSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      if (!snap) return null;
+      if (settled) return snap;
+      return snap.steps?.a?.status === 'skipped' &&
+        snap.steps?.a?.lockHeld === true &&
+        snap.steps?.b?.status === 'pending' &&
+        typeof snap.steps?.b?.reason === 'string' &&
+        snap.steps.b.reason.length > 0
+        ? snap
+        : null;
+    }, 'step b waiting with visible reason on step a lock');
+    assert.equal(settled, false);
+    assert.equal(waitingSnap.steps.a.lockHeld, true);
+    assert.equal(waitingSnap.steps.b.status, 'pending');
+    assert.match(waitingSnap.steps.b.reason, /Waiting for write lock.*a/i);
+
+    updateScenario([...baseRules, aEndedShow, checkMsg([bDone])]);
+    const bWaitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      if (!snap) return null;
+      if (settled) return snap;
+      return snap.steps?.b?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'step b awaiting_acceptance after peer lock released');
+    assert.equal(settled, false);
+    assert.equal(bWaitSnap.steps.b.status, 'awaiting_acceptance');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_accept_b',
+      action: 'accept',
+      stepId: 'b',
+      expectedAttempt: bWaitSnap.steps.b.attempt,
+      snapshotSeq: bWaitSnap.lastSeq,
+      params: {},
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'failed');
+    assert.equal(out.result.steps.a.status, 'skipped');
+    assert.equal(out.result.steps.b.status, 'accepted');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 2);
+    assert.ok(fake.readCalls().filter((c) => c.argv[1] === 'worker-show' && c.argv.includes('ctx_a')).length >= 2);
+  } finally {
+    if (!settled) {
+      store.appendControlRequest(workflowId, {
+        requestId: 'req_stop_cleanup',
+        action: 'stop',
+        params: {},
+      });
+      await Promise.race([Promise.allSettled([runPromise]), sleep(4000)]);
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('pending write step stays visibly waiting when rejected peer lock is never proven ended, and stop cancels cleanly', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  const runId = 'run_peer_lock_unproven';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    maxParallel: 2,
+    steps: [
+      { id: 'a', agent: 'antigravity', task: 'Write A.', access: 'write', paths: ['src'], accept: 'review' },
+      { id: 'b', agent: 'antigravity', task: 'Write B.', access: 'write', paths: ['src'], accept: 'review' },
+    ],
+  });
+  const aDone = doneMessage({
+    id: 'msg_a_done',
+    dispatchId: 'ctx_a',
+    taskId: 'task_a',
+    report: { summary: 'A done', evidence: ['a'], checks: [], blockers: [] },
+  });
+  const fake = makeFakeOrca([
+    ...bindRules(runId),
+    workerStartRule(runId, 'ctx_a', 'task_a'),
+    workerStartRule(runId, 'ctx_b', 'task_b'),
+    {
+      match: ['orchestration', 'worker-show'],
+      matchContains: ['ctx_a'],
+      stdout: {
+        ok: true,
+        result: {
+          runId, dispatchId: 'ctx_a', taskId: 'task_a', terminal: 'term_ctx_a',
+          state: 'running', workspace: 'ws_1::ws', liveness: 'alive', terminalState: 'active',
+          observation: { exactWorker: true },
+        },
+      },
+    },
+    {
+      match: ['orchestration', 'check'],
+      stdout: { ok: true, result: { messages: [aDone] } },
+      exitCode: 0,
+    },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_peer_lock_unproven' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  let settled = false;
+  runPromise.finally(() => { settled = true; });
+  try {
+    const waitSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.a?.status === 'awaiting_acceptance' ? snap : null;
+    }, 'step a awaiting_acceptance');
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_reject_a',
+      action: 'reject',
+      stepId: 'a',
+      expectedAttempt: waitSnap.steps.a.attempt,
+      snapshotSeq: waitSnap.lastSeq,
+      params: { reason: 'needs rework' },
+    });
+    const waitingSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      if (!snap) return null;
+      if (settled) return snap;
+      return snap.steps?.a?.status === 'failed' &&
+        snap.steps?.a?.lockHeld === true &&
+        snap.steps?.b?.status === 'pending' &&
+        typeof snap.steps?.b?.reason === 'string' &&
+        snap.steps.b.reason.length > 0
+        ? snap
+        : null;
+    }, 'step b visibly waiting on rejected peer lock');
+    assert.equal(settled, false);
+    assert.equal(waitingSnap.steps.a.lockHeld, true);
+    assert.equal(waitingSnap.steps.b.status, 'pending');
+    assert.match(waitingSnap.steps.b.reason, /Waiting for write lock.*a/i);
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stop_peer_wait',
+      action: 'stop',
+      params: {},
+    });
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.b.status, 'cancelled');
+    assert.equal(store.readSnapshot(workflowId).steps.a.lockHeld, true);
+    assert.ok(out.result.pendingCleanup.some((entry) => entry.dispatchId === 'ctx_a'));
+  } finally {
+    if (!settled) {
+      store.appendControlRequest(workflowId, {
+        requestId: 'req_stop_cleanup',
+        action: 'stop',
+        params: {},
+      });
+      await Promise.race([Promise.allSettled([runPromise]), sleep(4000)]);
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

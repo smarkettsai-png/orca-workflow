@@ -263,6 +263,7 @@ export async function runCoordinator({
     const dispatchToStepId = new Map();
     const oldDispatchIds = new Set();
     const lockBlockedSteps = new Map();
+    const lastLockProbeAt = new Map();
     const lastShowActivity = new Map();
     const lastReadText = new Map();
     const lastProbeAt = new Map();
@@ -854,6 +855,58 @@ export async function runCoordinator({
       return isRetentionAllowed(step, analyzeStepRetention(events, stepId), dispatchId, terminal);
     }
 
+    function canAllowAutoKeptOpenForStop(stepId, st) {
+      const step = stepById.get(stepId);
+      const dispatchId = normalizeHandle(st?.dispatchId);
+      const taskId = normalizeHandle(st?.taskId);
+      const terminal = normalizeHandle(st?.terminal);
+      if (!step || !isAgyGatedStep(step) || !dispatchId || !taskId || !terminal ||
+          typeof runId !== 'string' || runId.length === 0 ||
+          typeof st?.attempt !== 'number' || !Number.isInteger(st.attempt) || st.attempt < 1) {
+        return false;
+      }
+      if (store.isWindowKeptOpen(workflowId, terminal)) {
+        return false;
+      }
+      const { events, tailCorrupt } = store.readEvents(workflowId);
+      if (tailCorrupt) {
+        return false;
+      }
+      const retention = analyzeStepRetention(events, stepId, runId);
+      if (retention.stepUserKept || retention.userKeptDispatches.has(dispatchId) ||
+          retention.userKeptTerminals.has(terminal)) {
+        return false;
+      }
+      const visited = new Set();
+      let expectedDispatchId = dispatchId;
+      let expectedTaskId = taskId;
+      let expectedAttempt = st.attempt;
+      while (true) {
+        if (visited.has(expectedDispatchId)) {
+          return false;
+        }
+        visited.add(expectedDispatchId);
+        const record = retention.dispatchRecords.get(expectedDispatchId);
+        if (!record || record.conflict || record.runId !== runId ||
+            record.attempt !== expectedAttempt || record.taskId !== expectedTaskId ||
+            record.terminal !== terminal ||
+            retention.attemptDispatches.get(record.attempt)?.size !== 1) {
+          return false;
+        }
+        if (record.type === 'gate_fix_dispatched' && record.mode === 'follow_up') {
+          if (!record.previousDispatchId || !record.previousTaskId ||
+              record.previousDispatchId === record.dispatchId || record.attempt < 2) {
+            return false;
+          }
+          expectedDispatchId = record.previousDispatchId;
+          expectedTaskId = record.previousTaskId;
+          expectedAttempt = record.attempt - 1;
+          continue;
+        }
+        return record.keptOpen === true;
+      }
+    }
+
     async function releaseRetainedWorker(st, expectedRun = runId) {
       if (typeof orca?.workerRelease !== 'function' || !normalizeHandle(st?.dispatchId)) {
         return { released: false, window: st?.window };
@@ -963,6 +1016,52 @@ export async function runCoordinator({
       return pendingCleanup;
     }
 
+    function mergePendingCleanup(...lists) {
+      const merged = [];
+      const seen = new Set();
+      for (const list of lists) {
+        for (const entry of list ?? []) {
+          const key = entry?.dispatchId ?? null;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(entry);
+          }
+        }
+      }
+      return merged;
+    }
+
+    async function safeCleanupRetainedAcceptedSteps() {
+      try {
+        return await cleanupRetainedAcceptedSteps();
+      } catch (error) {
+        const fallback = [];
+        const seen = new Set();
+        for (const [stepId, st] of stepStates) {
+          const step = stepById.get(stepId);
+          if (st.status !== 'accepted' || !isAgyGatedStep(step) ||
+              !normalizeHandle(st.dispatchId) || st.window !== 'retained' ||
+              seen.has(st.dispatchId)) {
+            continue;
+          }
+          let userKept = false;
+          try {
+            userKept = store.isWindowKeptOpen(workflowId, st.terminal);
+          } catch {
+            userKept = false;
+          }
+          if (!userKept) {
+            seen.add(st.dispatchId);
+            fallback.push(buildCleanupEntry(st.dispatchId));
+          }
+        }
+        process.stderr.write(
+          `Failed to clean up retained accepted steps for "${workflowId}": ${error.message}\n`,
+        );
+        return fallback;
+      }
+    }
+
     async function tryReleaseFailedStepWriteLock(stepId) {
       const step = stepById.get(stepId);
       const st = stepStates.get(stepId);
@@ -974,6 +1073,7 @@ export async function runCoordinator({
         !store.isWindowKeptOpen(workflowId, st.terminal) &&
         isWorkflowRetainedDispatch(step, events, stepId, st.dispatchId, st.terminal);
       const proof = await proveWorkerEnded(orca, st, runId, { allowReleaseRetained });
+      lastLockProbeAt.set(stepId, Date.now());
       if (proof.window !== undefined) {
         st.window = proof.window;
       }
@@ -1111,6 +1211,77 @@ export async function runCoordinator({
       return { steps };
     }
 
+    function sameWorkflowLockHoldersFor(stepId) {
+      const peers = conflictMap.get(stepId);
+      if (!peers) {
+        return [];
+      }
+      const holders = [];
+      for (const peerId of peers) {
+        const peer = stepStates.get(peerId);
+        if (!peer) {
+          continue;
+        }
+        if (WRITE_HOLDING_STATUSES.has(peer.status)) {
+          return [];
+        }
+        if (peer.lockHeld && RECLAIMABLE_WRITER_STATUSES.has(peer.status)) {
+          holders.push(peerId);
+        }
+      }
+      return holders;
+    }
+
+    function sameWorkflowLockWaitReasons(schedule) {
+      const blockedIds = new Set((schedule?.blocked ?? []).map((entry) => entry.stepId));
+      const reasons = new Map();
+      for (const [stepId, st] of stepStates) {
+        const step = stepById.get(stepId);
+        if (st.status !== 'pending' || step.access !== 'write' || blockedIds.has(stepId)) {
+          continue;
+        }
+        const holders = sameWorkflowLockHoldersFor(stepId);
+        if (holders.length === 0) {
+          continue;
+        }
+        const detail = holders.length === 1
+          ? `step "${holders[0]}" (${stepStates.get(holders[0]).status})`
+          : holders.map((id) => `"${id}" (${stepStates.get(id).status})`).join(', ');
+        reasons.set(stepId, `Waiting for write lock held by ${detail}.`);
+      }
+      return reasons;
+    }
+
+    async function reprobeFinishedWriteLockHolders() {
+      const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      const blockedIds = new Set(schedule.blocked.map((entry) => entry.stepId));
+      const peerIds = new Set();
+      for (const [stepId, st] of stepStates) {
+        const step = stepById.get(stepId);
+        if (st.status !== 'pending' || step.access !== 'write' || blockedIds.has(stepId)) {
+          continue;
+        }
+        for (const holderId of sameWorkflowLockHoldersFor(stepId)) {
+          peerIds.add(holderId);
+        }
+      }
+      let changed = false;
+      const nowMs = Date.now();
+      for (const peerId of peerIds) {
+        const peer = stepStates.get(peerId);
+        if (!peer?.dispatchId || nowMs - (lastLockProbeAt.get(peerId) ?? 0) < LOCK_WAIT_BACKOFF_MS) {
+          continue;
+        }
+        const prevLockHeld = peer.lockHeld;
+        const prevWindow = peer.window;
+        await tryReleaseFailedStepWriteLock(peerId);
+        if (peer.lockHeld !== prevLockHeld || peer.window !== prevWindow) {
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
     function blockedMapFromSchedule(schedule) {
       const map = new Map();
       for (const entry of schedule.blocked) {
@@ -1118,6 +1289,11 @@ export async function runCoordinator({
       }
       for (const [stepId, reason] of lockBlockedSteps) {
         if (stepStates.get(stepId)?.status === 'pending' && !map.has(stepId)) {
+          map.set(stepId, reason);
+        }
+      }
+      for (const [stepId, reason] of sameWorkflowLockWaitReasons(schedule)) {
+        if (!map.has(stepId)) {
           map.set(stepId, reason);
         }
       }
@@ -1402,13 +1578,14 @@ export async function runCoordinator({
       return result;
     }
 
-    function hasLockWaitingSteps() {
+    function hasLockWaitingSteps(schedule = null) {
       for (const [stepId] of lockBlockedSteps) {
         if (stepStates.get(stepId)?.status === 'pending') {
           return true;
         }
       }
-      return false;
+      const effectiveSchedule = schedule ?? nextDispatchable(plan, schedulerState(), plan.maxParallel);
+      return sameWorkflowLockWaitReasons(effectiveSchedule).size > 0;
     }
 
     function collectActivePendingCleanup(excludeStepId = null) {
@@ -1503,7 +1680,7 @@ export async function runCoordinator({
         return { settleStatus: null, status: 'paused', schedule, blockedMap };
       }
 
-      const hasLockWaiting = hasLockWaitingSteps();
+      const hasLockWaiting = hasLockWaitingSteps(schedule);
       const hasDispatchableNow =
         nextDispatchable(plan, dispatchableSchedulerState(), plan.maxParallel).ready.length > 0;
       if (!hasRunningOrDispatching && !hasDispatchableNow && hasHumanWait) {
@@ -1668,9 +1845,11 @@ export async function runCoordinator({
         (st.status === 'awaiting_acceptance' && st.lockHeld));
       if (active.length === 0) {
         cancelUnfinishedSteps(stopReason);
+        const retainedCleanup = await safeCleanupRetainedAcceptedSteps();
         return settle({
           status: 'cancelled',
           reasons: [stopReason],
+          pendingCleanup: mergePendingCleanup(retainedCleanup),
           receipts: buildStopReceipts(req, remainingRequests, null),
         });
       }
@@ -1681,7 +1860,8 @@ export async function runCoordinator({
       const pendingCleanup = [];
       const stopErrors = [];
       for (const [stepId, st] of active) {
-        const proof = await proveWorkerEnded(orca, st, runId, { forStop: true });
+        const allowAutoKeptOpen = canAllowAutoKeptOpenForStop(stepId, st);
+        const proof = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
         if (proof.ended) {
           cancelStep(st, stopReason);
           st.window = proof.window;
@@ -1692,7 +1872,7 @@ export async function runCoordinator({
         const stepErrors = proof.error === undefined ? [] : [proof.error];
         let stopAttempted = false;
         let stopProvenResult = false;
-        if (proof.authorizedToStop) {
+        if (proof.authorizedToStop && (!allowAutoKeptOpen || !store.isWindowKeptOpen(workflowId, st.terminal))) {
           stopAttempted = true;
           try {
             const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
@@ -1710,7 +1890,7 @@ export async function runCoordinator({
         }
 
         if (stopAttempted) {
-          const proof2 = await proveWorkerEnded(orca, st, runId, { forStop: true });
+          const proof2 = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
           if (proof2.ended) {
             cancelStep(st, stopReason);
             st.window = proof2.window;
@@ -1729,11 +1909,13 @@ export async function runCoordinator({
         pendingCleanup.push(buildCleanupEntry(st.dispatchId));
       }
 
+      const retainedCleanup = await safeCleanupRetainedAcceptedSteps();
       if (pendingCleanup.length === 0) {
         cancelUnfinishedSteps(stopReason);
         return settle({
           status: 'cancelled',
           reasons: [stopReason],
+          pendingCleanup: mergePendingCleanup(retainedCleanup),
           receipts: buildStopReceipts(req, remainingRequests, null),
         });
       }
@@ -1741,7 +1923,7 @@ export async function runCoordinator({
       return settle({
         status: 'unknown',
         reasons: ['stop not proven', ...new Set(stopErrors)],
-        pendingCleanup,
+        pendingCleanup: mergePendingCleanup(pendingCleanup, retainedCleanup),
         receipts: buildStopReceipts(req, remainingRequests, 'stop not proven'),
       });
     }
@@ -2295,8 +2477,11 @@ export async function runCoordinator({
             continue;
           }
           if (ACTIVE_STEP_STATUSES.has(st.status)) {
-            const proof = await proveWorkerEnded(orca, st, runId, { forStop: true });
-            if (!proof.ended && !proof.authorizedToStop) {
+            const allowAutoKeptOpen = canAllowAutoKeptOpenForStop(req.stepId, st);
+            const proof = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
+            const canCallStop = proof.authorizedToStop &&
+              (!allowAutoKeptOpen || !store.isWindowKeptOpen(workflowId, st.terminal));
+            if (!proof.ended && !canCallStop) {
               store.appendEvent(workflowId, {
                 type: 'step_skip_rejected',
                 ...(runId !== null ? { runId } : {}),
@@ -2310,7 +2495,7 @@ export async function runCoordinator({
             }
             let stopResult;
             try {
-              if (proof.authorizedToStop) {
+              if (canCallStop) {
                 stopResult = await orca.workerStop({ dispatch: st.dispatchId });
               }
             } catch (error) {
@@ -3139,10 +3324,14 @@ export async function runCoordinator({
         try {
           const readInfo = await orca.workerRead({ dispatchId: st.dispatchId, maxBytes: 4096 });
           const prevText = lastReadText.get(st.dispatchId);
-          if (prevText !== undefined && readInfo.text !== prevText) {
+          lastReadText.set(st.dispatchId, readInfo.text);
+          if (prevText === undefined) {
+            if (!sawActivity) {
+              continue;
+            }
+          } else if (readInfo.text !== prevText) {
             sawActivity = true;
           }
-          lastReadText.set(st.dispatchId, readInfo.text);
         } catch {
           lastReadText.delete(st.dispatchId);
         }
@@ -4148,6 +4337,9 @@ export async function runCoordinator({
         if (repairResult.changed) {
           stateChanged = true;
         }
+        if (await reprobeFinishedWriteLockHolders()) {
+          stateChanged = true;
+        }
       }
 
       let evaluation = evaluateWorkflow();
@@ -4170,14 +4362,15 @@ export async function runCoordinator({
         lastWrittenStatus = evaluation.status;
       }
 
+      const lockWaiting = hasLockWaitingSteps(evaluation.schedule);
       if (activeSteps().length === 0) {
-        await sleep(hasLockWaitingSteps() ? LOCK_WAIT_BACKOFF_MS : CONTROL_POLL_INTERVAL_MS);
+        await sleep(lockWaiting ? LOCK_WAIT_BACKOFF_MS : CONTROL_POLL_INTERVAL_MS);
         continue;
       }
 
       const effectiveCheckTimeout = Math.max(
         50,
-        Math.min(checkTimeoutMs, stallAfterMs),
+        Math.min(checkTimeoutMs, stallAfterMs, ...(lockWaiting ? [LOCK_WAIT_BACKOFF_MS] : [])),
       );
 
       let messages;

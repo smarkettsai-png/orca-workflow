@@ -262,13 +262,21 @@ async function isOperatorClosed(orca, step, show, window) {
   return (await checkTerminalStopped(orca, step.terminal)).operatorClosed === true;
 }
 
-function canStopWorker(show, step) {
+function canStopWorker(show, step, { allowAutoKeptOpen = false } = {}) {
   const terminalState = show.terminalState?.trim().toLowerCase();
+  const terminalAllowed = terminalState === undefined ||
+    LIVE_TERMINAL_STATES.has(terminalState) ||
+    (allowAutoKeptOpen && RETAINED_TERMINAL_STATES.has(terminalState));
+  const showWindowAllowed = show.window === undefined ||
+    show.window === 'open' ||
+    (allowAutoKeptOpen && show.window === 'retained');
+  const stepWindowAllowed = step.window !== 'retained' || allowAutoKeptOpen;
   return isNonEmptyId(step.terminal) && show.observation?.exactWorker === true &&
     LIVE_LIVENESS_STATES.has(show.liveness?.trim().toLowerCase()) &&
-    (terminalState === undefined || LIVE_TERMINAL_STATES.has(terminalState)) &&
-    (show.window === undefined || show.window === 'open') &&
-    step.window !== 'retained' && !hasWorkerOwnershipVeto(show);
+    terminalAllowed &&
+    showWindowAllowed &&
+    stepWindowAllowed &&
+    !hasOwnershipVeto(show, { allowRetained: allowAutoKeptOpen });
 }
 
 export async function proveWorkerEnded(
@@ -277,6 +285,7 @@ export async function proveWorkerEnded(
   runId,
   {
     forStop = false,
+    allowAutoKeptOpen = false,
     allowReleaseRetained = false,
     allowAcceptedSettledRetained = false,
     expectedFollowUpChain = null,
@@ -310,7 +319,7 @@ export async function proveWorkerEnded(
     }
     return {
       ...unproven,
-      authorizedToStop: forStop && canStopWorker(show, step),
+      authorizedToStop: forStop && canStopWorker(show, step, { allowAutoKeptOpen }),
       releasableRetained:
         (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
         (allowAcceptedSettledRetained && !forStop &&

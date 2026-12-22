@@ -2369,3 +2369,268 @@ test('another running step completes while a gate repair is deferred', async () 
     temp.cleanup();
   }
 });
+
+test('stop and active-step skip succeed on exact owned live auto-kept gated AGY step', async () => {
+  for (const mode of ['stop_active_show', 'stop_retained_show', 'skip_retained_show']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = `run_autokept_${mode}`;
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [
+      {
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Gated AGY step.',
+        access: 'read',
+        accept: 'report',
+        gate: { command: nodeCommand('process.exit(0)') },
+      },
+    ]);
+    const showResult = mode === 'stop_active_show'
+      ? {
+          runId, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1',
+          state: 'running', workspace: 'ws::current', liveness: 'alive', terminalState: 'active',
+          observation: { exactWorker: true },
+        }
+      : {
+          runId, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1',
+          state: 'running', workspace: 'ws::current', liveness: 'alive', terminalState: 'retained',
+          window: 'retained', keptOpen: true, owned: true, observation: { exactWorker: true },
+        };
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: { ok: true, result: { dispatchId: 'ctx_1', taskId: 'task_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_1', workspace: 'ws::current', keptOpen: true } },
+        exitCode: 0,
+      },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1', '--full'], stdout: { ok: true, result: showResult }, exitCode: 0 },
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_${mode}` } });
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+    let settled = false;
+    runPromise.finally(() => { settled = true; });
+    try {
+      const runningSnap = await waitForCondition(() => {
+        const snap = store.readSnapshot(workflowId);
+        return snap?.steps?.edit?.status === 'running' ? snap : null;
+      }, `${mode} running`);
+      assert.equal(runningSnap.steps.edit.window, 'retained', mode);
+      if (mode === 'skip_retained_show') {
+        await submitControl({ store, workflowId, action: 'skip', stepId: 'edit', expectedAttempt: runningSnap.steps.edit.attempt });
+        const out = await runPromise;
+        assert.equal(out.status, 'failed', mode);
+        assert.equal(out.result.steps.edit.status, 'skipped', mode);
+      } else {
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'cancelled', mode);
+        assert.equal(out.result.steps.edit.status, 'cancelled', mode);
+        assert.deepEqual(out.result.pendingCleanup, [], mode);
+      }
+      assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 1, mode);
+    } finally {
+      if (!settled) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('stop refuses user-kept or borrowed auto-kept gated AGY terminals', async () => {
+  for (const mode of ['user_keep_store', 'user_keep_event', 'borrowed', 'unowned', 'inexact']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = `run_refuse_${mode}`;
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [
+      {
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Gated AGY step.',
+        access: 'read',
+        accept: 'report',
+        gate: { command: nodeCommand('process.exit(0)') },
+      },
+    ]);
+    const showResult = {
+      runId, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1',
+      state: 'running', workspace: 'ws::current', liveness: 'alive', terminalState: 'retained',
+      window: 'retained', keptOpen: true,
+      owned: mode !== 'unowned',
+      borrowed: mode === 'borrowed',
+      observation: { exactWorker: mode !== 'inexact' },
+    };
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: { ok: true, result: { dispatchId: 'ctx_1', taskId: 'task_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_1', workspace: 'ws::current', keptOpen: true } },
+        exitCode: 0,
+      },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1', '--full'], stdout: { ok: true, result: showResult }, exitCode: 0 },
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_refuse_${mode}` } });
+    let runPromise = null;
+    let settled = true;
+    try {
+      if (mode === 'user_keep_event') {
+        store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_prev' } });
+        store.appendEvent(workflowId, { type: 'dispatch_intent', runId, stepId: 'edit', attempt: 1, agent: 'antigravity', payload: { specFile: 'spec.md' } });
+        store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', workspace: 'ws::current', agent: 'antigravity', keptOpen: true } });
+        store.appendEvent(workflowId, { type: 'window_kept_open', runId, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', payload: { window: 'retained' } });
+        store.writeSnapshot(workflowId, {
+          status: 'running',
+          runId,
+          coordinatorTerminal: 'term_prev',
+          steps: {
+            edit: { status: 'running', attempt: 1, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', window: 'retained', reason: null },
+          },
+        });
+        settled = false;
+        runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+        runPromise.finally(() => { settled = true; });
+        await waitForCondition(() => store.readSnapshot(workflowId)?.coordinatorTerminal === `term_coord_refuse_${mode}`, `${mode} resumed`);
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'unknown', mode);
+        assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 0, mode);
+        continue;
+      }
+      settled = false;
+      runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+      runPromise.finally(() => { settled = true; });
+      await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.edit?.status === 'running', `${mode} running`);
+      if (mode === 'user_keep_store') {
+        store.keepWindowOpen(workflowId, 'term_1');
+      }
+      await submitControl({ store, workflowId, action: 'stop' });
+      const out = await runPromise;
+      assert.equal(out.status, 'unknown', mode);
+      assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 0, mode);
+    } finally {
+      if (!settled && runPromise) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('stop releases retained accepted gated AGY step on cancelled settle and merges pendingCleanup without duplicates', async () => {
+  for (const mode of ['cancelled_release', 'unknown_merge', 'no_active_report_failure']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = `run_stop_cleanup_${mode}`;
+    const steps = [
+      { id: 'a', agent: 'antigravity', task: 'Gated A.', access: 'read', accept: 'report', gate: { command: nodeCommand('process.exit(0)') } },
+      { id: 'b', agent: 'antigravity', task: 'Run B.', access: 'read', accept: 'report', dependsOn: ['a'] },
+    ];
+    const { store, workflowId } = initWorkflow(temp.home, workspace, steps);
+    const aDone = doneMessage({ id: 'msg_a', dispatchId: 'ctx_a', taskId: 'task_a' });
+    const aShow = {
+      match: ['orchestration', 'worker-show'],
+      matchContains: ['ctx_a', '--full'],
+      stdout: mode === 'no_active_report_failure'
+        ? { ok: false, error: { code: 'show_failed', message: 'show boom' } }
+        : {
+            ok: true,
+            result: {
+              runId, dispatchId: 'ctx_a', taskId: 'task_a', terminal: 'term_a',
+              state: 'succeeded', workspace: 'ws::current', liveness: 'exited',
+              terminalState: 'retained', keptOpen: true, observation: { exactWorker: true },
+            },
+          },
+      exitCode: mode === 'no_active_report_failure' ? 1 : 0,
+    };
+    const bShow = {
+      match: ['orchestration', 'worker-show'],
+      matchContains: ['ctx_b', '--full'],
+      stdout: {
+        ok: true,
+        result: {
+          runId, dispatchId: 'ctx_b', taskId: 'task_b', terminal: 'term_b',
+          state: 'running', workspace: 'ws::current', liveness: 'alive', terminalState: 'active',
+          observation: { exactWorker: mode !== 'unknown_merge' },
+        },
+      },
+    };
+    const aRelease = {
+      match: ['orchestration', 'worker-release'],
+      matchContains: ['ctx_a'],
+      stdout: mode === 'unknown_merge'
+        ? { ok: false, error: { code: 'release_failed', message: 'release boom' } }
+        : { ok: true, result: { dispatchId: 'ctx_a', state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } },
+      exitCode: mode === 'unknown_merge' ? 1 : 0,
+    };
+    const baseRules = [
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      {
+        match: ['orchestration', 'worker-start'],
+        once: true,
+        stdout: { ok: true, result: { dispatchId: 'ctx_a', taskId: 'task_a', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_a', workspace: 'ws::current', keptOpen: true } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        once: true,
+        stdout: { ok: true, result: { dispatchId: 'ctx_b', taskId: 'task_b', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_b', workspace: 'ws::current' } },
+        exitCode: 0,
+      },
+      aShow,
+      bShow,
+      aRelease,
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_b'], stdout: { ok: true, result: { dispatchId: 'ctx_b', state: 'stopped', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+    ];
+    const checkRule = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+    const fake = makeFakeOrca([...baseRules, checkRule(mode === 'no_active_report_failure' ? [] : [aDone])], {
+      env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_sc_${mode}` },
+    });
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+    let settled = false;
+    runPromise.finally(() => { settled = true; });
+    try {
+      if (mode === 'no_active_report_failure') {
+        await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.a?.status === 'running', `${mode} a running`);
+        await submitControl({ store, workflowId, action: 'pause' });
+        await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'paused'), `${mode} paused`);
+        writeScenario(fake.scenarioPath, [...baseRules, checkRule([aDone])]);
+        await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.a?.status === 'accepted', `${mode} a accepted`);
+        assert.equal(store.readSnapshot(workflowId).steps.b.status, 'pending', mode);
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'cancelled', mode);
+        assert.deepEqual(out.result.pendingCleanup.map((e) => e.dispatchId), ['ctx_a'], mode);
+      } else {
+        await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.a?.status === 'accepted' && store.readSnapshot(workflowId)?.steps?.b?.status === 'running', `${mode} a accepted b running`);
+        writeScenario(fake.scenarioPath, [...baseRules, checkRule([])]);
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        if (mode === 'cancelled_release') {
+          assert.equal(out.status, 'cancelled', mode);
+          assert.equal(out.result.steps.a.window, 'released', mode);
+          assert.deepEqual(out.result.pendingCleanup, [], mode);
+          assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release' && c.argv.includes('ctx_a')).length, 1, mode);
+        } else {
+          assert.equal(out.status, 'unknown', mode);
+          assert.deepEqual(out.result.pendingCleanup.map((e) => e.dispatchId), ['ctx_b', 'ctx_a'], mode);
+        }
+      }
+    } finally {
+      if (!settled) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});

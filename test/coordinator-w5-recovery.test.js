@@ -1908,3 +1908,163 @@ test('takeover with an unknown step does not dispatch ready dependents and recor
   await runScenario({ withActiveStep: false });
   await runScenario({ withActiveStep: true });
 });
+
+test('first worker-read only records a baseline and healthy changing output never emits stall_suspected', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [{ id: 'slow', agent: 'antigravity', task: 'Slow work.', access: 'read', accept: 'report' }],
+  });
+
+  const fake = makeFakeOrca([
+    ...bindRules('run_stall_baseline_1'),
+    workerStartRule('run_stall_baseline_1', 'ctx_slow', 'task_slow'),
+    {
+      match: ['orchestration', 'check'],
+      delayMs: 90,
+      stdout: { ok: true, result: { messages: [] } },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'worker-show'],
+      stdout: workerShowFixture('run_stall_baseline_1', 'ctx_slow', 'task_slow', {
+        state: 'running',
+        stage: 'active',
+        liveness: 'alive',
+        terminalState: 'active',
+        observation: { agentWait: null },
+      }),
+      exitCode: 0,
+    },
+    { match: ['orchestration', 'worker-read'], once: true, stdout: { ok: true, result: { text: 'tick 1' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-read'], once: true, stdout: { ok: true, result: { text: 'tick 2' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-read'], once: true, stdout: { ok: true, result: { text: 'tick 3' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-read'], stdout: { ok: true, result: { text: 'tick 4' } }, exitCode: 0 },
+    {
+      match: ['orchestration', 'worker-stop'],
+      stdout: {
+        ok: true,
+        result: { dispatchId: 'ctx_slow', state: 'stopped', processAction: 'closed_agent_terminal' },
+      },
+      exitCode: 0,
+    },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stall_baseline' } });
+
+  const runPromise = runCoordinator({
+    workflowId,
+    home: temp.home,
+    env: fake.env,
+    stallAfterMs: 120,
+  });
+  try {
+    const initialSnap = await waitForCondition(() => {
+      const snap = store.readSnapshot(workflowId);
+      return snap?.steps?.slow?.dispatchId === 'ctx_slow' ? snap : null;
+    }, 'step started');
+    const initialLastActivityAt = initialSnap.steps.slow.lastActivityAt;
+
+    await waitForCondition(() => {
+      const readCount = fake.readCalls().filter((c) => c.argv[1] === 'worker-read').length;
+      const snap = store.readSnapshot(workflowId);
+      return readCount >= 2 && snap?.steps?.slow?.lastActivityAt !== initialLastActivityAt;
+    }, 'second worker-read updated lastActivityAt');
+
+    const stallEvents = store.readEvents(workflowId).events.filter((ev) => ev.type === 'stall_suspected');
+    assert.equal(stallEvents.length, 0);
+    assert.equal(store.readSnapshot(workflowId).steps.slow.stalled, false);
+  } finally {
+    const snap = store.readSnapshot(workflowId);
+    if (snap && snap.status === 'running') {
+      store.appendControlRequest(workflowId, {
+        requestId: 'req_stop_stall_baseline',
+        action: 'stop',
+        stepId: null,
+        expectedAttempt: null,
+        snapshotSeq: snap.lastSeq,
+        params: {},
+      });
+    }
+    await runPromise;
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('silent worker is not marked stalled on first worker-read but is reported on the next unchanged probe', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [{ id: 'slow', agent: 'antigravity', task: 'Slow work.', access: 'read', accept: 'report' }],
+  });
+
+  const fake = makeFakeOrca([
+    ...bindRules('run_stall_silent_1'),
+    workerStartRule('run_stall_silent_1', 'ctx_slow', 'task_slow'),
+    {
+      match: ['orchestration', 'check'],
+      delayMs: 90,
+      stdout: { ok: true, result: { messages: [] } },
+      exitCode: 0,
+    },
+    {
+      match: ['orchestration', 'worker-show'],
+      stdout: workerShowFixture('run_stall_silent_1', 'ctx_slow', 'task_slow', {
+        state: 'running',
+        stage: 'active',
+        liveness: 'alive',
+        terminalState: 'active',
+        observation: { agentWait: null },
+      }),
+      exitCode: 0,
+    },
+    { match: ['orchestration', 'worker-read'], once: true, stdout: { ok: true, result: { text: 'silent output' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-read'], once: true, delayMs: 250, stdout: { ok: true, result: { text: 'silent output' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-read'], stdout: { ok: true, result: { text: 'silent output' } }, exitCode: 0 },
+    {
+      match: ['orchestration', 'worker-stop'],
+      stdout: {
+        ok: true,
+        result: { dispatchId: 'ctx_slow', state: 'stopped', processAction: 'closed_agent_terminal' },
+      },
+      exitCode: 0,
+    },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stall_silent' } });
+
+  const runPromise = runCoordinator({
+    workflowId,
+    home: temp.home,
+    env: fake.env,
+    stallAfterMs: 120,
+  });
+  try {
+    await waitForCondition(
+      () => fake.readCalls().filter((c) => c.argv[1] === 'worker-read').length >= 2,
+      'second worker-read started',
+    );
+    assert.equal(store.readSnapshot(workflowId).steps.slow.stalled, false);
+    assert.equal(store.readEvents(workflowId).events.filter((ev) => ev.type === 'stall_suspected').length, 0);
+
+    await waitForCondition(
+      () => store.readSnapshot(workflowId)?.steps?.slow?.stalled === true,
+      'silent step marked stalled on second probe',
+    );
+    assert.equal(store.readEvents(workflowId).events.filter((ev) => ev.type === 'stall_suspected').length, 1);
+  } finally {
+    const snap = store.readSnapshot(workflowId);
+    if (snap && snap.status === 'running') {
+      store.appendControlRequest(workflowId, {
+        requestId: 'req_stop_stall_silent',
+        action: 'stop',
+        stepId: null,
+        expectedAttempt: null,
+        snapshotSeq: snap.lastSeq,
+        params: {},
+      });
+    }
+    await runPromise;
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
