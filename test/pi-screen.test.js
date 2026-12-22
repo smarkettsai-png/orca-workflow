@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   createScreenState,
@@ -9,7 +11,9 @@ import {
   orderSteps,
   parseTerminalKey,
   renderScreenLines,
+  truncateLine,
   visibleWidth,
+  wrapLine,
 } from '../src/pi/index.js';
 import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeTempHome } from './helpers/index.js';
@@ -1025,25 +1029,38 @@ test('Pi rechecks stale open dispatch without a new snapshot and ignores late pr
     const store = createStore(temp.home);
     const prep = { status: 'failed', attempt: 1, dispatchId: 'ctx_p', taskId: 't_p', window: 'open' };
     const workflowId = seedWorkflow(store, { plan: makeSamplePlan(), steps: { prep } });
+    let nowMs = Date.parse('2026-12-22T00:00:00.000Z');
     let resolveShow;
-    const orca = { workerShow: () => new Promise((resolve) => { resolveShow = resolve; }) };
-    const ctrl = createWorkflowScreenController({ store, getOrca: () => orca });
+    let showCalls = 0;
+    const orca = {
+      workerShow: () => new Promise((resolve) => {
+        showCalls += 1;
+        resolveShow = resolve;
+      }),
+    };
+    const ctrl = createWorkflowScreenController({ store, getOrca: () => orca, now: () => nowMs });
     await ctrl.handleKey('enter');
     const show = { ...prep, window: undefined, runId: 'run_screen', terminalState: 'released', liveness: 'exited' };
     resolveShow({ ...show, liveness: 'alive' });
     await new Promise(setImmediate);
     assert.doesNotMatch(ctrl.render(200).join('\n'), /r retry/);
+    nowMs += 5000;
     ctrl.refresh();
     resolveShow(show);
     await new Promise(setImmediate);
     assert.match(ctrl.render(200).join('\n'), /r retry/);
     assert.equal(store.readSnapshot(workflowId).steps.prep.window, 'open');
+    const callsBeforeSettledRefresh = showCalls;
+    ctrl.refresh();
+    assert.equal(showCalls, callsBeforeSettledRefresh);
+    store.appendEvent(workflowId, { type: 'dispatched', stepId: 'prep', attempt: 2 });
+    store.writeSnapshot(workflowId, { status: 'running', steps: { prep: { ...prep, attempt: 2, dispatchId: 'ctx_p2' } } });
     ctrl.refresh();
     const oldProbe = resolveShow;
-    store.appendEvent(workflowId, { type: 'dispatched', stepId: 'prep', attempt: 2 });
-    store.writeSnapshot(workflowId, { status: 'running', steps: { prep: { ...prep, attempt: 2, dispatchId: 'ctx_new' } } });
+    store.appendEvent(workflowId, { type: 'dispatched', stepId: 'prep', attempt: 3 });
+    store.writeSnapshot(workflowId, { status: 'running', steps: { prep: { ...prep, attempt: 3, dispatchId: 'ctx_new' } } });
     ctrl.refresh();
-    oldProbe(show);
+    oldProbe({ ...show, attempt: 2, dispatchId: 'ctx_p2' });
     await new Promise(setImmediate);
     assert.equal(ctrl.getState().snapshot.steps.prep.dispatchId, 'ctx_new');
     assert.doesNotMatch(ctrl.render(200).join('\n'), /r retry/);
@@ -1443,4 +1460,760 @@ test('resume passes afterVersion only when current snapshot status is unknown', 
   } finally {
     temp.cleanup();
   }
+});
+
+test('bug #65: control outcome is kept across navigation inside the same workflow and dropped after leaving and re-entering', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const plan = makeSamplePlan();
+  const workflowId = seedWorkflow(store, {
+    sessionId: 'sess_ctrl_nav',
+    status: 'failed',
+    plan,
+    steps: {
+      prep: {
+        status: 'failed',
+        attempt: 1,
+        dispatchId: 'ctx_nav_1',
+        taskId: 't_nav_1',
+        endedAt: '2026-12-22T00:00:00.000Z',
+        window: 'released',
+      },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+  const getOrca = () => ({
+    workerShow: async () => ({
+      dispatchId: 'ctx_nav_1',
+      taskId: 't_nav_1',
+      runId: 'run_screen',
+      terminalState: 'released',
+      liveness: 'exited',
+    }),
+  });
+
+  await t.test('error outcome shown after pressing Down', async () => {
+    let rejectSubmit;
+    const ctrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_ctrl_nav',
+      getOrca,
+      submitControlFn: () => new Promise((_, reject) => {
+        rejectSubmit = reject;
+      }),
+    });
+    t.after(() => ctrl.dispose());
+    await ctrl.handleKey('enter');
+    await new Promise(setImmediate);
+    await ctrl.handleKey('char:r');
+    const pending = ctrl.handleKey('char:y');
+    assert.equal(ctrl.getState().notice, 'retry: starting coordinator...');
+    await ctrl.handleKey('down');
+    rejectSubmit(new Error('takeover failed'));
+    await pending;
+    assert.match(ctrl.getState().notice ?? '', /takeover failed/);
+  });
+
+  await t.test('success sets pendingControl and surfaces later rejected receipt after navigating inside workflow', async () => {
+    let resolveSubmit;
+    const reqId = 'req_nav_ok';
+    const ctrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_ctrl_nav',
+      getOrca,
+      submitControlFn: async (args) => {
+        await new Promise((resolve) => {
+          resolveSubmit = resolve;
+        });
+        store.appendControlRequest(args.workflowId, {
+          requestId: reqId,
+          action: args.action,
+          stepId: args.stepId,
+          expectedAttempt: args.expectedAttempt,
+          snapshotSeq: 1,
+          params: args.params,
+        });
+        return { requestId: reqId, snapshotSeq: 1, expectedAttempt: args.expectedAttempt };
+      },
+    });
+    t.after(() => ctrl.dispose());
+    await ctrl.handleKey('enter');
+    await new Promise(setImmediate);
+    await ctrl.handleKey('char:r');
+    const pending = ctrl.handleKey('char:y');
+    await ctrl.handleKey('down');
+    await ctrl.handleKey('enter');
+    resolveSubmit();
+    await pending;
+    assert.equal(ctrl.getState().pendingControl?.requestId, reqId);
+    store.appendControlReceipt(workflowId, {
+      requestId: reqId,
+      action: 'retry',
+      outcome: 'rejected',
+      reason: 'stale worker',
+    });
+    ctrl.refresh();
+    assert.match(ctrl.render(160, 24).join('\n'), /rejected: stale worker/);
+  });
+
+  await t.test('leaving to list and re-entering the same workflow still drops the old late result', async () => {
+    let resolveSubmit;
+    const ctrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_ctrl_nav',
+      getOrca,
+      submitControlFn: () => new Promise((resolve) => {
+        resolveSubmit = resolve;
+      }),
+    });
+    t.after(() => ctrl.dispose());
+    await ctrl.handleKey('enter');
+    await new Promise(setImmediate);
+    await ctrl.handleKey('char:r');
+    const pending = ctrl.handleKey('char:y');
+    await ctrl.handleKey('escape');
+    await ctrl.handleKey('enter');
+    resolveSubmit({ requestId: 'req_stale_reenter', expectedAttempt: 1 });
+    await pending;
+    assert.equal(ctrl.getState().pendingControl, null);
+  });
+});
+
+test('bug #66: list selection follows selected workflowId across refresh and refreshList reloads', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const plan = makeSamplePlan();
+  const wfOld = seedWorkflow(store, {
+    sessionId: 'sess_sel',
+    status: 'running',
+    plan,
+    steps: { prep: { status: 'running', attempt: 1 } },
+  });
+
+  const ctrl = createWorkflowScreenController({ store, sessionId: 'sess_sel' });
+  t.after(() => ctrl.dispose());
+  assert.equal(ctrl.getState().workflows[ctrl.getState().listIndex].workflowId, wfOld);
+
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const wfNew = seedWorkflow(store, {
+    sessionId: 'sess_sel',
+    status: 'running',
+    plan,
+    steps: { prep: { status: 'running', attempt: 1 } },
+  });
+  ctrl.refresh();
+  assert.equal(ctrl.getState().workflows[0].workflowId, wfNew);
+  assert.equal(ctrl.getState().workflows[ctrl.getState().listIndex].workflowId, wfOld);
+  await ctrl.handleKey('enter');
+  assert.equal(ctrl.getState().workflowId, wfOld);
+
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const wfNewest = seedWorkflow(store, {
+    sessionId: 'sess_sel',
+    status: 'running',
+    plan,
+    steps: { prep: { status: 'running', attempt: 1 } },
+  });
+  await ctrl.handleKey('escape');
+  assert.equal(ctrl.getState().view, 'list');
+  assert.equal(ctrl.getState().workflows[0].workflowId, wfNewest);
+  assert.equal(ctrl.getState().workflows[ctrl.getState().listIndex].workflowId, wfOld);
+
+  fs.rmSync(path.join(store.root, 'workflows', wfOld), { recursive: true, force: true });
+  ctrl.refresh();
+  assert.equal(ctrl.getState().workflows.some((row) => row.workflowId === wfOld), false);
+  assert.equal(ctrl.getState().listIndex, ctrl.getState().workflows.length - 1);
+});
+
+test('bug #68: list refresh caches plan/source and unchanged snapshots, detects retried workflow, and skips unchanged renders', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const plan = makeSamplePlan();
+  const settledId = seedWorkflow(store, {
+    sessionId: 'sess_cache',
+    status: 'succeeded',
+    plan,
+    steps: { prep: { status: 'accepted', attempt: 1 } },
+  });
+  const runningId = seedWorkflow(store, {
+    sessionId: 'sess_cache',
+    status: 'running',
+    plan,
+    steps: { prep: { status: 'running', attempt: 1 } },
+  });
+
+  let readPlanCount = 0;
+  let readSourceCount = 0;
+  const readSnapshotIds = [];
+  const countingStore = {
+    ...store,
+    readPlan(id) {
+      readPlanCount += 1;
+      return store.readPlan(id);
+    },
+    readSource(id) {
+      readSourceCount += 1;
+      return store.readSource(id);
+    },
+    readSnapshot(id) {
+      readSnapshotIds.push(id);
+      return store.readSnapshot(id);
+    },
+  };
+  let changeCount = 0;
+  const ctrl = createWorkflowScreenController({
+    store: countingStore,
+    sessionId: 'sess_cache',
+    onChange() {
+      changeCount += 1;
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  readPlanCount = 0;
+  readSourceCount = 0;
+  readSnapshotIds.length = 0;
+  changeCount = 0;
+
+  ctrl.refresh();
+  ctrl.refresh();
+  assert.equal(readPlanCount, 0);
+  assert.equal(readSourceCount, 0);
+  assert.deepEqual(readSnapshotIds, []);
+  assert.equal(changeCount, 0);
+
+  store.writeSnapshot(settledId, {
+    status: 'running',
+    runId: 'run_screen',
+    coordinatorTerminal: 'term_coord',
+    paused: false,
+    steps: { prep: { status: 'running', attempt: 2 } },
+  });
+  ctrl.refresh();
+  assert.equal(readPlanCount, 0);
+  assert.equal(readSourceCount, 0);
+  assert.deepEqual(readSnapshotIds, [settledId]);
+  assert.equal(changeCount, 1);
+  assert.equal(ctrl.getState().workflows.find((row) => row.workflowId === settledId).status, 'running');
+
+  readSnapshotIds.length = 0;
+  changeCount = 0;
+  ctrl.refresh();
+  assert.deepEqual(readSnapshotIds, []);
+  assert.equal(changeCount, 0);
+
+  const runningSnap = store.readSnapshot(runningId);
+  store.writeSnapshot(runningId, {
+    ...runningSnap,
+    steps: { prep: { status: 'running', attempt: 1, lastActivityAt: '2026-12-22T01:00:00.000Z' } },
+  });
+  readSnapshotIds.length = 0;
+  changeCount = 0;
+  ctrl.refresh();
+  assert.equal(readPlanCount, 0);
+  assert.equal(readSourceCount, 0);
+  assert.deepEqual(readSnapshotIds, [runningId]);
+  assert.equal(changeCount, 0);
+});
+
+test('bug #69: refreshRetry stops probing ended dispatches, backs off unproven probes for 5 s, and probes new dispatches or steps at once', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const workflowId = seedWorkflow(store, {
+    sessionId: 'sess_probe',
+    status: 'failed',
+    plan: makeSamplePlan(),
+    steps: {
+      prep: { status: 'failed', attempt: 1, dispatchId: 'ctx_p1', taskId: 't_p1', window: 'open' },
+      impl: { status: 'failed', attempt: 1, dispatchId: 'ctx_i1', taskId: 't_i1', window: 'open' },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+
+  let nowMs = Date.parse('2026-12-22T00:00:00.000Z');
+  const callsByDispatch = new Map();
+  const responses = new Map([
+    ['ctx_p1', { dispatchId: 'ctx_p1', taskId: 't_p1', runId: 'run_screen', liveness: 'alive', terminalState: 'open' }],
+    ['ctx_i1', { dispatchId: 'ctx_i1', taskId: 't_i1', runId: 'run_screen', liveness: 'exited', terminalState: 'released' }],
+    ['ctx_p2', { dispatchId: 'ctx_p2', taskId: 't_p2', runId: 'run_screen', liveness: 'alive', terminalState: 'open' }],
+  ]);
+  const orca = {
+    async workerShow({ dispatch }) {
+      callsByDispatch.set(dispatch, (callsByDispatch.get(dispatch) ?? 0) + 1);
+      return responses.get(dispatch);
+    },
+  };
+
+  const ctrl = createWorkflowScreenController({
+    store,
+    sessionId: 'sess_probe',
+    getOrca: () => orca,
+    now: () => nowMs,
+  });
+  t.after(() => ctrl.dispose());
+
+  await ctrl.handleKey('enter');
+  await new Promise(setImmediate);
+  assert.equal(callsByDispatch.get('ctx_p1'), 1);
+
+  for (let i = 0; i < 5; i += 1) {
+    nowMs += 500;
+    ctrl.refresh();
+    await new Promise(setImmediate);
+  }
+  assert.equal(callsByDispatch.get('ctx_p1'), 1);
+
+  await ctrl.handleKey('down');
+  await new Promise(setImmediate);
+  assert.equal(callsByDispatch.get('ctx_i1'), 1);
+  assert.match(ctrl.render(160, 24).join('\n'), /r retry/);
+
+  for (let i = 0; i < 10; i += 1) {
+    nowMs += 1000;
+    ctrl.refresh();
+    await new Promise(setImmediate);
+  }
+  assert.equal(callsByDispatch.get('ctx_i1'), 1);
+
+  await ctrl.handleKey('enter');
+  await new Promise(setImmediate);
+  assert.equal(callsByDispatch.get('ctx_i1'), 1);
+  assert.match(ctrl.render(160, 24).join('\n'), /r retry/);
+
+  await ctrl.handleKey('escape');
+  await ctrl.handleKey('up');
+  await new Promise(setImmediate);
+  assert.equal(callsByDispatch.get('ctx_p1'), 2);
+
+  store.writeSnapshot(workflowId, {
+    status: 'failed',
+    runId: 'run_screen',
+    coordinatorTerminal: 'term_coord',
+    paused: false,
+    steps: {
+      prep: { status: 'failed', attempt: 2, dispatchId: 'ctx_p2', taskId: 't_p2', window: 'open' },
+      impl: { status: 'failed', attempt: 1, dispatchId: 'ctx_i1', taskId: 't_i1', window: 'open' },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+  ctrl.refresh();
+  await new Promise(setImmediate);
+  assert.equal(callsByDispatch.get('ctx_p2'), 1);
+});
+
+test('bug #72: refresh updates running step elapsed time without journal events at most once per second', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const startIso = '2026-12-22T00:00:00.000Z';
+  const workflowId = seedWorkflow(store, {
+    sessionId: 'sess_elapsed',
+    status: 'running',
+    plan: makeSamplePlan(),
+    steps: {
+      prep: { status: 'running', attempt: 1, dispatchId: 'ctx_el', taskId: 't_el', startedAt: startIso },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+
+  let nowMs = Date.parse(startIso);
+  let readPlanCount = 0;
+  let readResultCount = 0;
+  const countingStore = {
+    ...store,
+    readPlan(id) {
+      readPlanCount += 1;
+      return store.readPlan(id);
+    },
+    readLatestResult(id) {
+      readResultCount += 1;
+      return store.readLatestResult(id);
+    },
+  };
+  let changeCount = 0;
+  const ctrl = createWorkflowScreenController({
+    store: countingStore,
+    sessionId: 'sess_elapsed',
+    now: () => nowMs,
+    onChange() {
+      changeCount += 1;
+    },
+  });
+  t.after(() => ctrl.dispose());
+
+  await ctrl.handleKey('enter');
+  assert.match(ctrl.render(160, 24).join('\n'), /elapsed:0s\+/);
+
+  readPlanCount = 0;
+  readResultCount = 0;
+  changeCount = 0;
+
+  nowMs += 500;
+  ctrl.refresh();
+  assert.equal(changeCount, 0);
+  assert.match(ctrl.render(160, 24).join('\n'), /elapsed:0s\+/);
+
+  nowMs += 500;
+  ctrl.refresh();
+  assert.equal(changeCount, 1);
+  assert.match(ctrl.render(160, 24).join('\n'), /elapsed:1s\+/);
+  assert.equal(readPlanCount, 0);
+  assert.equal(readResultCount, 0);
+
+  nowMs += 500;
+  ctrl.refresh();
+  assert.equal(changeCount, 1);
+
+  nowMs = Date.parse(startIso) + 600_000;
+  ctrl.refresh();
+  assert.equal(changeCount, 2);
+  assert.match(ctrl.render(160, 24).join('\n'), /elapsed:10m00s\+/);
+  assert.equal(readPlanCount, 0);
+  assert.equal(readResultCount, 0);
+
+  store.writeSnapshot(workflowId, {
+    status: 'succeeded',
+    runId: 'run_screen',
+    coordinatorTerminal: 'term_coord',
+    paused: false,
+    steps: {
+      prep: {
+        status: 'accepted',
+        attempt: 1,
+        dispatchId: 'ctx_el',
+        taskId: 't_el',
+        startedAt: startIso,
+        endedAt: '2026-12-22T00:10:00.000Z',
+      },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+  ctrl.refresh();
+  changeCount = 0;
+  nowMs += 5000;
+  ctrl.refresh();
+  assert.equal(changeCount, 0);
+});
+
+test('bug #67: visibleWidth, wrapLine, truncateLine, and output rendering count common wide emoji as 2 columns', () => {
+  const emoji = ['\u2705', '\u274C', '\u2B50', '\u26A1', '\u23F3', '\u2728', '\u2757', '\u1F197'];
+  for (const ch of emoji) {
+    assert.equal(visibleWidth(ch), 2, `expected U+${ch.codePointAt(0).toString(16).toUpperCase()} to be width 2`);
+  }
+  assert.ok(visibleWidth('\u26A0\uFE0F') >= 2);
+  assert.ok(visibleWidth('\u2714\uFE0F') >= 2);
+
+  const emojiWidth = (text) => {
+    let total = 0;
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      total += /\p{Emoji_Presentation}/u.test(ch) || (cp >= 0x4e00 && cp <= 0x9fff) ? 2 : 1;
+    }
+    return total;
+  };
+
+  const line = `${'\u2705'.repeat(3)}${'\u274C'.repeat(3)}${'x'.repeat(68)}TAIL`;
+  assert.equal(emojiWidth(line), 84);
+
+  const wrapped = wrapLine(line, 80);
+  assert.ok(wrapped.length >= 2);
+  for (const part of wrapped) {
+    assert.ok(emojiWidth(part) <= 80, `wrapped line exceeded 80 columns: ${emojiWidth(part)}`);
+  }
+  assert.ok(wrapped.join('').includes('TAIL'));
+
+  const truncated = truncateLine(line, 80);
+  assert.ok(emojiWidth(truncated) <= 80, `truncated line exceeded 80 columns: ${emojiWidth(truncated)}`);
+
+  const plan = makeSamplePlan();
+  const snapshot = {
+    status: 'running',
+    steps: {
+      prep: { status: 'running', attempt: 1, dispatchId: 'ctx_emoji' },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  };
+  const state = {
+    ...createScreenState(),
+    view: 'output',
+    previousView: 'workflow',
+    workflowId: 'wf-emoji',
+    plan,
+    snapshot,
+    steps: orderSteps(plan, snapshot),
+    outputText: line,
+    outputTabName: 'tab-emoji',
+  };
+  const rendered = renderScreenLines(state, { width: 80, height: 24 });
+  for (const renderedLine of rendered) {
+    assert.ok(emojiWidth(renderedLine) <= 80, `rendered line exceeded 80 columns: ${emojiWidth(renderedLine)}`);
+  }
+  assert.ok(rendered.some((renderedLine) => renderedLine.includes('TAIL')));
+});
+
+test('bug #70: bracketed paste works only in input view and never confirms dialogs or submits', async (t) => {
+  assert.equal(parseTerminalKey('\x1b[200~hello\x1b[201~'), 'paste:hello');
+  assert.equal(
+    parseTerminalKey('\x1b[200~line1\r\nline2\nline3\x00!\t?\x1b[31mred\x1b[0m\x1b[201~'),
+    'paste:line1 line2 line3 ! ?red',
+  );
+  assert.equal(parseTerminalKey('\x1b[200~\x1b[201~'), null);
+  assert.equal(parseTerminalKey('\x1b[200~y\x1b[201~'), 'paste:y');
+  const alwaysMatch = { matches: () => true };
+  assert.equal(parseTerminalKey('\x1b[200~y\x1b[201~', alwaysMatch), 'paste:y');
+
+  const plan = makeSamplePlan();
+  const snapshot = {
+    status: 'waiting',
+    steps: {
+      prep: { status: 'waiting_human', attempt: 1, dispatchId: 'ctx_p', question: { messageId: 'm1', text: 'Q?' } },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  };
+  const baseState = {
+    ...createScreenState(),
+    workflowId: 'wf-paste',
+    plan,
+    snapshot,
+    steps: orderSteps(plan, snapshot),
+  };
+
+  const inputState = {
+    ...baseState,
+    view: 'input',
+    previousView: 'details',
+    input: {
+      action: 'reply',
+      stepId: 'prep',
+      expectedAttempt: 1,
+      expectedDispatchId: 'ctx_p',
+      messageId: 'm1',
+      prompt: 'Reply to prep: ',
+      value: 'start ',
+      error: 'Value must not be empty.',
+    },
+  };
+  const pasted = handleScreenKey(inputState, parseTerminalKey('\x1b[200~hello\ny\x1b[201~'));
+  assert.equal(pasted.state.view, 'input');
+  assert.equal(pasted.state.input.value, 'start hello y');
+  assert.equal(pasted.state.input.error, null);
+  assert.deepEqual(pasted.effects, []);
+
+  for (const kind of ['stop-1', 'stop-2', 'retry', 'skip', 'resume-takeover']) {
+    const confirmState = {
+      ...baseState,
+      view: 'confirm',
+      previousView: 'workflow',
+      confirm: { kind, stepId: 'prep', expectedAttempt: 1, workflowId: 'wf-paste' },
+    };
+    const res = handleScreenKey(confirmState, parseTerminalKey('\x1b[200~y\x1b[201~'));
+    assert.equal(res.state.view, 'confirm', `${kind} must ignore pasted y`);
+    assert.deepEqual(res.effects, []);
+  }
+
+  for (const view of ['list', 'workflow', 'details', 'output', 'focus']) {
+    const viewState = { ...baseState, view };
+    const res = handleScreenKey(viewState, parseTerminalKey('\x1b[200~y\nr\na\nx\x1b[201~'));
+    assert.equal(res.state, viewState, `${view} must ignore bracketed paste`);
+    assert.deepEqual(res.effects, []);
+  }
+
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  seedWorkflow(store, {
+    sessionId: 'sess_paste',
+    status: 'waiting',
+    plan,
+    steps: snapshot.steps,
+  });
+  let submitted = 0;
+  let capturedComponent = null;
+  let closeResolve;
+  const closed = new Promise((resolve) => {
+    closeResolve = resolve;
+  });
+  const screenPromise = openWorkflowScreen({
+    ctx: {
+      mode: 'tui',
+      ui: {
+        custom(factory) {
+          return new Promise((resolve) => {
+            capturedComponent = factory({ terminal: { rows: 24 }, requestRender() {} }, {}, null, () => {
+              closeResolve();
+              resolve();
+            });
+          });
+        },
+      },
+    },
+    store,
+    sessionId: 'sess_paste',
+    submitControlFn: async () => {
+      submitted += 1;
+      return { requestId: 'req_1', expectedAttempt: 1 };
+    },
+    refreshMs: 60_000,
+  });
+  t.after(async () => {
+    capturedComponent?.dispose?.();
+    await Promise.race([screenPromise, closed, new Promise((r) => setTimeout(r, 100))]);
+  });
+
+  capturedComponent.handleInput('\r');
+  await new Promise(setImmediate);
+  capturedComponent.handleInput('\r');
+  await new Promise(setImmediate);
+  capturedComponent.handleInput('q');
+  await new Promise(setImmediate);
+  capturedComponent.handleInput('\x1b[200~answer\ny\x1b[201~');
+  await new Promise(setImmediate);
+  const rendered = capturedComponent.render(80).join('\n');
+  assert.match(rendered, /answer y_/);
+  assert.equal(submitted, 0);
+  capturedComponent.handleInput('\x1b');
+  capturedComponent.handleInput('\x1b');
+  capturedComponent.handleInput('\x1b');
+  capturedComponent.handleInput('\x1b');
+  await closed;
+});
+
+test('bug #71: input line keeps the tail of the text and cursor visible including full-width CJK', () => {
+  const plan = makeSamplePlan();
+  const snapshot = {
+    status: 'waiting',
+    steps: {
+      prep: { status: 'waiting_human', attempt: 1, question: { messageId: 'm1', text: 'Q?' } },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  };
+  const makeInputState = (prompt, value) => ({
+    ...createScreenState(),
+    view: 'input',
+    previousView: 'details',
+    workflowId: 'wf-input',
+    plan,
+    snapshot,
+    steps: orderSteps(plan, snapshot),
+    input: {
+      action: 'reply',
+      stepId: 'prep',
+      expectedAttempt: 1,
+      prompt,
+      value,
+      error: null,
+    },
+  });
+
+  const asciiValue = `${'a'.repeat(94)}END_MARKER`;
+  const asciiLines = renderScreenLines(makeInputState('Reply to prep: ', asciiValue), { width: 80, height: 24 });
+  const asciiInputLine = asciiLines[asciiLines.length - 2];
+  assert.ok(visibleWidth(asciiInputLine) <= 80);
+  assert.ok(asciiInputLine.endsWith('END_MARKER_'), `expected tail + cursor in "${asciiInputLine}"`);
+
+  const cjkValue = '一二三四五六七八九十甲乙丙丁';
+  const cjkLines = renderScreenLines(makeInputState('Reply: ', cjkValue), { width: 24, height: 24 });
+  const cjkInputLine = cjkLines[cjkLines.length - 2];
+  assert.ok(visibleWidth(cjkInputLine) <= 24, `CJK input line exceeded width 24: ${visibleWidth(cjkInputLine)}`);
+  assert.ok(cjkInputLine.endsWith('乙丙丁_'), `expected CJK tail + cursor in "${cjkInputLine}"`);
+
+  const emojiValue = `${'\u2705'.repeat(12)}終`;
+  const emojiLines = renderScreenLines(makeInputState('Reply: ', emojiValue), { width: 20, height: 24 });
+  const emojiInputLine = emojiLines[emojiLines.length - 2];
+  assert.ok(visibleWidth(emojiInputLine) <= 20, `emoji input line exceeded width 20: ${visibleWidth(emojiInputLine)}`);
+  assert.ok(emojiInputLine.endsWith('終_'), `expected emoji tail + cursor in "${emojiInputLine}"`);
+
+  const longPromptLines = renderScreenLines(
+    makeInputState('Reject reason for very-long-step-name: ', '你好世界'),
+    { width: 20, height: 24 },
+  );
+  const longPromptLine = longPromptLines[longPromptLines.length - 2];
+  assert.ok(visibleWidth(longPromptLine) <= 20);
+  assert.ok(longPromptLine.endsWith('界_'), `expected cursor visible with long prompt in "${longPromptLine}"`);
+
+  const shortLines = renderScreenLines(makeInputState('Reply: ', 'ok'), { width: 40, height: 24 });
+  assert.equal(shortLines[shortLines.length - 2], 'Reply: ok_');
+});
+
+test('bug #73: scrollOffset is clamped in details, output, and focus views so Up responds immediately', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const longLines = Array.from({ length: 60 }, (_, i) => `row-${String(i + 1).padStart(2, '0')}`).join('\n');
+  seedWorkflow(store, {
+    sessionId: 'sess_scroll',
+    status: 'running',
+    plan: makeSamplePlan(),
+    steps: {
+      prep: {
+        status: 'running',
+        attempt: 1,
+        dispatchId: 'ctx_scroll',
+        taskId: 't_scroll',
+        terminal: 'term_scroll',
+        summary: longLines,
+      },
+      impl: { status: 'pending', attempt: 0 },
+      review_step: { status: 'pending', attempt: 0 },
+    },
+  });
+
+  const ctrl = createWorkflowScreenController({
+    store,
+    sessionId: 'sess_scroll',
+    getOrca: () => ({
+      workerRead: async () => ({ text: longLines }),
+      terminalSwitch: async () => {
+        throw new Error(longLines);
+      },
+    }),
+  });
+  t.after(() => ctrl.dispose());
+
+  const assertScrollClamped = async (label) => {
+    ctrl.render(80, 12);
+    for (let i = 0; i < 200; i += 1) {
+      await ctrl.handleKey('down');
+    }
+    const bottomOffset = ctrl.getState().scrollOffset;
+    const bottomFrame = ctrl.render(80, 12).join('\n');
+    assert.ok(bottomOffset > 5 && bottomOffset < 100, `${label}: expected clamped offset in (5, 100), got ${bottomOffset}`);
+
+    await ctrl.handleKey('up');
+    assert.equal(ctrl.getState().scrollOffset, bottomOffset - 1, `${label}: up must decrement immediately`);
+    assert.notEqual(ctrl.render(80, 12).join('\n'), bottomFrame, `${label}: rendered frame must change on first up`);
+
+    await ctrl.handleKey('char:j');
+    assert.equal(ctrl.getState().scrollOffset, bottomOffset, `${label}: j must clamp at bottom`);
+    await ctrl.handleKey('char:j');
+    assert.equal(ctrl.getState().scrollOffset, bottomOffset, `${label}: repeated j must stay clamped`);
+
+    ctrl.render(80, 20);
+    await ctrl.handleKey('up');
+    const resizedOffset = ctrl.getState().scrollOffset;
+    assert.ok(resizedOffset < bottomOffset - 1, `${label}: up after taller render must clamp first (${resizedOffset} vs ${bottomOffset})`);
+  };
+
+  await ctrl.handleKey('enter');
+  await ctrl.handleKey('enter');
+  assert.equal(ctrl.getState().view, 'details');
+  await assertScrollClamped('details');
+
+  await ctrl.handleKey('char:c');
+  assert.equal(ctrl.getState().view, 'output');
+  await assertScrollClamped('output');
+
+  await ctrl.handleKey('char:o');
+  assert.equal(ctrl.getState().view, 'focus');
+  await assertScrollClamped('focus');
 });

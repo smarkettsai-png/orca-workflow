@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { formatCliCommand, statusFromSnapshot } from '../cli/args.js';
 import {
   affectedDownstream,
@@ -11,10 +13,15 @@ import {
   resultMatchesCurrentAttempt,
   submitControl,
 } from '../control/index.js';
+import { isValidWorkflowId } from '../store/workflow-id.js';
 import { summarizeSnapshot } from './format.js';
 
 const DEFAULT_OUTPUT_MAX_BYTES = 4096;
+const RETRY_PROBE_INTERVAL_MS = 5000;
 const ESC_CODE = 27;
+const BRACKETED_PASTE_START = '\x1b[200~';
+const BRACKETED_PASTE_END = '\x1b[201~';
+const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u;
 const CONTROL_STRING = new RegExp('(?:\\x1b[PX\\]^_]|[\\x90\\x98\\x9d-\\x9f])[\\s\\S]*?(?:\\x07|\\x1b\\\\|\\x9c|$)', 'g');
 const CSI_PATTERN = new RegExp('(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]', 'g');
 const MISSING = '-';
@@ -47,19 +54,20 @@ function matchesSession(source, sessionId) {
 
 function charDisplayWidth(codePoint) {
   if (
-    codePoint >= 0x1100 &&
-    (codePoint <= 0x115f ||
-      codePoint === 0x2329 ||
-      codePoint === 0x232a ||
-      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
-      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
-      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
-      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
-      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-      (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
-      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+    (codePoint >= 0x1100 &&
+      (codePoint <= 0x115f ||
+        codePoint === 0x2329 ||
+        codePoint === 0x232a ||
+        (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+        (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+        (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+        (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+        (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+        (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+        (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+        (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
+        (codePoint >= 0x20000 && codePoint <= 0x3fffd))) ||
+    EMOJI_PRESENTATION.test(String.fromCodePoint(codePoint))
   ) {
     return 2;
   }
@@ -119,6 +127,44 @@ export function truncateLine(text, maxWidth) {
     width += chWidth;
   }
   return out;
+}
+
+function formatInputLine(prompt, value, maxWidth) {
+  const limit = Math.max(1, Math.floor(maxWidth));
+  const plainPrompt = stripAnsi(prompt).replace(/[\r\n]/g, ' ');
+  const plainValue = stripAnsi(value).replace(/[\r\n]/g, ' ');
+  const full = `${plainPrompt}${plainValue}_`;
+  if (visibleWidth(full) <= limit) {
+    return full;
+  }
+  const promptWidth = visibleWidth(plainPrompt);
+  const minTailBudget = Math.min(limit, 4);
+  const shownPrompt = promptWidth <= limit - minTailBudget
+    ? plainPrompt
+    : limit > minTailBudget
+      ? truncateLine(plainPrompt, limit - minTailBudget)
+      : '';
+  const shownPromptWidth = visibleWidth(shownPrompt);
+  const available = Math.max(1, limit - shownPromptWidth);
+  const tailChars = [...`${plainValue}_`];
+  const tailWidth = tailChars.reduce((sum, ch) => sum + charDisplayWidth(ch.codePointAt(0)), 0);
+  if (tailWidth <= available) {
+    return `${shownPrompt}${plainValue}_`;
+  }
+  const marker = available > 1 ? '…' : '';
+  const tailBudget = Math.max(1, available - marker.length);
+  let width = 0;
+  let start = tailChars.length;
+  while (start > 0) {
+    const ch = tailChars[start - 1];
+    const chWidth = charDisplayWidth(ch.codePointAt(0));
+    if (width + chWidth > tailBudget) {
+      break;
+    }
+    width += chWidth;
+    start -= 1;
+  }
+  return `${shownPrompt}${marker}${tailChars.slice(start).join('')}`;
 }
 
 export function wrapLine(text, maxWidth) {
@@ -296,29 +342,134 @@ function deriveBlockReason(stepEntry, plan, snapshot) {
   return MISSING;
 }
 
-export function loadListRows(store, sessionId = null) {
+function readSnapshotStamp(store, workflowId) {
+  if (!isNonEmptyString(store?.root) || !isValidWorkflowId(workflowId)) {
+    return null;
+  }
+  const snapshotPath = path.join(store.root, 'workflows', workflowId, 'snapshot.json');
+  try {
+    const stat = fs.statSync(snapshotPath, { bigint: true });
+    return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}:${stat.ino}`;
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return 'missing';
+    }
+    return null;
+  }
+}
+
+function listRowsEqual(left, right) {
+  if (left.length !== right.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    if (
+      a !== b &&
+      (a.workflowId !== b.workflowId ||
+        a.name !== b.name ||
+        a.createdAt !== b.createdAt ||
+        a.status !== b.status ||
+        a.accepted !== b.accepted ||
+        a.total !== b.total ||
+        a.pendingHuman !== b.pendingHuman ||
+        a.fromThisSession !== b.fromThisSession)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveListIndex(workflows, selectedWorkflowId, previousIndex) {
+  if (workflows.length === 0) {
+    return 0;
+  }
+  if (selectedWorkflowId !== null) {
+    const nextIndex = workflows.findIndex((row) => row.workflowId === selectedWorkflowId);
+    if (nextIndex >= 0) {
+      return nextIndex;
+    }
+  }
+  return Math.min(Math.max(0, previousIndex), workflows.length - 1);
+}
+
+function elapsedDisplayChanged(steps, previousNowMs, nextNowMs) {
+  for (const entry of steps) {
+    const snap = entry.snapshot;
+    if (isNonEmptyString(snap?.startedAt) && !isNonEmptyString(snap?.endedAt)) {
+      if (formatElapsed(snap.startedAt, null, previousNowMs) !== formatElapsed(snap.startedAt, null, nextNowMs)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function loadListRows(store, sessionId = null, cache = null) {
   const entries = safeRead(() => store.listWorkflows(), []);
-  return entries.map((entry) => {
+  const liveIds = cache ? new Set() : null;
+  const rows = entries.map((entry) => {
     const workflowId = entry.workflowId;
-    const plan = safeRead(() => store.readPlan(workflowId), null);
-    const snapshot = safeRead(() => store.readSnapshot(workflowId), null);
-    const source = safeRead(() => store.readSource(workflowId), null);
+    if (liveIds) {
+      liveIds.add(workflowId);
+    }
+    const createdAt = entry.createdAt ?? MISSING;
+    const cached = cache?.get(workflowId) ?? null;
+    const stamp = cache ? readSnapshotStamp(store, workflowId) : null;
+    if (
+      cached &&
+      cached.sessionId === sessionId &&
+      cached.createdAt === createdAt &&
+      stamp !== null &&
+      cached.stamp === stamp
+    ) {
+      return cached.row;
+    }
+    const plan = cached ? null : safeRead(() => store.readPlan(workflowId), null);
+    const name = cached ? cached.name : (isNonEmptyString(plan?.name) ? plan.name : workflowId);
+    const planStepsCount = cached
+      ? cached.planStepsCount
+      : (Array.isArray(plan?.steps) ? plan.steps.length : 0);
+    const fromThisSession = cached && cached.sessionId === sessionId
+      ? cached.fromThisSession
+      : matchesSession(safeRead(() => store.readSource(workflowId), null), sessionId);
+    const snapshot = stamp === 'missing' ? null : safeRead(() => store.readSnapshot(workflowId), null);
     const summary = summarizeSnapshot(snapshot);
-    const planStepsCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
     const total = Math.max(summary.total, planStepsCount);
-    const name = isNonEmptyString(plan?.name) ? plan.name : workflowId;
     const status = statusFromSnapshot(snapshot);
-    return {
+    const row = {
       workflowId,
       name,
-      createdAt: entry.createdAt ?? MISSING,
+      createdAt,
       status,
       accepted: summary.accepted,
       total,
       pendingHuman: summary.pendingHuman,
-      fromThisSession: matchesSession(source, sessionId),
+      fromThisSession,
     };
+    if (cache) {
+      cache.set(workflowId, {
+        sessionId,
+        createdAt,
+        name,
+        planStepsCount,
+        fromThisSession,
+        stamp,
+        row,
+      });
+    }
+    return row;
   });
+  if (cache && liveIds) {
+    for (const id of cache.keys()) {
+      if (!liveIds.has(id)) {
+        cache.delete(id);
+      }
+    }
+  }
+  return rows;
 }
 
 export function createScreenState({
@@ -501,7 +652,22 @@ function openDetailsState(state, stepEntry) {
   };
 }
 
-export function handleScreenKey(state, key) {
+function isScrollableView(view) {
+  return view === 'details' || view === 'output' || view === 'focus';
+}
+
+function nextScrollOffset(currentOffset, delta, maxScrollOffset) {
+  const bounded =
+    typeof maxScrollOffset === 'number'
+      ? Math.min(Math.max(0, currentOffset), Math.max(0, maxScrollOffset))
+      : Math.max(0, currentOffset);
+  const next = Math.max(0, bounded + delta);
+  return typeof maxScrollOffset === 'number'
+    ? Math.min(next, Math.max(0, maxScrollOffset))
+    : next;
+}
+
+export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
   if (!key) {
     return { state, effects: [] };
   }
@@ -571,6 +737,16 @@ export function handleScreenKey(state, key) {
         state: {
           ...state,
           input: { ...input, value: input.value + ch, error: null },
+        },
+        effects: [],
+      };
+    }
+    if (key.startsWith('paste:')) {
+      const text = key.slice(6);
+      return {
+        state: {
+          ...state,
+          input: { ...input, value: input.value + text, error: null },
         },
         effects: [],
       };
@@ -679,13 +855,13 @@ export function handleScreenKey(state, key) {
     }
     if (key === 'up' || key === 'char:k') {
       return {
-        state: { ...state, scrollOffset: Math.max(0, state.scrollOffset - 1) },
+        state: { ...state, scrollOffset: nextScrollOffset(state.scrollOffset, -1, maxScrollOffset) },
         effects: [],
       };
     }
     if (key === 'down' || key === 'char:j') {
       return {
-        state: { ...state, scrollOffset: state.scrollOffset + 1 },
+        state: { ...state, scrollOffset: nextScrollOffset(state.scrollOffset, 1, maxScrollOffset) },
         effects: [],
       };
     }
@@ -941,13 +1117,13 @@ export function handleScreenKey(state, key) {
     }
     if (key === 'up' || key === 'char:k') {
       return {
-        state: { ...state, scrollOffset: Math.max(0, state.scrollOffset - 1) },
+        state: { ...state, scrollOffset: nextScrollOffset(state.scrollOffset, -1, maxScrollOffset) },
         effects: [],
       };
     }
     if (key === 'down' || key === 'char:j') {
       return {
-        state: { ...state, scrollOffset: state.scrollOffset + 1 },
+        state: { ...state, scrollOffset: nextScrollOffset(state.scrollOffset, 1, maxScrollOffset) },
         effects: [],
       };
     }
@@ -1367,7 +1543,7 @@ function buildKeyHints(state) {
   return 'Esc back';
 }
 
-export function renderScreenLines(state, { width = 80, height = 24 } = {}) {
+function layoutScreen(state, { width = 80, height = 24 } = {}) {
   const safeWidth = Math.max(10, Math.floor(width));
   const safeHeight = Math.max(6, Math.floor(height));
 
@@ -1414,7 +1590,7 @@ export function renderScreenLines(state, { width = 80, height = 24 } = {}) {
     if (isNonEmptyString(state.input.error)) {
       footerLines.push(truncateLine(`Error: ${state.input.error}`, safeWidth));
     }
-    footerLines.push(truncateLine(`${state.input.prompt}${state.input.value}_`, safeWidth));
+    footerLines.push(formatInputLine(state.input.prompt, state.input.value, safeWidth));
   }
   footerLines.push(truncateLine(buildKeyHints(state), safeWidth));
 
@@ -1455,12 +1631,32 @@ export function renderScreenLines(state, { width = 80, height = 24 } = {}) {
     headerLines[0] = truncateLine(`${title} [${offset + 1}-${endLine}/${wrappedBody.length}]`, safeWidth);
   }
 
-  return [...headerLines, ...visibleBody, ...footerLines].map((line) => truncateLine(line, safeWidth));
+  return {
+    lines: [...headerLines, ...visibleBody, ...footerLines].map((line) => truncateLine(line, safeWidth)),
+    maxOffset,
+  };
+}
+
+export function renderScreenLines(state, options = {}) {
+  return layoutScreen(state, options).lines;
 }
 
 export function parseTerminalKey(data, keybindings = null) {
   if (typeof data !== 'string' || data.length === 0) {
     return null;
+  }
+  if (
+    data.length >= BRACKETED_PASTE_START.length + BRACKETED_PASTE_END.length &&
+    data.startsWith(BRACKETED_PASTE_START) &&
+    data.endsWith(BRACKETED_PASTE_END)
+  ) {
+    const raw = data.slice(BRACKETED_PASTE_START.length, -BRACKETED_PASTE_END.length);
+    const text = raw
+      .replace(CONTROL_STRING, '')
+      .replace(CSI_PATTERN, '')
+      .replace(/\r\n?|\n|\t/g, ' ')
+      .replace(/\p{Cc}/gu, ' ');
+    return text.length > 0 ? `paste:${text}` : null;
   }
   if (data === '\x1b[A' || data === '\x1bOA' || keybindings?.matches?.(data, 'tui.select.up')) {
     return 'up';
@@ -1521,35 +1717,75 @@ export function createWorkflowScreenController({
   onClose = () => {},
   now = () => Date.now(),
 } = {}) {
+  const listCache = new Map();
   let state = createScreenState({
     sessionId,
-    workflows: loadListRows(store, sessionId),
+    workflows: loadListRows(store, sessionId, listCache),
     nowMs: now(),
   });
   let closed = false;
   let lastSnapshotKey = null;
   let viewVersion = 0;
   let operation = 0;
+  let controlOperation = 0;
   let probing = null;
+  let lastRenderSize = { width: 80, height: 24 };
+  const retryProbeCache = new Map();
+
+  function stepIdentity(workflowId, id, step) {
+    return JSON.stringify([workflowId, id, step?.attempt, step?.dispatchId]);
+  }
 
   function selectedIdentity(snapshot = state.snapshot) {
     const id = getSelectedStepEntry(state)?.id;
-    const step = snapshot?.steps?.[id];
-    return JSON.stringify([state.workflowId, id, step?.attempt, step?.dispatchId]);
+    return stepIdentity(state.workflowId, id, snapshot?.steps?.[id]);
+  }
+
+  function reloadList() {
+    const selectedWorkflowId = getSelectedWorkflowRow(state)?.workflowId ?? state.workflowId ?? null;
+    const workflows = loadListRows(store, sessionId, listCache);
+    const listIndex = resolveListIndex(workflows, selectedWorkflowId, state.listIndex);
+    const changed = !listRowsEqual(state.workflows, workflows) || listIndex !== state.listIndex;
+    if (changed) {
+      state = {
+        ...state,
+        workflows,
+        listIndex,
+        nowMs: now(),
+      };
+    }
+    return changed;
   }
 
   async function refreshRetry() {
     if (closed || (state.view !== 'workflow' && state.view !== 'details')) return;
     const step = getSelectedStepEntry(state);
-    if (step?.status !== 'failed' || !step.snapshot?.dispatchId) return;
+    if (step?.status !== 'failed' || !step.snapshot?.dispatchId || step.snapshot.ended === true) return;
     const snapshot = state.snapshot;
-    if (probing === snapshot) return;
-    probing = snapshot;
+    const identity = selectedIdentity(snapshot);
+    if (probing?.identity === identity) return;
+    const currentNow = now();
+    const cached = retryProbeCache.get(identity);
+    if (cached?.ended === true) return;
+    if (cached && currentNow >= cached.lastAttemptAt && currentNow - cached.lastAttemptAt < RETRY_PROBE_INTERVAL_MS) {
+      return;
+    }
+    const probe = { identity };
+    probing = probe;
+    retryProbeCache.set(identity, { ended: false, lastAttemptAt: currentNow, window: null, liveness: null });
     const version = viewVersion;
     const refreshed = await refreshStepForControl(snapshot, step.id, { env, orca: safeRead(getOrca) });
-    if (probing === snapshot) probing = null;
+    if (probing === probe) probing = null;
     if (closed || version !== viewVersion || snapshot !== state.snapshot) return;
     const updated = refreshed.steps[step.id];
+    if (updated.ended === true) {
+      retryProbeCache.set(identity, {
+        ended: true,
+        lastAttemptAt: now(),
+        window: updated.window,
+        liveness: updated.liveness,
+      });
+    }
     if (updated.window === step.snapshot.window && updated.ended === step.snapshot.ended &&
         updated.liveness === step.snapshot.liveness) return;
     state = { ...state, snapshot: refreshed, steps: orderSteps(state.plan, refreshed) };
@@ -1598,15 +1834,31 @@ export function createWorkflowScreenController({
     const resumePlan = planResumeAction({ store, workflowId, snapshot });
     if (!force && state.workflowId === workflowId && key !== null && key === lastSnapshotKey &&
         selectedIdentity(snapshot) === selectedIdentity()) {
-      const changed = state.resumePlan?.mode !== resumePlan.mode;
-      if (changed) state = { ...state, resumePlan };
-      return { changed, pendingChanged: refreshPendingControl() };
+      const resumeChanged = state.resumePlan?.mode !== resumePlan.mode;
+      const nowMs = now();
+      const clockTicked =
+        state.view === 'workflow' &&
+        nowMs - state.nowMs >= 1000 &&
+        elapsedDisplayChanged(state.steps, state.nowMs, nowMs);
+      if (resumeChanged || clockTicked) {
+        state = {
+          ...state,
+          ...(resumeChanged ? { resumePlan } : {}),
+          ...(clockTicked ? { nowMs } : {}),
+        };
+      }
+      return { changed: resumeChanged || clockTicked, pendingChanged: refreshPendingControl() };
     }
     const previousIdentity = selectedIdentity();
     const plan = safeRead(() => store.readPlan(workflowId), null);
     const latestResult = safeRead(() => store.readLatestResult(workflowId), null);
     for (const [id, step] of Object.entries(snapshot?.steps ?? {})) {
-      if (step?.status === 'failed' && step.dispatchId) snapshot.steps[id] = { ...step, ended: false };
+      if (step?.status === 'failed' && step.dispatchId) {
+        const cached = retryProbeCache.get(stepIdentity(workflowId, id, step));
+        snapshot.steps[id] = cached?.ended === true
+          ? { ...step, window: cached.window, liveness: cached.liveness, ended: true }
+          : { ...step, ended: false };
+      }
     }
     const steps = orderSteps(plan, snapshot);
     const shownAttemptByStep = {};
@@ -1669,14 +1921,9 @@ export function createWorkflowScreenController({
       return;
     }
     if (effect.type === 'refreshList') {
-      const workflows = loadListRows(store, sessionId);
-      state = {
-        ...state,
-        workflows,
-        listIndex: workflows.length === 0 ? 0 : Math.min(state.listIndex, workflows.length - 1),
-        nowMs: now(),
-      };
-      emit();
+      if (reloadList()) {
+        emit();
+      }
       return;
     }
     if (effect.type === 'loadWorkflow' || effect.type === 'loadDetails') {
@@ -1684,10 +1931,13 @@ export function createWorkflowScreenController({
       emit();
       return;
     }
-    const version = viewVersion;
-    const ticket = ++operation;
-    const current = () => !closed && version === viewVersion && ticket === operation;
     if (effect.type === 'submitControl') {
+      const controlTicket = ++controlOperation;
+      const controlCurrent = () =>
+        !closed &&
+        state.view !== 'list' &&
+        state.workflowId === effect.workflowId &&
+        controlTicket === controlOperation;
       const currentStatus = statusFromSnapshot(state.snapshot);
       const isSettledRetry =
         effect.action === 'retry' &&
@@ -1732,7 +1982,7 @@ export function createWorkflowScreenController({
           afterVersion,
           res,
         });
-        if (!current()) return;
+        if (!controlCurrent()) return;
         state = {
           ...state,
           pendingControl: res.requestId ? {
@@ -1747,7 +1997,7 @@ export function createWorkflowScreenController({
         };
         refreshPendingControl();
       } catch (error) {
-        if (!current()) return;
+        if (!controlCurrent()) return;
         const message = error instanceof Error ? error.message : String(error);
         state = {
           ...state,
@@ -1758,6 +2008,9 @@ export function createWorkflowScreenController({
       emit();
       return;
     }
+    const version = viewVersion;
+    const ticket = ++operation;
+    const current = () => !closed && version === viewVersion && ticket === operation;
     if (effect.type === 'workerRead') {
       const step = effect.stepEntry?.snapshot ?? null;
       const tabName = formatTabName({
@@ -1894,17 +2147,28 @@ export function createWorkflowScreenController({
     getState() {
       return state;
     },
-    render(width, height = 24) {
-      return renderScreenLines(state, { width, height });
+    render(width = 80, height = 24) {
+      lastRenderSize = { width, height };
+      return renderScreenLines(state, lastRenderSize);
     },
     async handleKey(key) {
       if (closed) return;
       if (key === 'char:p' && state.view === 'workflow') refreshWorkflowData(state.workflowId);
-      const next = handleScreenKey(state, key);
+      const maxScrollOffset =
+        isScrollableView(state.view) &&
+        (key === 'up' || key === 'char:k' || key === 'down' || key === 'char:j')
+          ? layoutScreen(state, lastRenderSize).maxOffset
+          : null;
+      const next = handleScreenKey(state, key, { maxScrollOffset });
       const navigated = next.state.view !== state.view || next.state.stepIndex !== state.stepIndex;
+      const leftWorkflow = state.view !== 'list' && next.state.view === 'list';
+      const switchedWorkflow = next.state.workflowId !== state.workflowId;
       if (navigated) {
         viewVersion++;
         probing = null;
+      }
+      if (leftWorkflow || switchedWorkflow) {
+        controlOperation++;
       }
       state = next.state;
       if (navigated && state.view === 'details' && state.details) {
@@ -1923,14 +2187,7 @@ export function createWorkflowScreenController({
       }
       let shouldEmit = false;
       if (state.view === 'list') {
-        const workflows = loadListRows(store, sessionId);
-        state = {
-          ...state,
-          workflows,
-          listIndex: workflows.length === 0 ? 0 : Math.min(state.listIndex, workflows.length - 1),
-          nowMs: now(),
-        };
-        shouldEmit = true;
+        shouldEmit = reloadList();
       } else if (state.workflowId) {
         const { changed, pendingChanged } = refreshWorkflowData(state.workflowId);
         shouldEmit = changed || pendingChanged;
