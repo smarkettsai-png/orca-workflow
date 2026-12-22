@@ -117,12 +117,14 @@ CanAutoReleaseRetained ==
   /\ (w1Liveness = "exited" \/ (w1Status = "accepted" /\ w1Liveness = "settled_live"))
   /\ w1Status \in {"failed", "accepted"}
 
-\* Check mirrors src/coordinator/window.js: canStopWorker
+\* Check mirrors src/coordinator/window.js: canStopWorker + src/coordinator/run.js: canAllowAutoKeptOpenForStop
 CanStop ==
   /\ w1IdentityMatch
   /\ w1Ownership = "owned"
-  /\ w1RetainedKind = "none"
-  /\ w1Window = "open"
+  /\ w1Owner = w1Worker
+  /\ (w1PriorOwner = NULL \/ w1FollowUpValid)
+  /\ w1RetainedKind # "user_kept_open"
+  /\ w1Window = (IF w1RetainedKind = "none" THEN "open" ELSE "retained")
   /\ w1Liveness = "alive"
   /\ w1Status = "running"
 
@@ -319,13 +321,13 @@ V04_2_LiveOrUncertainNeverProvenEnded ==
   /\ (autoReleaseCalled => (w1Liveness = "exited" \/ (w1Status = "accepted" /\ w1Liveness = "settled_live")))
 
 V04_3_NoBorrowedOrUnownedAutoRelease ==
-  (w1Ownership \in {"borrowed", "unowned"}) => ~autoReleaseCalled
+  (w1Ownership \in {"borrowed", "unowned"}) => (~autoReleaseCalled /\ ~stopSucceeded)
 
 V04_4_RespectWindowKeptOpen ==
-  (w1RetainedKind = "user_kept_open") => ~autoReleaseCalled
+  (w1RetainedKind = "user_kept_open") => (~autoReleaseCalled /\ ~stopSucceeded)
 
 V04_5_NoUnlockBeforeRequiredRelease ==
-  /\ ((w1Status # "accepted") => ((w1RetainedKind = "agy_retained" /\ ~w1LockHeld) => releaseDone))
+  /\ ((w1Status # "accepted") => ((w1RetainedKind = "agy_retained" /\ ~w1LockHeld) => (releaseDone \/ stopSucceeded)))
   /\ ((w1Status = "accepted") => (~w1LockHeld /\ (releaseDone => w1Window = "released")))
 
 V04_6_FollowUpOwnershipTransferSafe ==

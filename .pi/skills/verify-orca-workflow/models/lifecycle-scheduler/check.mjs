@@ -12,7 +12,7 @@ const REPO_ROOT = process.cwd();
 const DEFAULT_SRC_ROOT = path.join(REPO_ROOT, 'src');
 const PROOF_MODE = process.argv.includes('--proof');
 const GROUP = 'lifecycle-scheduler';
-const SYNC_COMMIT = '5f8bd551b42c4e9e86c4348f4043755d62a11305';
+const SYNC_COMMIT = '822e0284e21d483095df2f5045f5f3a3ea9d77e5';
 const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
 class PropertyError extends Error {

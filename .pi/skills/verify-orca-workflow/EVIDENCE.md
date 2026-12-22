@@ -2,6 +2,16 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 使用者可觸及問題的修復 822e0284e21d483095df2f5045f5f3a3ea9d77e5
+
+Windows 本機執行 `npm test`：482 項，481 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
+
+- `V04WindowLifecycle` 的停止條件改為允許 workflow 自動保留的終端，使用者保留、借用或非自有者仍不得停止。
+- `V04_3`、`V04_4` 同時約束停止；移除使用者保留的保護後，`V04_4_RespectWindowKeptOpen` 產生反例。
+- 同一 workflow 內等待寫鎖、gate 結束後的輸出寬限、送出結果不明與 CLI 重試後的送達只由 `npm test` 檢查，未納入模型。
+
+未執行真實 Pi 與真實 Orca 的停止及送達。
+
 ## 接手、延後修復與 Pi 送達確認 5f8bd551b42c4e9e86c4348f4043755d62a11305
 
 Windows 本機執行 `npm test`：435 項，434 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。

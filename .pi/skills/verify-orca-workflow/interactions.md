@@ -1,6 +1,6 @@
 # verify-orca-workflow 互動矩陣與跨群組交錯（28 對 + 12 項實測 + 高階競態）
 
-- **同步基準 commit**：`5f8bd551b42c4e9e86c4348f4043755d62a11305`
+- **同步基準 commit**：`822e0284e21d483095df2f5045f5f3a3ea9d77e5`
 - **群組範圍**：`V01`–`V08`（共 `C(8,2) = 28` 對無序群組組合，全部映射至證據、非互動說明或明確缺口）
 - **可執行跨群組驗證器**：[interactions.mjs](interactions.mjs)（涵蓋全部 12 項指定交錯，直接對真實 `src/` 模組執行）
 
@@ -46,7 +46,7 @@
 | 17 | `V03×V07` | 互動已測 | 活躍 takeover owner 持有 `owner.json` 時阻止其他 workflow 回收其寫鎖 | `takeover-reclaim`；`V03WriteLock.tla` |
 | 18 | `V03×V08` | 非互動／結構隔離 | 寫鎖僅限工作區編輯互斥，通知投遞僅讀結果檔與 `delivery-receipts.jsonl` | 正交模組邊界（`src/store/write-lock.js` vs `src/pi/delivery.js`） |
 | 19 | `V04×V05` | 互動已測 | 門禁修復（`dispatchGateFix`）交接期間不得誤釋放保留視窗；AGY gated 失敗後依保留資格清理 | `release-repair`、`retained-next-writer`；`GateLifecycle.tla`（`NoReleaseDuringRepair`） |
-| 20 | `V04×V06` | 互動已測 | `stop` / `skip` 須先通過 `proveWorkerEnded` / `canStopWorker`（拒絕未證明或 `retained`） | `stop-done`、`models/gate-control/check.mjs`（V06.5）、`ControlRace.tla` |
+| 20 | `V04×V06` | 互動已測 | `stop` / `skip` 須先通過 `proveWorkerEnded` / `canStopWorker`（拒絕未證明、借用或使用者保留的終端；workflow 自動保留的可停止） | `stop-done`、`models/gate-control/check.mjs`（V06.5）、`ControlRace.tla` |
 | 21 | `V04×V07` | 部分覆蓋／明確缺口 | `reclaimStoppedWriter` 讀取 `holderEvents` 若 `tailCorrupt` 則保守拒絕釋放保留視窗；**缺口**：未以獨立 TLA+ 模型窮舉 `quarantineEventsTail` 與 `worker_released` 雙階段崩潰交錯 | 靜態確認 `src/coordinator/run.js:560`（`allowReleaseRetained = !tailCorrupt && ...`）；缺口：無獨立雙崩潰實測 |
 | 22 | `V04×V08` | 非互動／結構隔離 | 視窗釋放與否不直接阻擋通知投遞（通知僅依賴最終 `snapshot.status` 與 `result-N.json`） | 正交模組邊界（`src/coordinator/window.js` vs `src/pi/delivery.js`） |
 | 23 | `V05×V06` | 互動已測 + 已知發現 | 門禁失敗與手動 retry / 舊訊息隔離 / `accept` 繞過檢查 | `stale-message-retry`、`gate-failure-manual-retry`、`models/gate-control/check.mjs`；基線發現 `FINDING-02`（copilot review+gate）、`FINDING-04`（retry 未清 `st.gate`） |

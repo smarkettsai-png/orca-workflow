@@ -1,6 +1,6 @@
 # verify-orca-workflow 涵蓋報告（V01–V08）
 
-- **同步基準 commit**：`5f8bd551b42c4e9e86c4348f4043755d62a11305`
+- **同步基準 commit**：`822e0284e21d483095df2f5045f5f3a3ea9d77e5`
 - **性質總數**：**40 項相異性質**（`V01: 5`, `V02: 5`, `V03: 6`, `V04: 6`, `V05: 6`, `V06: 5`, `V07: 4`, `V08: 3`）
 - **TLA+ 模型總數** 8 個，Recovery 使用完整設定。
 - **子驗證目錄**：
@@ -85,7 +85,7 @@
 | `V04.1` | 嚴格核對 worker 身分（`runId`/`taskId`/`dispatchId`/`terminal`） | `src/coordinator/window.js`（`verifyWorkerIdentity:165`, `proveWorkerEnded:191`） | `V04WindowLifecycle.tla`: `V04_1_IdentityMatch` |
 | `V04.2` | 存活或不確定狀態不得判定已結束 | `src/coordinator/window.js`（`isWorkerProvenEnded:65`, `proveWorkerEnded:191`） | `V04WindowLifecycle.tla`: `V04_2_LiveOrUncertainNeverProvenEnded` |
 | `V04.3` | 借用或非自有 worker 不得自動釋放 | `src/coordinator/window.js`（`hasOwnershipVeto:107`, `canReleaseRetainedWorker:130`）、`src/coordinator/run.js`（`reclaimStoppedWriter:544`） | `V04WindowLifecycle.tla`: `V04_3_NoBorrowedOrUnownedAutoRelease` |
-| `V04.4` | 尊重 `window_kept_open` | `src/coordinator/run.js`（`isWorkflowRetainedDispatch:457`） | `V04WindowLifecycle.tla`: `V04_4_RespectWindowKeptOpen` |
+| `V04.4` | 尊重 `window_kept_open`（自動釋放與停止） | `src/coordinator/run.js`（`isWorkflowRetainedDispatch`, `canAllowAutoKeptOpenForStop`） | `V04WindowLifecycle.tla`: `V04_4_RespectWindowKeptOpen` |
 | `V04.5` | 必要釋放成功前不得解鎖 | `src/coordinator/run.js`（`releaseRetainedWorker:486`, `tryReleaseFailedStepWriteLock:505`, `reclaimStoppedWriter:544`, `handleStop:1107`） | `V04WindowLifecycle.tla`: `V04_5_NoUnlockBeforeRequiredRelease` |
 | `V04.6` | 公平釋放條件下符合資格的保留 worker 最終完成清理 | `src/coordinator/run.js`（`reclaimStoppedWriter:544`, `releaseRetainedWorker:486`） | `V04WindowLifecycle.tla`: `V04_6_EligibleRetainedEventuallyCleaned` |
 
