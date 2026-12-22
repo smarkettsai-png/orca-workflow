@@ -427,6 +427,7 @@ async function loadModulesFrom(rootDir) {
     checkOwnershipLive: takeoverMod.checkOwnershipLive,
     deliverResult: deliveryMod.deliverResult,
     getDeliveryState: deliveryMod.getDeliveryState,
+    confirmDelivery: deliveryMod.confirmDelivery,
     createOrcaWorkflowExtension: extMod.createOrcaWorkflowExtension,
   };
 }
@@ -1079,7 +1080,8 @@ async function verifyV08_2(mod, scratchDir) {
   });
 
   const sent = [];
-  assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'delivered', 'initial v1 delivery');
+  assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'queued', 'initial v1 delivery');
+  assertPropEqual('V08.2', mod.confirmDelivery({ store, workflowId, version: 1, sessionId }), 'delivered', 'v1 confirmed on message_end');
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'already', 'second v1 call must return already');
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'already', 'third v1 call must return already');
   assertPropEqual('V08.2', sent.length, 1, 'confirmed v1 must never be redelivered');
@@ -1108,11 +1110,12 @@ async function verifyV08_2(mod, scratchDir) {
     deliveries: [],
   });
   const sentV2 = [];
-  assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sentV2.push(m) }), 'delivered', 'v2 first delivery');
+  assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sentV2.push(m) }), 'queued', 'v2 first delivery');
+  assertPropEqual('V08.2', mod.confirmDelivery({ store, workflowId, version: 2, sessionId }), 'delivered', 'v2 confirmed on message_end');
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sentV2.push(m) }), 'already', 'v2 second call must return already');
   assertPropEqual('V08.2', sentV2.length, 1, 'confirmed v2 must never be redelivered');
 
-  return { passed: true, checks: 9 };
+  return { passed: true, checks: 11 };
 }
 
 async function verifyV08_3(mod, scratchDir) {

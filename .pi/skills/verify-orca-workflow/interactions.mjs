@@ -142,7 +142,8 @@ if (ns === 'orchestration' && cmd === 'send') {
   out({
     ok: true,
     result: {
-      delivery: 'delivered',
+      delivery: 'follow_up',
+      followUpOf: prevDispatchId,
       runId: st.runId || 'run_xg_1',
       dispatchId: newDispatchId,
       taskId: newTaskId,
@@ -403,7 +404,10 @@ function makeFakePiHarness(extensionFn, sessionId = 'sess_xg_1') {
     registerTool() {},
     registerCommand() {},
     on(event, fn) { handlers.set(event, fn); },
-    sendMessage(msg, opts) { sent.push({ msg, opts }); },
+    sendMessage(msg, opts) {
+      sent.push({ msg, opts });
+      handlers.get('message_end')?.({ message: { role: 'custom', ...msg } });
+    },
   };
   extensionFn(pi);
   const ctx = {
