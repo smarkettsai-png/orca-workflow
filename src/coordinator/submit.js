@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatStatusCommand } from '../cli/args.js';
 import {
   EXIT_ENV_MISSING,
   EXIT_EXECUTION_FAILURE,
   EXIT_INPUT_ERROR,
 } from '../cli/output.js';
-import { createOrcaClient } from '../orca/client.js';
+import { ORCA_ERROR_CODES, OrcaError, createOrcaClient } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, validatePlan } from '../plan/index.js';
 import { resolveHome } from '../state/home.js';
@@ -139,6 +140,30 @@ function loadAndValidatePlan(planPath, realWorkspaceRoot) {
 
 function normalizeHandle(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+const CREATE_REJECTION_CODES = new Set(['selector_not_found', 'worktree_not_found', 'invalid_argument']);
+
+function isDefiniteCreateRejection(cause) {
+  return (
+    cause instanceof OrcaError &&
+    cause.code === ORCA_ERROR_CODES.COMMAND_FAILED &&
+    CREATE_REJECTION_CODES.has(cause.orcaCode)
+  );
+}
+
+function readFailureReasons(store, id) {
+  try {
+    const latestResult = store.readLatestResult(id);
+    if (!Array.isArray(latestResult?.reasons)) {
+      return [];
+    }
+    return latestResult.reasons.filter(
+      (entry) => typeof entry === 'string' && entry.trim().length > 0,
+    );
+  } catch {
+    return [];
+  }
 }
 
 export async function submitWorkflow({
@@ -274,18 +299,96 @@ export async function submitWorkflow({
     }
     created = await orca.terminalCreate(createParams);
   } catch (cause) {
-    store.appendEvent(id, {
-      type: 'coordinator_start_failed',
-      payload: {
-        message: cause.message,
-        code: cause.code ?? null,
-      },
-    });
+    if (isDefiniteCreateRejection(cause)) {
+      const failedAt = new Date().toISOString();
+      const failedSteps = {};
+      const failedResultSteps = {};
+      for (const step of plan.steps) {
+        failedSteps[step.id] = {
+          ...initialSteps[step.id],
+          status: 'failed',
+          reason: cause.message,
+          endedAt: failedAt,
+        };
+        failedResultSteps[step.id] = {
+          status: 'failed',
+          attempt: 0,
+          dispatchId: null,
+          taskId: null,
+          verdict: null,
+          reasons: [cause.message],
+          summary: null,
+          evidence: [],
+          checks: [],
+          startedAt: null,
+          endedAt: failedAt,
+          window: 'unknown',
+          attempts: [],
+          terminal: null,
+          gate: null,
+          gateFixes: 0,
+        };
+      }
+      store.appendEvent(id, {
+        type: 'coordinator_start_failed',
+        payload: {
+          message: cause.message,
+          code: cause.code ?? null,
+          orcaCode: cause.orcaCode,
+        },
+      });
+      store.writeResult(id, {
+        status: 'failed',
+        steps: failedResultSteps,
+        reasons: [cause.message],
+        pendingCleanup: [],
+        deliveries: [],
+      });
+      store.writeSnapshot(id, {
+        status: 'failed',
+        startedAt: submittedAt,
+        runId: null,
+        coordinatorTerminal: null,
+        paused: false,
+        steps: failedSteps,
+      });
+      throw createCoordinatorError(
+        'COORDINATOR_START_FAILED',
+        EXIT_EXECUTION_FAILURE,
+        `Failed to create coordinator terminal for workflow "${id}": ${cause.message}`,
+        {
+          workflowId: id,
+          status: 'failed',
+          orcaCode: cause.orcaCode,
+          reasons: [cause.message],
+        },
+        cause,
+      );
+    }
+
+    try {
+      store.appendEvent(id, {
+        type: 'coordinator_start_failed',
+        payload: {
+          message: cause.message,
+          code: cause.code ?? null,
+          orcaCode: cause.orcaCode ?? null,
+          outcome: 'unknown',
+        },
+      });
+    } catch (error) {
+      if (error.code !== 'OWNERSHIP_MISMATCH') throw error;
+    }
     throw createCoordinatorError(
       'COORDINATOR_START_FAILED',
       EXIT_EXECUTION_FAILURE,
-      `Failed to create coordinator terminal for workflow "${id}": ${cause.message}`,
-      { workflowId: id },
+      `Coordinator start outcome for workflow "${id}" is unknown (${cause.message}). It may still be running; do not submit it again. Check status: ${formatStatusCommand(id)}`,
+      {
+        workflowId: id,
+        startOutcome: 'unknown',
+        causeCode: cause.code ?? null,
+        orcaCode: cause.orcaCode ?? null,
+      },
       cause,
     );
   }
@@ -304,16 +407,20 @@ export async function submitWorkflow({
   while (true) {
     const snapshot = store.readSnapshot(id);
     if (snapshot !== null && snapshot.status !== 'starting') {
-      if (snapshot.status === 'failed') {
+      const hasRunId = normalizeHandle(snapshot.runId) !== null;
+      if (snapshot.status === 'failed' && !hasRunId) {
+        const reasons = readFailureReasons(store, id);
+        const reasonSuffix = reasons.length > 0 ? `: ${reasons.join('; ')}` : '.';
         throw createCoordinatorError(
           'COORDINATOR_START_FAILED',
           EXIT_EXECUTION_FAILURE,
-          `Coordinator for workflow "${id}" failed before becoming ready.`,
+          `Coordinator for workflow "${id}" failed before becoming ready${reasonSuffix}`,
           {
             workflowId: id,
             status: snapshot.status,
             runId: snapshot.runId ?? null,
             coordinatorTerminal: snapshot.coordinatorTerminal ?? coordinatorTerminal,
+            reasons,
           },
         );
       }
@@ -330,7 +437,7 @@ export async function submitWorkflow({
       throw createCoordinatorError(
         'COORDINATOR_NOT_READY',
         EXIT_EXECUTION_FAILURE,
-        `Coordinator for workflow "${id}" did not become ready within ${readyTimeoutMs}ms.`,
+        `Coordinator for workflow "${id}" did not become ready within ${readyTimeoutMs}ms. It may still be running; do not submit it again. Check status: ${formatStatusCommand(id)}`,
         {
           workflowId: id,
           coordinatorTerminal,

@@ -436,6 +436,8 @@ test('OrcaWorkflow returns submitWorkflow error for invalid plan and starts noth
         ),
       (error) => {
         assert.equal(error.message.startsWith('PLAN_INVALID: '), true);
+        assert.match(error.message, /MISSING_PATHS step write_bad field paths: Write step "write_bad" requires a non-empty "paths" array\./);
+        assert.match(error.message, /INVALID_WRITE_ACCEPT step write_bad field accept: Write step "write_bad" must use accept "review"/);
         return true;
       },
     );
@@ -1247,4 +1249,615 @@ test('package.json pi field lists extension and skill and SKILL.md exists', () =
   assert.match(content, /retry/);
   assert.match(content, /recover/i);
   assert.match(content, /bin\/orca-workflow\.js/);
+});
+
+function makeFastFailOrcaEnv(baseEnv, handle, runId) {
+  const script = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(1);
+const key = args.slice(0, 2).join(' ');
+if (key === 'agent installed') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [{ id: 'antigravity', name: 'Antigravity', default: true }] } }));
+} else if (key === 'terminal create') {
+  const cmd = args[args.indexOf('--command') + 1];
+  const m = cmd.match(/(\\S+)\\s+--home\\s+(?:"([^"]+)"|'([^']+)')/);
+  const wfDir = path.join(m[2] ?? m[3], 'workflows', m[1]);
+  const snapPath = path.join(wfDir, 'snapshot.json');
+  const resPath = path.join(wfDir, 'result-1.json');
+  const launcher = "require('node:child_process').spawn(process.argv[1], { shell: true, stdio: 'ignore', windowsHide: true }).on('exit', (c) => process.exit(c ?? 0));";
+  const child = spawn(process.execPath, ['-e', launcher, cmd], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, ORCA_TERMINAL_HANDLE: ${JSON.stringify(handle)} },
+  });
+  child.unref();
+  const deadline = Date.now() + 10000;
+  const poll = () => {
+    try {
+      const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      if (snap.status === 'failed' && fs.existsSync(resPath)) {
+        process.stdout.write(JSON.stringify({ ok: true, result: { terminal: { handle: ${JSON.stringify(handle)} } } }));
+        return;
+      }
+    } catch {}
+    if (Date.now() >= deadline) {
+      process.stderr.write('timed out waiting for fast fail snapshot');
+      process.exit(1);
+    }
+    setTimeout(poll, 20);
+  };
+  poll();
+} else if (key === 'orchestration run-create' || key === 'orchestration run-current') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { runId: ${JSON.stringify(runId)} } }));
+} else if (key === 'terminal close') {
+  process.stdout.write(JSON.stringify({ ok: true, result: {} }));
+} else {
+  process.exit(64);
+}
+`;
+  return {
+    ...baseEnv,
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, '-e', script]),
+  };
+}
+
+test('OrcaWorkflow delivers followUp when submitWorkflow returns an already-failed snapshot with runId', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const otherPlatform = process.platform === 'win32' ? 'unix' : 'windows';
+  const orcaEnv = makeFastFailOrcaEnv(
+    { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_wf_fast_fail' },
+    'term_coord_wf_fast_fail',
+    'run_wf_fast_fail',
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_wf_fast_fail',
+    sessionFile: '/tmp/sess_wf_fast_fail.jsonl',
+    cwd: workspace,
+  });
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({ env: orcaEnv, home: temp.home, pollMs: 40 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const tool = pi.tools.get('OrcaWorkflow');
+
+    const response = await tool.execute(
+      'call_wf_fast_fail',
+      {
+        plan: {
+          version: 1,
+          steps: [
+            {
+              id: 'gated',
+              agent: 'antigravity',
+              task: 'Run gate.',
+              access: 'read',
+              accept: 'report',
+              gate: { command: { [otherPlatform]: 'echo ok' } },
+            },
+          ],
+        },
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const workflowId = response.details.workflowId;
+    assert.equal(response.details.status, 'failed');
+    await waitFor(() => pi.messages.length === 1, 5000, 'wf fast-fail followUp delivery');
+    assert.equal(pi.messages[0].options.deliverAs, 'followUp');
+    assert.match(pi.messages[0].message.content, /has no command for/i);
+    assert.equal(ctx.notices.length, 0);
+    await waitFor(
+      () => store.readDeliveryReceipts(workflowId).receipts.length === 2,
+      5000,
+      'wf fast-fail receipts',
+    );
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    for (const item of store.listWorkflows()) {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && store.readOwnership(item.workflowId) !== null) {
+        await sleep(30);
+      }
+    }
+    temp.cleanup();
+  }
+});
+
+test('OrcaWorkflow watches workflow on COORDINATOR_NOT_READY and delivers late result', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const gateFile = path.join(temp.home, 'release-wf-run-create.flag');
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        spawnCommand: true,
+        env: { ORCA_TERMINAL_HANDLE: 'term_coord_wf_late' },
+        stdout: { ok: true, result: { terminal: { handle: 'term_coord_wf_late' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-create'],
+        waitForFile: gateFile,
+        waitForFileTimeoutMs: 15000,
+        stdout: { ok: true, result: { runId: 'run_wf_late' } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-current'],
+        stdout: { ok: true, result: { runId: 'run_wf_late' } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_wf_late',
+            taskId: 'task_wf_late',
+            runId: 'run_wf_late',
+            state: 'ready',
+            agent: 'antigravity',
+            mode: 'terminal',
+            terminal: 'term_worker_wf_late',
+            workspace: 'ws_1::ws',
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'check'],
+        delayMs: 100,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              {
+                id: 'msg_wf_late',
+                type: 'worker_done',
+                subject: 'Done',
+                body: JSON.stringify({
+                  summary: 'Workflow finished after late ready.',
+                  evidence: ['README.md:1'],
+                  checks: [],
+                  blockers: [],
+                }),
+                payload: {
+                  taskId: 'task_wf_late',
+                  dispatchId: 'ctx_wf_late',
+                  outcome: 'succeeded',
+                  filesModified: [],
+                },
+              },
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'close'],
+        stdout: { ok: true, result: {} },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_wf_late' } },
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_wf_late',
+    sessionFile: '/tmp/sess_wf_late.jsonl',
+    cwd: workspace,
+  });
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({
+      env: fake.env,
+      home: temp.home,
+      pollMs: 40,
+      readyTimeoutMs: 350,
+    })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const tool = pi.tools.get('OrcaWorkflow');
+
+    let thrown = null;
+    await assert.rejects(
+      () =>
+        tool.execute(
+          'call_wf_late',
+          {
+            plan: {
+              version: 1,
+              steps: [
+                {
+                  id: 'scan',
+                  agent: 'antigravity',
+                  task: 'Read late.',
+                  access: 'read',
+                  accept: 'report',
+                },
+              ],
+            },
+          },
+          undefined,
+          undefined,
+          ctx,
+        ),
+      (error) => {
+        thrown = error;
+        assert.match(error.message, /^COORDINATOR_NOT_READY:/);
+        assert.match(error.message, /may still be running/i);
+        assert.match(error.message, /must not be resubmitted/i);
+        return true;
+      },
+    );
+
+    const [wf] = store.listWorkflows();
+    assert.ok(wf);
+    assert.ok(thrown.message.includes(`${CLI} status ${wf.workflowId} --json`));
+
+    fs.writeFileSync(gateFile, 'go\n', 'utf8');
+    await waitFor(() => pi.messages.length === 1, 15000, 'wf late result delivered');
+    assert.match(pi.messages[0].message.content, /Workflow finished after late ready\./);
+    await waitFor(() => store.readOwnership(wf.workflowId) === null, 5000, 'wf late coordinator exited');
+  } finally {
+    try {
+      fs.writeFileSync(gateFile, 'go\n', 'utf8');
+    } catch {
+    }
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    for (const item of store.listWorkflows()) {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && store.readOwnership(item.workflowId) !== null) {
+        await sleep(30);
+      }
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('OrcaWorkflow formats plan-level diagnostics without stepId in tool error', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca([], { env: temp.env });
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_bad_plan_root',
+    cwd: temp.home,
+  });
+
+  try {
+    createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 50 })(pi);
+    const tool = pi.tools.get('OrcaWorkflow');
+
+    await assert.rejects(
+      () =>
+        tool.execute(
+          'call_bad_plan_root',
+          { plan: { steps: 'not-an-array' } },
+          undefined,
+          undefined,
+          ctx,
+        ),
+      (error) => {
+        assert.equal(error.message.startsWith('PLAN_INVALID: '), true);
+        assert.match(error.message, /MISSING_FIELD.*field version:.*required/i);
+        assert.match(error.message, /INVALID_STEPS.*field steps:.*array/i);
+        assert.doesNotMatch(error.message, /step null/i);
+        return true;
+      },
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('CLI retry after v1 delivery reactivates dormant workflow and delivers v2 once without onControlSubmitted', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const intervals = trackIntervals();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_cli_retry',
+    cwd: temp.home,
+  });
+
+  try {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_cli_retry', sessionFile: null },
+      },
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      runId: 'run_cli',
+      coordinatorTerminal: 'term_cli_1',
+      lastSeq: 1,
+      steps: {
+        task: { status: 'running', attempt: 1, dispatchId: 'ctx_c1', taskId: 't_c1', reason: null },
+      },
+    });
+
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 25 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    store.writeResult(workflowId, {
+      status: 'failed',
+      steps: {
+        task: { status: 'failed', verdict: 'failed', reasons: ['first failed'], summary: 'First failed.', evidence: [] },
+      },
+      reasons: ['first failed'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'failed',
+      runId: 'run_cli',
+      coordinatorTerminal: 'term_cli_1',
+      lastSeq: 2,
+      steps: {
+        task: { status: 'failed', attempt: 1, dispatchId: 'ctx_c1', taskId: 't_c1', reason: 'first failed' },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'v1 queued');
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 1 });
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [[1, 'intent']],
+    );
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+      ],
+    );
+
+    const statusCountAfterV1 = ctx.statuses.length;
+    const ticksAfterV1 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterV1 + 8);
+    assert.equal(pi.messages.length, 1);
+    assert.equal(ctx.notices.length, 0);
+    assert.equal(ctx.statuses.length, statusCountAfterV1);
+
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_cli_retry_1',
+      action: 'retry',
+      stepId: 'task',
+      expectedAttempt: 1,
+      snapshotSeq: 2,
+      params: {},
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      runId: 'run_cli',
+      coordinatorTerminal: 'term_cli_2',
+      lastSeq: 3,
+      steps: {
+        task: { status: 'running', attempt: 2, dispatchId: 'ctx_c2', taskId: 't_c2', reason: null },
+      },
+    });
+
+    await waitFor(
+      () => ctx.statuses.length > statusCountAfterV1,
+      2000,
+      'reactivated running status for CLI retry',
+    );
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: {
+        task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'CLI retry v2 passed.', evidence: ['a.js:1'] },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_cli',
+      coordinatorTerminal: 'term_cli_2',
+      lastSeq: 4,
+      steps: {
+        task: { status: 'accepted', attempt: 2, dispatchId: 'ctx_c2', taskId: 't_c2', reason: null },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 2, 2000, 'v2 queued after CLI retry');
+    assert.deepEqual(pi.messages[1].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[1].message.content, /CLI retry v2 passed\./);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+      ],
+    );
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+        [2, 'delivered'],
+      ],
+    );
+
+    const ticksAfterV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterV2 + 8);
+    assert.equal(pi.messages.length, 2);
+    assert.equal(ctx.notices.length, 0);
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('dormant workflow checks cheaply, skips status line for settled retry v2, and delivers only on message_end', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const intervals = trackIntervals();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_dormant_cheap',
+    cwd: temp.home,
+  });
+  const realReadFileSync = fs.readFileSync;
+  let snapshotReadCount = 0;
+
+  try {
+    const workflowId = newWorkflowId();
+    const snapshotSuffix = path.join(workflowId, 'snapshot.json');
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_dormant_cheap', sessionFile: null },
+      },
+    });
+    store.writeResult(workflowId, {
+      status: 'failed',
+      steps: {
+        task: { status: 'failed', verdict: 'failed', reasons: ['v1 failed'], summary: 'V1 failed.', evidence: [] },
+      },
+      reasons: ['v1 failed'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'failed',
+      runId: 'run_cheap',
+      coordinatorTerminal: 'term_cheap_1',
+      lastSeq: 1,
+      steps: {
+        task: { status: 'failed', attempt: 1, dispatchId: 'ctx_ch1', taskId: 't_ch1', reason: 'v1 failed' },
+      },
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_dormant_cheap',
+      state: 'intent',
+      at: new Date().toISOString(),
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_dormant_cheap',
+      state: 'delivered',
+      at: new Date().toISOString(),
+    });
+
+    fs.readFileSync = (filePath, ...args) => {
+      if (typeof filePath === 'string' && filePath.endsWith(snapshotSuffix)) {
+        snapshotReadCount += 1;
+      }
+      return realReadFileSync(filePath, ...args);
+    };
+
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 25 })(pi);
+    pi.handlers.get('session_start')({ reason: 'reload' }, ctx);
+    await intervals.waitTicks(0, 1);
+    assert.equal(ctx.statuses.length, 0);
+    assert.equal(ctx.notices.length, 0);
+
+    const ticksAtDormantStart = intervals.currentCount(0);
+    const readsAtDormantStart = snapshotReadCount;
+    await intervals.waitTicks(0, ticksAtDormantStart + 3);
+    assert.equal(snapshotReadCount - readsAtDormantStart, 0);
+
+    await intervals.waitTicks(0, ticksAtDormantStart + 12);
+    const dormantReads = snapshotReadCount - readsAtDormantStart;
+    assert.ok(dormantReads > 0 && dormantReads < 12, `expected sparse dormant reads, got ${dormantReads}`);
+    assert.equal(ctx.statuses.length, 0);
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: {
+        task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Fast settled v2.', evidence: ['b.js:1'] },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_cheap',
+      coordinatorTerminal: 'term_cheap_2',
+      lastSeq: 2,
+      steps: {
+        task: { status: 'accepted', attempt: 2, dispatchId: 'ctx_ch2', taskId: 't_ch2', reason: null },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'settled v2 queued from dormant check');
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[0].message.content, /Fast settled v2\./);
+    assert.equal(ctx.statuses.length, 0);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+      ],
+    );
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+        [2, 'delivered'],
+      ],
+    );
+  } finally {
+    fs.readFileSync = realReadFileSync;
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
 });

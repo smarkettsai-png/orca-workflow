@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../src/store/index.js';
-import { makeTempHome, snapshotRepo } from './helpers/index.js';
+import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 
 const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
 const CLI = 'node "' + BIN_PATH + '"';
@@ -710,6 +710,73 @@ test('missing and unknown command messages work', async () => {
 
     assert.deepEqual(snapshotRepo(), before);
   } finally {
+    temp.cleanup();
+  }
+});
+
+test('run settles definite terminal create rejection as failed so stop rejects it as already settled', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = path.join(temp.home, 'plan.json');
+  fs.writeFileSync(
+    planPath,
+    JSON.stringify({
+      version: 1,
+      steps: [
+        {
+          id: 'scan',
+          agent: 'antigravity',
+          task: 'Inspect.',
+          access: 'read',
+          accept: 'report',
+        },
+      ],
+    }),
+    'utf8',
+  );
+  const fake = makeFakeOrca(
+    [
+      {
+        match: ['agent', 'installed'],
+        stdout: { ok: true, result: { agents: [{ id: 'antigravity', name: 'Antigravity', default: true }] } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'create'],
+        stdout: {
+          ok: false,
+          error: { code: 'worktree_not_found', message: 'Worktree does not exist.' },
+        },
+        exitCode: 1,
+      },
+    ],
+    { env: temp.env },
+  );
+
+  try {
+    const runRes = await runCli(['run', planPath, '--workspace', workspace, '--json'], {
+      cwd: workspace,
+      env: fake.env,
+    });
+    assert.equal(runRes.exitCode, 5);
+    const runEnv = parseEnvelope(runRes);
+    assert.equal(runEnv.ok, false);
+    assert.equal(runEnv.error.code, 'COORDINATOR_START_FAILED');
+    assert.match(runEnv.error.message, /Worktree does not exist\./);
+    assert.equal(runEnv.data.status, 'failed');
+    assert.equal(runEnv.data.orcaCode, 'worktree_not_found');
+    assert.deepEqual(runEnv.data.reasons, ['Worktree does not exist.']);
+
+    const stopRes = await runCli(['stop', runEnv.data.workflowId, '--yes', '--json'], {
+      cwd: workspace,
+      env: fake.env,
+    });
+    assert.equal(stopRes.exitCode, 4);
+    const stopEnv = parseEnvelope(stopRes);
+    assert.equal(stopEnv.error.code, 'ALREADY_SETTLED');
+    assert.equal(stopEnv.data.status, 'failed');
+  } finally {
+    fake.cleanup();
     temp.cleanup();
   }
 });

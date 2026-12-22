@@ -535,3 +535,398 @@ test('submitWorkflow stores host cli and origin null when origin is omitted', as
     temp.cleanup();
   }
 });
+
+async function waitForWorkflowIdle(store, workflowId, timeoutMs = 10000) {
+  if (!workflowId) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snap = store.readSnapshot(workflowId);
+    const owner = store.readOwnership(workflowId);
+    if (owner === null && snap && ['succeeded', 'failed', 'cancelled', 'unknown'].includes(snap.status)) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+}
+
+async function stopAndWait(store, workflowId) {
+  if (!workflowId) {
+    return;
+  }
+  try {
+    const owner = store.readOwnership(workflowId);
+    if (owner !== null) {
+      const snap = store.readSnapshot(workflowId);
+      store.appendControlRequest(workflowId, {
+        requestId: `req_cleanup_${Date.now()}`,
+        action: 'stop',
+        stepId: null,
+        expectedAttempt: null,
+        snapshotSeq: snap?.lastSeq ?? 0,
+        params: {},
+      });
+    }
+  } catch {
+  }
+  await waitForWorkflowIdle(store, workflowId, 5000);
+}
+
+function makeFastFailOrcaEnv(baseEnv, handle, runId) {
+  const script = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(1);
+const key = args.slice(0, 2).join(' ');
+if (key === 'agent installed') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [{ id: 'antigravity', name: 'Antigravity', default: true }] } }));
+} else if (key === 'terminal create') {
+  const cmd = args[args.indexOf('--command') + 1];
+  const m = cmd.match(/(\\S+)\\s+--home\\s+(?:"([^"]+)"|'([^']+)')/);
+  const wfDir = path.join(m[2] ?? m[3], 'workflows', m[1]);
+  const snapPath = path.join(wfDir, 'snapshot.json');
+  const resPath = path.join(wfDir, 'result-1.json');
+  const launcher = "require('node:child_process').spawn(process.argv[1], { shell: true, stdio: 'ignore', windowsHide: true }).on('exit', (c) => process.exit(c ?? 0));";
+  const child = spawn(process.execPath, ['-e', launcher, cmd], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, ORCA_TERMINAL_HANDLE: ${JSON.stringify(handle)} },
+  });
+  child.unref();
+  const deadline = Date.now() + 10000;
+  const poll = () => {
+    try {
+      const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      if (snap.status === 'failed' && fs.existsSync(resPath)) {
+        process.stdout.write(JSON.stringify({ ok: true, result: { terminal: { handle: ${JSON.stringify(handle)} } } }));
+        return;
+      }
+    } catch {}
+    if (Date.now() >= deadline) {
+      process.stderr.write('timed out waiting for fast fail snapshot');
+      process.exit(1);
+    }
+    setTimeout(poll, 20);
+  };
+  poll();
+} else if (key === 'orchestration run-create' || key === 'orchestration run-current') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { runId: ${JSON.stringify(runId)} } }));
+} else if (key === 'terminal close') {
+  process.stdout.write(JSON.stringify({ ok: true, result: {} }));
+} else {
+  process.exit(64);
+}
+`;
+  return {
+    ...baseEnv,
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, '-e', script]),
+  };
+}
+
+test('submitWorkflow returns failed snapshot with runId as a normal submission', async () => {
+  const temp = makeTempHome();
+  const otherPlatform = process.platform === 'win32' ? 'unix' : 'windows';
+  const orcaEnv = makeFastFailOrcaEnv(
+    { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_fast_fail' },
+    'term_coord_fast_fail',
+    'run_fast_fail',
+  );
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'fast-fail-gate.json', {
+    version: 1,
+    steps: [
+      {
+        id: 'gated',
+        agent: 'antigravity',
+        task: 'Run gated check.',
+        access: 'read',
+        accept: 'report',
+        gate: { command: { [otherPlatform]: 'echo ok' } },
+      },
+    ],
+  });
+  const store = createStore(temp.home);
+  let workflowId = null;
+
+  try {
+    const submitted = await submitWorkflow({
+      planPath,
+      workspaceRoot: workspace,
+      env: orcaEnv,
+      home: temp.home,
+      readyTimeoutMs: 10000,
+    });
+    workflowId = submitted.workflowId;
+    assert.equal(submitted.status, 'failed');
+    assert.equal(submitted.runId, 'run_fast_fail');
+    const latestResult = store.readLatestResult(workflowId);
+    assert.ok(latestResult);
+    assert.equal(latestResult.status, 'failed');
+    assert.ok(latestResult.reasons.some((reason) => /has no command for/i.test(reason)));
+  } finally {
+    const ids = store.listWorkflows().map((entry) => entry.workflowId);
+    for (const id of ids) {
+      await stopAndWait(store, id);
+    }
+    temp.cleanup();
+  }
+});
+
+test('submitWorkflow includes stored reasons when coordinator fails before binding runId', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        spawnCommand: true,
+        env: { ORCA_TERMINAL_HANDLE: '' },
+        stdout: { ok: true, result: { terminal: { handle: 'term_coord_no_env' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'close'],
+        stdout: { ok: true, result: {} },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_no_env' } },
+  );
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'prebind-fail.json', validReadPlan());
+  const store = createStore(temp.home);
+  let workflowId = null;
+
+  try {
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 10000,
+        }),
+      (error) => {
+        workflowId = error.details.workflowId;
+        assert.equal(error.code, 'COORDINATOR_START_FAILED');
+        assert.equal(error.exitCode, 5);
+        assert.equal(error.details.status, 'failed');
+        assert.equal(error.details.runId, null);
+        assert.ok(Array.isArray(error.details.reasons));
+        assert.ok(error.details.reasons.some((reason) => reason.includes('ORCA_TERMINAL_HANDLE')));
+        assert.match(error.message, /ORCA_TERMINAL_HANDLE/);
+        return true;
+      },
+    );
+  } finally {
+    await stopAndWait(store, workflowId);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('definite Orca terminal create rejection settles workflow as failed with result and reason', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        stdout: {
+          ok: false,
+          error: {
+            code: 'worktree_not_found',
+            message: 'Worktree does not exist.',
+          },
+        },
+        exitCode: 1,
+      },
+    ],
+    { env: temp.env },
+  );
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'reject-create.json', validReadPlan());
+  const store = createStore(temp.home);
+
+  try {
+    let thrown = null;
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 5000,
+        }),
+      (error) => {
+        thrown = error;
+        assert.equal(error.code, 'COORDINATOR_START_FAILED');
+        assert.equal(error.exitCode, 5);
+        assert.equal(typeof error.details.workflowId, 'string');
+        assert.equal(error.details.status, 'failed');
+        assert.equal(error.details.orcaCode, 'worktree_not_found');
+        assert.deepEqual(error.details.reasons, ['Worktree does not exist.']);
+        assert.match(error.message, /Worktree does not exist\./);
+        return true;
+      },
+    );
+
+    const workflowId = thrown.details.workflowId;
+    const snap = store.readSnapshot(workflowId);
+    assert.equal(snap.status, 'failed');
+    assert.equal(snap.runId, null);
+    assert.equal(snap.steps.scan.status, 'failed');
+    assert.equal(snap.steps.scan.reason, 'Worktree does not exist.');
+
+    const result = store.readLatestResult(workflowId);
+    assert.ok(result);
+    assert.equal(result.status, 'failed');
+    assert.deepEqual(result.reasons, ['Worktree does not exist.']);
+    assert.equal(result.steps.scan.status, 'failed');
+    assert.deepEqual(result.steps.scan.reasons, ['Worktree does not exist.']);
+
+    const failEvent = store
+      .readEvents(workflowId)
+      .events.find((event) => event.type === 'coordinator_start_failed');
+    assert.ok(failEvent);
+    assert.equal(failEvent.payload.orcaCode, 'worktree_not_found');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('ambiguous Orca terminal create failures keep workflow starting and report unknown start', async () => {
+  const cases = [
+    {
+      name: 'unparseable output',
+      rule: {
+        match: ['terminal', 'create'],
+        stdout: 'not-json{{{',
+        exitCode: 0,
+      },
+    },
+    {
+      name: 'killed CLI without envelope',
+      rule: {
+        match: ['terminal', 'create'],
+        stderr: 'terminated',
+        exitCode: 137,
+      },
+    },
+    {
+      name: 'runtime timeout envelope',
+      rule: {
+        match: ['terminal', 'create'],
+        stdout: { ok: false, error: { code: 'runtime_timeout', message: 'Timed out waiting for the Orca runtime.' } },
+        exitCode: 1,
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const temp = makeTempHome();
+    const fake = makeFakeOrca(
+      [
+        { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+        item.rule,
+      ],
+      { env: temp.env },
+    );
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const planPath = writePlan(temp.home, 'ambiguous-create.json', validReadPlan());
+    const store = createStore(temp.home);
+
+    try {
+      let thrown = null;
+      await assert.rejects(
+        () =>
+          submitWorkflow({
+            planPath,
+            workspaceRoot: workspace,
+            env: fake.env,
+            home: temp.home,
+            readyTimeoutMs: 5000,
+          }),
+        (error) => {
+          thrown = error;
+          assert.equal(error.code, 'COORDINATOR_START_FAILED', item.name);
+          assert.equal(error.exitCode, 5, item.name);
+          assert.equal(typeof error.details.workflowId, 'string', item.name);
+          assert.equal(error.details.startOutcome, 'unknown', item.name);
+          assert.match(error.message, /unknown/i, item.name);
+          assert.match(error.message, /may still be running/i, item.name);
+          assert.match(error.message, /do not submit/i, item.name);
+          assert.ok(error.message.includes(`status ${error.details.workflowId} --json`), item.name);
+          return true;
+        },
+      );
+
+      const workflowId = thrown.details.workflowId;
+      const snap = store.readSnapshot(workflowId);
+      assert.equal(snap.status, 'starting', item.name);
+      assert.equal(store.readLatestResult(workflowId), null, item.name);
+
+      const failEvent = store
+        .readEvents(workflowId)
+        .events.find((event) => event.type === 'coordinator_start_failed');
+      assert.ok(failEvent, item.name);
+      assert.equal(failEvent.payload.outcome, 'unknown', item.name);
+    } finally {
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('COORDINATOR_NOT_READY leaves terminal open and warns not to resubmit with status command', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_slow_ready' } } },
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'slow-ready.json', validReadPlan());
+
+  try {
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 120,
+        }),
+      (error) => {
+        assert.equal(error.code, 'COORDINATOR_NOT_READY');
+        assert.equal(error.exitCode, 5);
+        assert.equal(error.details.coordinatorTerminal, 'term_slow_ready');
+        assert.match(error.message, /may still be running/i);
+        assert.match(error.message, /do not submit/i);
+        assert.ok(error.message.includes(`status ${error.details.workflowId} --json`));
+        return true;
+      },
+    );
+
+    assert.equal(
+      fake.readCalls().some((call) => call.argv[0] === 'terminal' && call.argv[1] === 'close'),
+      false,
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
