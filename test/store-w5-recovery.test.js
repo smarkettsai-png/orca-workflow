@@ -12,6 +12,7 @@ import {
   newWorkflowId,
   normalizeWorkspaceKey,
 } from '../src/store/index.js';
+import { withFileMutex } from '../src/store/mutex.js';
 import { makeTempHome } from './helpers/index.js';
 
 function waitForPath(targetPath, timeoutMs = 4000) {
@@ -922,6 +923,167 @@ test('writeLockManager fails closed on corrupt or unsafe records and coexists wi
     assert.equal(blockedByBadV2.ok, false);
     assert.equal(blockedByBadV2.holder, null);
     fs.unlinkSync(badV2Path);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('withFileMutex retries win32 EPERM, EACCES, and EBUSY without treating them as dead owners or hiding fn errors', () => {
+  const temp = makeTempHome();
+  const origPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  const withPlatform = (platform, fn) => {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      return fn();
+    } finally {
+      Object.defineProperty(process, 'platform', origPlatformDescriptor);
+    }
+  };
+  const makeFsError = (code) => Object.assign(new Error(`${code} injected`), { code });
+
+  try {
+    const mutexPath = path.join(temp.home, 'retry.lock');
+    const origReadFileSync = fs.readFileSync;
+    const origLinkSync = fs.linkSync;
+
+    withPlatform('win32', () => {
+      for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+        fs.writeFileSync(mutexPath, JSON.stringify({ pid: process.pid, token: 'holder' }), 'utf8');
+        let injected = false;
+        fs.readFileSync = function (file, ...args) {
+          if (file === mutexPath && !injected) {
+            injected = true;
+            fs.unlinkSync(mutexPath);
+            throw makeFsError(code);
+          }
+          return origReadFileSync.call(this, file, ...args);
+        };
+        try {
+          const out = withFileMutex(mutexPath, 300, () => 'acquired', () => 'timeout');
+          assert.equal(out, 'acquired', `expected retry after readFileSync ${code}`);
+          assert.equal(injected, true);
+        } finally {
+          fs.readFileSync = origReadFileSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+
+      for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+        const deadPayload = JSON.stringify({ pid: 999999, token: 'dead-never-break' });
+        fs.writeFileSync(mutexPath, deadPayload, 'utf8');
+        let readCalls = 0;
+        fs.readFileSync = function (file, ...args) {
+          if (file === mutexPath) {
+            readCalls += 1;
+            throw makeFsError(code);
+          }
+          return origReadFileSync.call(this, file, ...args);
+        };
+        try {
+          const out = withFileMutex(mutexPath, 40, () => 'acquired', () => 'timeout');
+          assert.equal(out, 'timeout', `expected timeout after persistent readFileSync ${code}`);
+          assert.ok(readCalls >= 2, `expected multiple retries for readFileSync ${code}, got ${readCalls}`);
+          assert.equal(origReadFileSync(mutexPath, 'utf8'), deadPayload);
+        } finally {
+          fs.readFileSync = origReadFileSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+
+      {
+        const codes = ['EPERM', 'EACCES', 'EBUSY'];
+        let index = 0;
+        fs.linkSync = function (src, dest) {
+          if (dest === mutexPath && index < codes.length) {
+            const code = codes[index++];
+            throw makeFsError(code);
+          }
+          return origLinkSync.call(this, src, dest);
+        };
+        try {
+          const out = withFileMutex(mutexPath, 300, () => 'acquired', () => 'timeout');
+          assert.equal(out, 'acquired');
+          assert.equal(index, codes.length);
+        } finally {
+          fs.linkSync = origLinkSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+
+      {
+        let linkCalls = 0;
+        fs.linkSync = function (src, dest) {
+          if (dest === mutexPath) {
+            linkCalls += 1;
+            throw makeFsError('EBUSY');
+          }
+          return origLinkSync.call(this, src, dest);
+        };
+        try {
+          const out = withFileMutex(mutexPath, 40, () => 'acquired', () => 'timeout');
+          assert.equal(out, 'timeout');
+          assert.ok(linkCalls >= 2);
+        } finally {
+          fs.linkSync = origLinkSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+
+      for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+        assert.throws(
+          () => withFileMutex(mutexPath, 300, () => {
+            throw makeFsError(code);
+          }, () => 'timeout'),
+          (err) => err?.code === code,
+        );
+        assert.equal(fs.existsSync(mutexPath), false);
+      }
+    });
+
+    withPlatform('linux', () => {
+      for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+        fs.writeFileSync(mutexPath, JSON.stringify({ pid: process.pid, token: 'holder' }), 'utf8');
+        let readCalls = 0;
+        fs.readFileSync = function (file, ...args) {
+          if (file === mutexPath) {
+            readCalls += 1;
+            throw makeFsError(code);
+          }
+          return origReadFileSync.call(this, file, ...args);
+        };
+        try {
+          assert.throws(
+            () => withFileMutex(mutexPath, 300, () => 'acquired', () => 'timeout'),
+            (err) => err?.code === code,
+          );
+          assert.equal(readCalls, 1);
+        } finally {
+          fs.readFileSync = origReadFileSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+
+      for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+        let linkCalls = 0;
+        fs.linkSync = function (src, dest) {
+          if (dest === mutexPath) {
+            linkCalls += 1;
+            throw makeFsError(code);
+          }
+          return origLinkSync.call(this, src, dest);
+        };
+        try {
+          assert.throws(
+            () => withFileMutex(mutexPath, 300, () => 'acquired', () => 'timeout'),
+            (err) => err?.code === code,
+          );
+          assert.equal(linkCalls, 1);
+        } finally {
+          fs.linkSync = origLinkSync;
+          fs.rmSync(mutexPath, { force: true });
+        }
+      }
+    });
   } finally {
     temp.cleanup();
   }

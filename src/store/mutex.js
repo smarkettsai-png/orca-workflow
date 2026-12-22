@@ -3,6 +3,11 @@ import fs from 'node:fs';
 
 const sleep = new Int32Array(new SharedArrayBuffer(4));
 const MAX_RECOVERY_DEPTH = 4;
+const RETRYABLE_WIN32_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function isRetryableMutexError(error) {
+  return process.platform === 'win32' && RETRYABLE_WIN32_CODES.has(error?.code);
+}
 
 export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -52,7 +57,7 @@ function linkMutex(source, file) {
     fs.linkSync(source, file);
     return true;
   } catch (error) {
-    if (error?.code !== 'EEXIST') {
+    if (error?.code !== 'EEXIST' && !isRetryableMutexError(error)) {
       throw error;
     }
     return false;
@@ -63,7 +68,15 @@ function tryClaim(source, raw, file, depth = 0) {
   if (linkMutex(source, file)) {
     return true;
   }
-  const prior = readMutex(file);
+  let prior;
+  try {
+    prior = readMutex(file);
+  } catch (error) {
+    if (isRetryableMutexError(error)) {
+      return false;
+    }
+    throw error;
+  }
   if (depth >= MAX_RECOVERY_DEPTH || !deadOwner(prior)) {
     return false;
   }
@@ -74,6 +87,11 @@ function tryClaim(source, raw, file, depth = 0) {
   }
   try {
     return readMutex(guard) === raw && removeMatching(file, prior) && linkMutex(source, file);
+  } catch (error) {
+    if (isRetryableMutexError(error)) {
+      return false;
+    }
+    throw error;
   } finally {
     removeMatching(guard, raw);
   }
