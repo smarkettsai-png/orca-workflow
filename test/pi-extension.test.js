@@ -22,30 +22,80 @@ function sleep(ms) {
   });
 }
 
-function createFakePi() {
+function createFakePi({ mode = 'auto' } = {}) {
   const tools = new Map();
   const handlers = new Map();
   const messages = [];
+  const pending = [];
+  const messageEndReturns = [];
+  let activeCtx = null;
+
+  function emitMessageEnd(message, ctx = activeCtx) {
+    const handler = handlers.get('message_end');
+    if (typeof handler === 'function') {
+      messageEndReturns.push(handler({ message }, ctx));
+    }
+  }
+
+  function emitAgentSettled(ctx = activeCtx) {
+    const handler = handlers.get('agent_settled');
+    if (typeof handler === 'function') {
+      handler({}, ctx);
+    }
+  }
+
   return {
     tools,
     handlers,
     messages,
+    pending,
+    messageEndReturns,
+    emitMessageEnd,
+    emitAgentSettled,
+    deliverNext(ctx = activeCtx) {
+      const next = pending.shift();
+      if (!next) {
+        return false;
+      }
+      emitMessageEnd({ role: 'custom', ...next.message }, ctx);
+      return true;
+    },
+    dropPending({ settle = true, ctx = activeCtx } = {}) {
+      pending.length = 0;
+      if (settle) {
+        emitAgentSettled(ctx);
+      }
+    },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
     on(event, handler) {
+      if (event === 'session_start') {
+        handlers.set(event, (evt, ctx) => {
+          activeCtx = ctx;
+          return handler(evt, ctx);
+        });
+        return;
+      }
       handlers.set(event, handler);
     },
     sendMessage(message, options) {
       messages.push({ message, options });
+      if (mode === 'queue') {
+        pending.push({ message, options });
+        return;
+      }
+      queueMicrotask(() => {
+        emitMessageEnd({ role: 'custom', ...message }, activeCtx);
+      });
     },
   };
 }
 
-function createFakeCtx({ sessionId, sessionFile, cwd }) {
+function createFakeCtx({ sessionId, sessionFile, cwd, isIdle, hasPendingMessages }) {
   const statuses = [];
   const notices = [];
-  return {
+  const ctx = {
     cwd,
     statuses,
     notices,
@@ -66,6 +116,13 @@ function createFakeCtx({ sessionId, sessionFile, cwd }) {
       },
     },
   };
+  if (typeof isIdle === 'function') {
+    ctx.isIdle = isIdle;
+  }
+  if (typeof hasPendingMessages === 'function') {
+    ctx.hasPendingMessages = hasPendingMessages;
+  }
+  return ctx;
 }
 
 function buildScenarioRules({ coordinatorHandle, runId, dispatchId, taskId, report }) {
@@ -540,6 +597,363 @@ test('execute throws INVALID_ARGUMENT before Orca calls and surfaces AGENT_NOT_I
     assert.equal(fake.readCalls().length, 1);
   } finally {
     fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+function seedRunningWorkflow(store, { sessionId }) {
+  const workflowId = newWorkflowId();
+  store.initWorkflow(workflowId, {
+    plan: buildAgentPlan({ agent: 'antigravity', task: 'Check files.' }),
+    source: {
+      submittedAt: new Date().toISOString(),
+      workspaceRoot: process.cwd(),
+      submitterTerminal: null,
+      host: 'pi',
+      origin: { sessionId, sessionFile: null },
+    },
+  });
+  store.writeSnapshot(workflowId, {
+    status: 'running',
+    runId: 'run_live',
+    coordinatorTerminal: 'term_live',
+    lastSeq: 1,
+    steps: {
+      task: { status: 'running', attempt: 1, dispatchId: 'ctx_live', taskId: 'task_live', reason: null },
+    },
+  });
+  return workflowId;
+}
+
+function settleWorkflow(store, workflowId, { status = 'succeeded', summary = 'Done.', lastSeq = 2 } = {}) {
+  store.writeResult(workflowId, {
+    status,
+    steps: {
+      task: {
+        status: status === 'succeeded' ? 'accepted' : 'failed',
+        verdict: status === 'succeeded' ? 'passed' : 'failed',
+        reasons: [],
+        summary,
+        evidence: ['src/app.js:1'],
+      },
+    },
+    reasons: [],
+    pendingCleanup: [],
+    deliveries: [],
+  });
+  store.writeSnapshot(workflowId, {
+    status,
+    runId: 'run_live',
+    coordinatorTerminal: 'term_live',
+    lastSeq,
+    steps: {
+      task: {
+        status: status === 'succeeded' ? 'accepted' : 'failed',
+        attempt: lastSeq - 1,
+        dispatchId: 'ctx_live',
+        taskId: 'task_live',
+        reason: null,
+      },
+    },
+  });
+}
+
+test('queued delivery records only intent while busy, avoids resend and notice, and records delivered on message_end', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  let idle = false;
+  const pi = createFakePi({ mode: 'queue' });
+  const ctx = createFakeCtx({
+    sessionId: 'sess_queued',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => idle,
+    hasPendingMessages: () => pi.pending.length > 0,
+  });
+
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_queued' });
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    settleWorkflow(store, workflowId, { status: 'succeeded', summary: 'Queued result.' });
+    await waitFor(() => pi.messages.length === 1, 2000, 'followUp queued');
+    const ticksAfterQueue = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterQueue + 3);
+
+    const statusKey = `orca-workflow:${workflowId}`;
+    const statusUpdates = ctx.statuses.filter((entry) => entry.key === statusKey);
+    assert.equal(statusUpdates[statusUpdates.length - 1].text, undefined);
+    assert.equal(pi.messages.length, 1);
+    assert.equal(ctx.notices.length, 0);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.workflowId, r.version, r.sessionId, r.state]),
+      [[workflowId, 1, 'sess_queued', 'intent']],
+    );
+
+    pi.deliverNext(ctx);
+    idle = true;
+    pi.emitAgentSettled(ctx);
+
+    const receipts = store.readDeliveryReceipts(workflowId).receipts;
+    assert.deepEqual(
+      receipts.map((r) => [r.workflowId, r.version, r.sessionId, r.state]),
+      [
+        [workflowId, 1, 'sess_queued', 'intent'],
+        [workflowId, 1, 'sess_queued', 'delivered'],
+      ],
+    );
+    assert.ok(receipts.every((r) => typeof r.at === 'string' && r.at.length > 0));
+    assert.equal(ctx.notices.length, 0);
+    assert.ok(pi.messageEndReturns.every((value) => value === undefined));
+
+    const ticksAfterDeliver = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterDeliver + 2);
+    assert.equal(pi.messages.length, 1);
+    assert.equal(ctx.notices.length, 0);
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('Esc drop gives one warning with no delivered receipt or resend, and reload gives retrieval notice', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  let idle = false;
+  const pi1 = createFakePi({ mode: 'queue' });
+  const ctx1 = createFakeCtx({
+    sessionId: 'sess_drop',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => idle,
+    hasPendingMessages: () => pi1.pending.length > 0,
+  });
+  const pi2 = createFakePi({ mode: 'queue' });
+  const ctx2 = createFakeCtx({
+    sessionId: 'sess_drop',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => true,
+    hasPendingMessages: () => pi2.pending.length > 0,
+  });
+
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_drop' });
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi1);
+    pi1.handlers.get('session_start')({ reason: 'startup' }, ctx1);
+    await intervals.waitTicks(0, 2);
+
+    settleWorkflow(store, workflowId, { status: 'failed', summary: 'Dropped result.' });
+    await waitFor(() => pi1.messages.length === 1, 2000, 'followUp queued');
+    const ticksBeforeDrop = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksBeforeDrop + 2);
+    assert.equal(ctx1.notices.length, 0);
+
+    idle = true;
+    pi1.dropPending({ settle: true, ctx: ctx1 });
+    pi1.emitAgentSettled(ctx1);
+
+    assert.equal(ctx1.notices.length, 1);
+    assert.equal(ctx1.notices[0].level, 'warning');
+    assert.equal(
+      ctx1.notices[0].text,
+      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
+    );
+
+    const ticksAfterDrop = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterDrop + 3);
+    assert.equal(pi1.messages.length, 1);
+    assert.equal(ctx1.notices.length, 1);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent'],
+    );
+
+    pi1.handlers.get('session_shutdown')({}, ctx1);
+
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi2);
+    pi2.handlers.get('session_start')({ reason: 'reload' }, ctx2);
+    await waitFor(() => ctx2.notices.length === 1, 2000, 'reload retrieval notice');
+    const ticksAfterReload = intervals.currentCount(1);
+    await intervals.waitTicks(1, ticksAfterReload + 2);
+
+    assert.equal(pi2.messages.length, 0);
+    assert.equal(ctx2.notices.length, 1);
+    assert.equal(
+      ctx2.notices[0].text,
+      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
+    );
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent'],
+    );
+  } finally {
+    pi1.handlers.get('session_shutdown')?.({}, ctx1);
+    pi2.handlers.get('session_shutdown')?.({}, ctx2);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('idle send does not warn in the same tick, warns on a later tick if unconfirmed, and late message_end records delivered', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const ctx = createFakeCtx({
+    sessionId: 'sess_idle_gap',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+  });
+
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_idle_gap' });
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 120 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 1);
+
+    settleWorkflow(store, workflowId, { status: 'succeeded', summary: 'Idle gap test.' });
+    await waitFor(() => pi.messages.length === 1, 2000, 'followUp sent on idle pi');
+
+    assert.equal(ctx.notices.length, 0);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent'],
+    );
+
+    await waitFor(() => ctx.notices.length === 1, 2000, 'warning on subsequent tick');
+    assert.equal(ctx.notices[0].level, 'warning');
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent'],
+    );
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent', 'delivered'],
+    );
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('a newer version dropped by Esc is announced even after an older version was already announced', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  let idle = false;
+  const pi = createFakePi({ mode: 'queue' });
+  const ctx = createFakeCtx({
+    sessionId: 'sess_two_drops',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => idle,
+    hasPendingMessages: () => pi.pending.length > 0,
+  });
+
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_two_drops' });
+    const running = store.readSnapshot(workflowId);
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    settleWorkflow(store, workflowId, { status: 'failed', summary: 'First.' });
+    await waitFor(() => pi.messages.length === 1, 2000, 'version 1 queued');
+    store.writeSnapshot(workflowId, { ...running, lastSeq: 3 });
+    idle = true;
+    pi.dropPending({ ctx });
+    assert.equal(ctx.notices.length, 1);
+
+    idle = false;
+    settleWorkflow(store, workflowId, { status: 'succeeded', summary: 'Second.', lastSeq: 4 });
+    await waitFor(() => pi.messages.length === 2, 2000, 'version 2 queued');
+    idle = true;
+    pi.dropPending({ ctx });
+    assert.equal(ctx.notices.length, 2);
+    assert.match(ctx.notices[1].text, /succeeded/);
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('message_end ignores mismatched or malformed messages and writes delivered once on duplicate events', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const ctx = createFakeCtx({
+    sessionId: 'sess_filter',
+    sessionFile: null,
+    cwd: temp.home,
+    isIdle: () => false,
+    hasPendingMessages: () => pi.pending.length > 0,
+  });
+
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_filter' });
+    const otherWorkflowId = seedRunningWorkflow(store, { sessionId: 'sess_filter' });
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 30 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    settleWorkflow(store, workflowId, { status: 'succeeded', summary: 'Filter test.' });
+    await waitFor(() => pi.messages.length === 1, 2000, 'followUp queued');
+
+    for (const badMessage of [
+      null,
+      undefined,
+      { role: 'assistant', customType: 'orca-workflow-result', details: { workflowId, version: 1 } },
+      { role: 'custom', customType: 'other-type', details: { workflowId, version: 1 } },
+      { role: 'custom', customType: 'orca-workflow-result' },
+      { role: 'custom', customType: 'orca-workflow-result', details: null },
+      { role: 'custom', customType: 'orca-workflow-result', details: 'bad' },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId, version: 2 } },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId, version: '1' } },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId, version: 0 } },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId: otherWorkflowId, version: 1 } },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId: '../invalid', version: 1 } },
+      { role: 'custom', customType: 'orca-workflow-result', details: { workflowId: '', version: 1 } },
+    ]) {
+      assert.doesNotThrow(() => pi.emitMessageEnd(badMessage, ctx));
+    }
+
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent'],
+    );
+    assert.deepEqual(store.readDeliveryReceipts(otherWorkflowId).receipts, []);
+
+    const validMessage = {
+      role: 'custom',
+      customType: 'orca-workflow-result',
+      content: 'ok',
+      display: true,
+      details: { workflowId, version: 1 },
+    };
+    pi.emitMessageEnd(validMessage, ctx);
+    pi.emitMessageEnd(validMessage, ctx);
+
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
+      ['intent', 'delivered'],
+    );
+    assert.ok(pi.messageEndReturns.every((value) => value === undefined));
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
     temp.cleanup();
   }
 });
