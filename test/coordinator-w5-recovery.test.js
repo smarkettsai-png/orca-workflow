@@ -1783,3 +1783,128 @@ test('takeover terminal ownership race preserves the replacement owner and warns
   await runCase({ terminalBarrier: true, replacement: 'different' });
   await runCase({ terminalBarrier: false, replacement: 'none' });
 });
+
+test('takeover with an unknown step does not dispatch ready dependents and records unknown reasons and cleanup', async () => {
+  async function runScenario({ withActiveStep }) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = withActiveStep ? 'run_bug13_active' : 'run_bug13_basic';
+    const steps = [
+      { id: 's1', agent: 'antigravity', task: 'First.', access: 'read', accept: 'report' },
+      { id: 's2', agent: 'antigravity', task: 'Second.', access: 'read', accept: 'report' },
+      { id: 's3', agent: 'antigravity', task: 'Dependent.', access: 'read', accept: 'report', dependsOn: ['s1'] },
+    ];
+    if (withActiveStep) {
+      steps.push({ id: 's4', agent: 'antigravity', task: 'Other running.', access: 'read', accept: 'report' });
+    }
+    const { store, workflowId } = initWorkflow(temp.home, workspace, {
+      version: 1,
+      maxParallel: 4,
+      steps,
+    });
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    store.appendEvent(workflowId, {
+      type: 'dispatched',
+      runId,
+      stepId: 's1',
+      attempt: 1,
+      taskId: 'task_s1',
+      dispatchId: 'ctx_s1',
+      agent: 'antigravity',
+      payload: { dispatchId: 'ctx_s1', taskId: 'task_s1', terminal: 'term_s1' },
+    });
+    if (withActiveStep) {
+      store.appendEvent(workflowId, {
+        type: 'dispatched',
+        runId,
+        stepId: 's2',
+        attempt: 1,
+        taskId: 'task_s2',
+        dispatchId: 'ctx_s2',
+        agent: 'antigravity',
+        payload: { dispatchId: 'ctx_s2', taskId: 'task_s2', terminal: 'term_s2' },
+      });
+      store.appendEvent(workflowId, {
+        type: 'intent_unresolved',
+        runId,
+        stepId: 's2',
+        attempt: 1,
+        dispatchId: 'ctx_s2',
+        payload: { reason: 'unconfirmed start', reasons: ['unconfirmed start'] },
+      });
+      store.appendEvent(workflowId, {
+        type: 'dispatched',
+        runId,
+        stepId: 's4',
+        attempt: 1,
+        taskId: 'task_s4',
+        dispatchId: 'ctx_s4',
+        agent: 'antigravity',
+        payload: { dispatchId: 'ctx_s4', taskId: 'task_s4', terminal: 'term_s4' },
+      });
+    } else {
+      store.appendEvent(workflowId, {
+        type: 'dispatch_intent',
+        runId,
+        stepId: 's2',
+        attempt: 1,
+        agent: 'antigravity',
+        payload: { specFile: 's2-1.md' },
+      });
+      store.appendEvent(workflowId, {
+        type: 'intent_unresolved',
+        runId,
+        stepId: 's2',
+        attempt: 1,
+        payload: { reason: 'unresolved intent', reasons: ['unresolved intent'] },
+      });
+    }
+    const s1Done = {
+      ...doneMessage({
+        id: 'msg_s1_done',
+        dispatchId: 'ctx_s1',
+        taskId: 'task_s1',
+        report: { summary: 'S1 done', evidence: ['ok'], checks: [], blockers: [] },
+      }),
+      run_id: runId,
+      from_handle: 'term_s1',
+      to_handle: `run:${runId}`,
+    };
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [s1Done] } }, exitCode: 0 },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: { ok: true, result: { dispatchId: 'ctx_s3_bad', taskId: 'task_s3_bad', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_s3', workspace: 'ws::current' } },
+        exitCode: 0,
+      },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+    try {
+      const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true });
+      const calls = fake.readCalls();
+      assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length, 0);
+      assert.equal(out.status, 'unknown');
+      assert.equal(out.result.steps.s1.status, 'accepted');
+      assert.equal(out.result.steps.s2.status, 'unknown');
+      assert.equal(out.result.steps.s3.status, 'pending');
+      assert.ok(out.result.reasons.some((r) => r.includes('s2') && r.includes(withActiveStep ? 'unconfirmed start' : 'unresolved intent')));
+      const cleanupIds = out.result.pendingCleanup.map((e) => e.dispatchId);
+      assert.equal(new Set(cleanupIds).size, cleanupIds.length);
+      if (withActiveStep) {
+        assert.equal(out.result.steps.s4.status, 'running');
+        assert.ok(cleanupIds.includes('ctx_s4'));
+        assert.ok(cleanupIds.includes('ctx_s2'));
+      } else {
+        assert.deepEqual(cleanupIds, [null]);
+        assert.ok(out.result.pendingCleanup[0].hint.includes('worker-list'));
+      }
+    } finally {
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+
+  await runScenario({ withActiveStep: false });
+  await runScenario({ withActiveStep: true });
+});
