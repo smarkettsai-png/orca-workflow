@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { availableActions, refreshStepForControl, submitControl } from '../src/control/index.js';
+import { availableActions, refreshStepForControl, submitControl, withRefreshedWindows } from '../src/control/index.js';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
 
@@ -132,4 +132,138 @@ test('availableActions ignores persisted end hints and clears a prior proof when
   assert.equal(lost.steps[stepId].ended, false);
   assert.equal(lost.steps[stepId].liveness, null);
   assert.equal(availableActions(lost, stepId).includes('retry'), false);
+});
+
+test('withRefreshedWindows skips released and recycled steps, runs remaining in parallel, and times out cleanly', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owf-refresh-par-'));
+  t.after(() => fs.rmSync(scriptDir, { recursive: true, force: true }));
+  const logFile = path.join(scriptDir, 'calls.jsonl');
+  const fakeScript = path.join(scriptDir, 'fake-orca.mjs');
+  fs.writeFileSync(
+    fakeScript,
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+const dispatchIdx = args.indexOf('--dispatch');
+const dispatchId = dispatchIdx >= 0 ? args[dispatchIdx + 1] : '';
+const mode = process.env.TEST_ORCA_MODE || 'parallel';
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ event: 'start', dispatchId, t: Date.now() }) + '\\n');
+const sleepMs = mode === 'hang' ? 20000 : 250;
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ event: 'end', dispatchId, t: Date.now() }) + '\\n');
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      dispatchId,
+      taskId: 'task_' + dispatchId,
+      runId: 'run_par',
+      state: 'completed',
+      terminal: 'term_' + dispatchId,
+      workspace: 'ws_1',
+      terminalState: 'released',
+      liveness: 'exited',
+    },
+  }));
+}, sleepMs);
+`,
+    'utf8',
+  );
+  const baseEnv = {
+    ...temp.env,
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, fakeScript]),
+  };
+  const snap = {
+    status: 'running',
+    runId: 'run_par',
+    steps: {
+      a: { status: 'accepted', dispatchId: 'ctx_a', taskId: 'task_ctx_a', terminal: 'term_ctx_a', window: 'open' },
+      b: { status: 'accepted', dispatchId: 'ctx_b', taskId: 'task_ctx_b', terminal: 'term_ctx_b', window: 'open' },
+      c: { status: 'accepted', dispatchId: 'ctx_c', taskId: 'task_ctx_c', terminal: 'term_ctx_c', window: 'released' },
+      d: { status: 'accepted', dispatchId: 'ctx_d', taskId: 'task_ctx_d', terminal: 'term_ctx_d', window: 'recycled' },
+      e: { status: 'accepted', dispatchId: 'ctx_e', taskId: 'task_ctx_e', terminal: 'term_ctx_e', window: 'unknown' },
+    },
+  };
+
+  const refreshed = await withRefreshedWindows(snap, { ...baseEnv, TEST_ORCA_MODE: 'parallel' });
+  assert.equal(refreshed.steps.a.window, 'released');
+  assert.equal(refreshed.steps.b.window, 'released');
+  assert.equal(refreshed.steps.c.window, 'released');
+  assert.equal(refreshed.steps.d.window, 'recycled');
+  assert.equal(refreshed.steps.e.window, 'released');
+
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const started = lines.filter((l) => l.event === 'start');
+  const ended = lines.filter((l) => l.event === 'end');
+  assert.deepEqual(started.map((l) => l.dispatchId).sort(), ['ctx_a', 'ctx_b', 'ctx_e']);
+  const firstEnd = Math.min(...ended.map((l) => l.t));
+  const lastStart = Math.max(...started.map((l) => l.t));
+  assert.equal(lastStart < firstEnd, true, `expected parallel start before first end: lastStart=${lastStart}, firstEnd=${firstEnd}`);
+
+  const startHang = Date.now();
+  const hung = await withRefreshedWindows(snap, { ...baseEnv, TEST_ORCA_MODE: 'hang' });
+  const elapsedHang = Date.now() - startHang;
+  assert.equal(elapsedHang < 8000, true, `expected bounded timeout, took ${elapsedHang}ms`);
+  assert.equal(hung.steps.a.window, 'open');
+  assert.equal(hung.steps.b.window, 'open');
+  assert.equal(hung.steps.e.window, 'unknown');
+});
+
+test('refreshStepForControl and submitControl report ATTEMPT_NOT_PROVEN_ENDED on terminal failed workflow', async (t) => {
+  const store = seed(t);
+  const failedSnap = {
+    status: 'failed',
+    runId: 'run_test',
+    steps: { [stepId]: { ...step, window: 'open', liveness: 'alive' } },
+  };
+  store.writeSnapshot(workflowId, failedSnap);
+
+  const offlineRefreshed = await refreshStepForControl(failedSnap, stepId, {
+    orca: { workerShow: async () => { throw new Error('Orca offline'); } },
+  });
+  assert.equal(offlineRefreshed.steps[stepId].proofError, 'Orca offline');
+
+  await assert.rejects(
+    () => submitControl({
+      store,
+      workflowId,
+      stepId,
+      action: 'retry',
+      orca: { workerShow: async () => { throw new Error('Orca offline'); } },
+    }),
+    (err) => {
+      assert.equal(err.code, 'ATTEMPT_NOT_PROVEN_ENDED');
+      assert.match(err.message, /Orca offline/);
+      assert.equal(err.details.window, 'unknown');
+      assert.equal(err.details.liveness, null);
+      assert.equal(err.details.error, 'Orca offline');
+      return true;
+    },
+  );
+
+  const clearedRefreshed = await refreshStepForControl(offlineRefreshed, stepId, {
+    orca: { workerShow: async () => ({ ...ended, terminalState: 'retained', liveness: 'alive' }) },
+  });
+  assert.equal(Object.hasOwn(clearedRefreshed.steps[stepId], 'proofError'), false);
+
+  await assert.rejects(
+    () => submitControl({
+      store,
+      workflowId,
+      stepId,
+      action: 'retry',
+      orca: { workerShow: async () => ({ ...ended, terminalState: 'retained', liveness: 'alive' }) },
+    }),
+    (err) => {
+      assert.equal(err.code, 'ATTEMPT_NOT_PROVEN_ENDED');
+      assert.equal(err.details.window, 'retained');
+      assert.equal(err.details.liveness, 'alive');
+      assert.equal(err.details.error, null);
+      return true;
+    },
+  );
+  assert.equal(store.readControlRequests(workflowId).requests.length, 0);
 });

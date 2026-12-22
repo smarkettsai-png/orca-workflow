@@ -16,6 +16,7 @@ import {
   writeJson,
 } from '../output.js';
 import {
+  buildControlQueuedData,
   checkExistingStep,
   failControlError,
   failStaleAttempt,
@@ -81,13 +82,7 @@ export async function skipCommand(args, env = process.env) {
       expectedAttempt,
     });
     return writeJson(
-      okResponse({
-        workflowId,
-        requestId: submitted.requestId,
-        status: 'pending',
-        affected,
-        nextAction: formatStatusCommand(workflowId),
-      }),
+      okResponse(buildControlQueuedData(workflowId, submitted, { affected })),
       EXIT_OK,
     );
   } catch (error) {

@@ -29,6 +29,7 @@ const STEP_ACTION_SET = new Set(STEP_ACTIONS);
 const CONTROL_ACTION_SET = new Set(CONTROL_ACTIONS);
 
 const SETTLED_STATUSES = new Set([...TERMINAL_STATUSES, 'unknown']);
+const WINDOW_REFRESH_TIMEOUT_MS = 3000;
 const ACTIVE_STOP_STATUSES = new Set([
   'dispatching',
   'running',
@@ -198,11 +199,26 @@ async function readWorker(snapshot, step, env, orca) {
 
 export async function withRefreshedWindows(snapshot, env) {
   if (!isPlainObject(snapshot?.steps)) return snapshot;
+  if (typeof snapshot?.runId !== 'string' || snapshot.runId.length === 0) return snapshot;
   const steps = { ...snapshot.steps };
-  for (const [id, step] of Object.entries(steps)) {
-    if (!step?.dispatchId) continue;
-    const info = await readWorker(snapshot, step, env);
-    if (info) steps[id] = { ...step, window: deriveWindowState(info) };
+  const entries = Object.entries(steps).filter(
+    ([, step]) => step?.dispatchId && step.window !== 'released' && step.window !== 'recycled',
+  );
+  if (entries.length === 0) return { ...snapshot, steps };
+  let client;
+  try {
+    client = createOrcaClient({ env, timeoutMs: WINDOW_REFRESH_TIMEOUT_MS });
+  } catch {
+    return { ...snapshot, steps };
+  }
+  const updates = await Promise.all(
+    entries.map(async ([id, step]) => {
+      const info = await readWorker(snapshot, step, env, client);
+      return info ? [id, { ...step, window: deriveWindowState(info) }] : null;
+    }),
+  );
+  for (const update of updates) {
+    if (update) steps[update[0]] = update[1];
   }
   return { ...snapshot, steps };
 }
@@ -213,16 +229,45 @@ export async function refreshStepForControl(snapshot, stepId, { env = process.en
   let proof;
   try {
     proof = await proveWorkerEnded(orca ?? createOrcaClient({ env }), step, snapshot?.runId);
-  } catch {
-    proof = { ended: false };
+  } catch (error) {
+    proof = { ended: false, error: error?.message ?? String(error) };
   }
+  const { proofError: _previousError, ...baseStep } = step;
   const updated = {
-    ...step,
+    ...baseStep,
     window: proof.window ?? 'unknown',
     liveness: proof.liveness ?? null,
     ended: proof.ended,
+    ...(typeof proof.error === 'string' && proof.error.length > 0 ? { proofError: proof.error } : {}),
   };
   return { ...snapshot, steps: { ...snapshot.steps, [stepId]: updated } };
+}
+
+export function retryRefusalForUnprovenEnd({ workflowId, stepId, snapshot }) {
+  const workflowStatus = statusFromSnapshot(snapshot);
+  const step = getRawStepEntry(snapshot, stepId);
+  if (step?.status !== 'failed' || !TERMINAL_STATUSES.has(workflowStatus)) {
+    return null;
+  }
+  const window = typeof step.window === 'string' && step.window.length > 0 ? step.window : 'unknown';
+  const liveness = typeof step.liveness === 'string' && step.liveness.length > 0 ? step.liveness : null;
+  const error = typeof step.proofError === 'string' && step.proofError.length > 0 ? step.proofError : null;
+  const parts = [`window=${window}`, `liveness=${liveness ?? 'unknown'}`];
+  if (error) {
+    parts.push(`error=${error}`);
+  }
+  return {
+    code: 'ATTEMPT_NOT_PROVEN_ENDED',
+    message: `Cannot retry failed step "${stepId}" in workflow "${workflowId}": worker end is not proven (${parts.join(', ')}).`,
+    details: {
+      workflowId,
+      stepId,
+      status: workflowStatus,
+      window,
+      liveness,
+      error,
+    },
+  };
 }
 
 export function planResumeAction({ store, workflowId, snapshot }) {
@@ -610,6 +655,16 @@ export async function submitControl({
   const allowed = availableActions(snapshot, normalizedStepId);
 
   if (!allowed.includes(action)) {
+    if (action === 'retry' && normalizedStepId !== null) {
+      const unproven = retryRefusalForUnprovenEnd({
+        workflowId,
+        stepId: normalizedStepId,
+        snapshot,
+      });
+      if (unproven) {
+        throw createControlError(unproven.code, EXIT_STATE_CONFLICT, unproven.message, unproven.details);
+      }
+    }
     if (SETTLED_STATUSES.has(workflowStatus)) {
       const message =
         normalizedStepId === null
@@ -707,6 +762,8 @@ export async function submitControl({
     };
   }
 
+  const coordinatorGone = planResumeAction({ store, workflowId, snapshot }).mode === 'takeover';
+
   store.appendControlRequest(workflowId, {
     requestId,
     action,
@@ -720,6 +777,7 @@ export async function submitControl({
     requestId,
     snapshotSeq,
     expectedAttempt: resolvedExpectedAttempt,
+    ...(coordinatorGone ? { coordinatorLive: false } : {}),
   };
 }
 

@@ -16,6 +16,7 @@ import {
   EXIT_OK,
   EXIT_STATE_CONFLICT,
   okResponse,
+  writeDiagnostic,
   writeJson,
 } from '../output.js';
 
@@ -129,10 +130,7 @@ export function quoteCliArg(value) {
   if (/^[A-Za-z0-9_.:/@-]+$/.test(value)) {
     return value;
   }
-  if (/[$`!]/.test(value)) {
-    return `'${value.replaceAll("'", "'\\''")}'`;
-  }
-  return JSON.stringify(value);
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 export function checkExistingStep(store, workflowId, stepId) {
@@ -166,11 +164,39 @@ export function checkExistingStep(store, workflowId, stepId) {
   return { ok: true, plan };
 }
 
+export function buildControlQueuedData(workflowId, submitted, extra = {}) {
+  const coordinatorGone = submitted.coordinatorLive === false;
+  if (coordinatorGone) {
+    const message = `Coordinator for workflow "${workflowId}" is not running. Request queued; run resume to take over and process it.`;
+    writeDiagnostic(message);
+    return {
+      workflowId,
+      requestId: submitted.requestId,
+      status: 'pending',
+      ...extra,
+      coordinatorLive: false,
+      message,
+      nextAction: formatWorkflowConfirmCommand('resume', workflowId),
+    };
+  }
+  return {
+    workflowId,
+    requestId: submitted.requestId,
+    status: 'pending',
+    ...extra,
+    nextAction: formatStatusCommand(workflowId),
+  };
+}
+
 export function failControlError(error, contextData = {}) {
   const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'INTERNAL_ERROR';
   const exitCode = Number.isInteger(error?.exitCode) ? error.exitCode : EXIT_EXECUTION_FAILURE;
   const message = error instanceof Error ? error.message : String(error);
-  return failWithError(code, message, exitCode, contextData);
+  const details =
+    error?.details && typeof error.details === 'object' && !Array.isArray(error.details)
+      ? error.details
+      : {};
+  return failWithError(code, message, exitCode, { ...details, ...contextData });
 }
 
 export async function runWorkflowControl({
@@ -219,12 +245,7 @@ export async function runWorkflowControl({
       action,
     });
     return writeJson(
-      okResponse({
-        workflowId,
-        requestId: submitted.requestId,
-        status: 'pending',
-        nextAction: formatStatusCommand(workflowId),
-      }),
+      okResponse(buildControlQueuedData(workflowId, submitted)),
       EXIT_OK,
     );
   } catch (error) {

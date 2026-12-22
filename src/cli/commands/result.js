@@ -15,6 +15,15 @@ import { EXIT_INPUT_ERROR, EXIT_OK, okResponse, writeJson } from '../output.js';
 
 const SETTLED_STATUSES = new Set([...TERMINAL_STATUSES, 'unknown']);
 
+async function refreshResultWindows(result, env) {
+  if (!result || typeof result !== 'object' || !Object.hasOwn(result, 'steps')) {
+    return result;
+  }
+  const runId = result.runId ?? result.settlement?.runId;
+  const refreshed = await withRefreshedWindows({ ...result, runId }, env);
+  return { ...result, steps: refreshed.steps };
+}
+
 function parseResultArgs(args) {
   let workflowId = null;
   let version = null;
@@ -76,7 +85,7 @@ export async function resultCommand(args, env = process.env) {
         { workflowId, version: parsed.version },
       );
     }
-    const refreshed = await withRefreshedWindows(versioned, env);
+    const refreshed = await refreshResultWindows(versioned, env);
     return writeJson(
       okResponse({
         workflowId,
@@ -94,7 +103,7 @@ export async function resultCommand(args, env = process.env) {
     latest !== null && (!snapRes.ok || snapRes.snapshot === null || SETTLED_STATUSES.has(status));
 
   if (shouldReturnLatest) {
-    const refreshed = await withRefreshedWindows(latest, env);
+    const refreshed = await refreshResultWindows(latest, env);
     return writeJson(
       okResponse({
         workflowId,

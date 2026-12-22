@@ -2,6 +2,7 @@ import {
   affectedDownstream,
   availableActions,
   refreshStepForControl,
+  retryRefusalForUnprovenEnd,
   submitControl,
 } from '../../control/index.js';
 import {
@@ -22,6 +23,7 @@ import {
   writeJson,
 } from '../output.js';
 import {
+  buildControlQueuedData,
   checkExistingStep,
   failControlError,
   failStaleAttempt,
@@ -70,6 +72,19 @@ export async function retryCommand(args, env = process.env) {
   const allowed = availableActions(effectiveSnapshot, stepId);
 
   if (!allowed.includes('retry')) {
+    const unproven = retryRefusalForUnprovenEnd({
+      workflowId,
+      stepId,
+      snapshot: effectiveSnapshot,
+    });
+    if (unproven) {
+      return failWithError(unproven.code, unproven.message, EXIT_STATE_CONFLICT, {
+        ...unproven.details,
+        affected,
+        paths: writePaths,
+        nextAction: formatStatusCommand(workflowId),
+      });
+    }
     const settled = TERMINAL_STATUSES.has(status) || status === 'unknown';
     const code = settled ? 'ALREADY_SETTLED' : 'ACTION_NOT_AVAILABLE';
     const message = settled
@@ -122,15 +137,7 @@ export async function retryCommand(args, env = process.env) {
       home: store.root,
     });
     return writeJson(
-      okResponse({
-        workflowId,
-        requestId: submitted.requestId,
-        status: 'pending',
-        affected,
-        paths: writePaths,
-        failure,
-        nextAction: formatStatusCommand(workflowId),
-      }),
+      okResponse(buildControlQueuedData(workflowId, submitted, { affected, paths: writePaths, failure })),
       EXIT_OK,
     );
   } catch (error) {

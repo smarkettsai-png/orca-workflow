@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../src/store/index.js';
-import { makeTempHome, snapshotRepo } from './helpers/index.js';
+import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 
 const BIN_PATH = fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url));
 const CLI = 'node "' + BIN_PATH + '"';
@@ -712,4 +712,70 @@ test('missing and unknown command messages work', async () => {
   } finally {
     temp.cleanup();
   }
+});
+
+test('result refreshes window states using settlement.runId without changing JSON shape', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  const fake = makeFakeOrca([{
+    match: ['orchestration', 'worker-show'],
+    stdout: {
+      ok: true,
+      result: {
+        dispatchId: 'ctx-settled-1',
+        taskId: 'task-settled-1',
+        runId: 'run-settled-1',
+        state: 'completed',
+        terminal: 'term-settled-1',
+        workspace: 'ws-1',
+        terminalState: 'released',
+        liveness: 'exited',
+      },
+    },
+  }], { env: temp.env });
+  t.after(fake.cleanup);
+
+  seedWorkflow(store, 'wf-res-refresh');
+  const stored = store.writeResult('wf-res-refresh', {
+    status: 'succeeded',
+    steps: {
+      build: {
+        status: 'accepted',
+        attempt: 1,
+        dispatchId: 'ctx-settled-1',
+        taskId: 'task-settled-1',
+        terminal: 'term-settled-1',
+        window: 'open',
+      },
+    },
+    reasons: [],
+    pendingCleanup: [],
+    deliveries: [],
+    settlement: {
+      runId: 'run-settled-1',
+      afterSeq: 1,
+      receipts: [],
+    },
+  });
+  store.writeSnapshot('wf-res-refresh', {
+    status: 'succeeded',
+    runId: 'run-settled-1',
+    coordinatorTerminal: 'term-coord',
+    steps: {},
+  });
+
+  const latestRes = await runCli(['result', 'wf-res-refresh', '--json'], { cwd: temp.home, env: fake.env });
+  assert.equal(latestRes.exitCode, 0);
+  const latestBody = parseEnvelope(latestRes);
+  assert.equal(latestBody.data.result.steps.build.window, 'released');
+  assert.equal(Object.hasOwn(latestBody.data.result, 'runId'), false);
+  assert.deepEqual(Object.keys(latestBody.data.result), Object.keys(stored));
+
+  const versionRes = await runCli(['result', 'wf-res-refresh', '--version', '1', '--json'], { cwd: temp.home, env: fake.env });
+  assert.equal(versionRes.exitCode, 0);
+  const versionBody = parseEnvelope(versionRes);
+  assert.equal(versionBody.data.result.steps.build.window, 'released');
+  assert.equal(Object.hasOwn(versionBody.data.result, 'runId'), false);
+  assert.deepEqual(Object.keys(versionBody.data.result), Object.keys(stored));
 });
