@@ -13,7 +13,7 @@ export const ORCA_ERROR_CODES = Object.freeze({
 });
 
 const VALID_WORKTREES = new Set(['current', 'new-child']);
-const VALID_RELEASE_STATES = new Set(['released', 'retained']);
+const VALID_RELEASE_STATES = new Set(['released', 'already_released', 'retained', 'release_pending']);
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:.-]*$/;
 const LINE_BREAK_PATTERN = /[\r\n]/;
 const MAX_SUBJECT_LENGTH = 200;
@@ -28,7 +28,7 @@ const WORKER_START_STRING_FIELDS = [
   'workspace',
 ];
 const SEND_REQUIRED_FIELDS = ['delivery', 'dispatchId'];
-const WORKER_RELEASE_STRING_FIELDS = ['dispatchId', 'state', 'processAction', 'archive'];
+const WORKER_RELEASE_STRING_FIELDS = ['dispatchId', 'state', 'processAction'];
 const WORKER_STOP_STRING_FIELDS = ['dispatchId', 'state', 'processAction'];
 const WORKER_SHOW_REQUIRED_FIELDS = [
   'dispatchId',
@@ -723,6 +723,13 @@ function parseWorkerRelease(result, runResult) {
       result,
     );
   }
+  if (result.archive !== undefined && result.archive !== null && !isNonEmptyString(result.archive)) {
+    throw invalidOutput(
+      'Orca returned unexpected shape for worker-release: archive must be a non-empty string.',
+      runResult,
+      result,
+    );
+  }
   if (result.reason !== undefined && !isNonEmptyString(result.reason)) {
     throw invalidOutput(
       'Orca returned unexpected shape for worker-release: reason must be a non-empty string.',
@@ -730,7 +737,9 @@ function parseWorkerRelease(result, runResult) {
       result,
     );
   }
-  return { ...result };
+  return result.state === 'already_released'
+    ? { ...result, state: 'released' }
+    : { ...result };
 }
 
 function validateOptionalPositiveInt(value, fieldName) {

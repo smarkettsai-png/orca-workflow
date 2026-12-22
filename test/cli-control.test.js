@@ -6,6 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { executeResume } from '../src/control/index.js';
+import { quoteCliArg } from '../src/cli/commands/control-helpers.js';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 import { realWorkerShow } from './helpers/worker-show-fixture.js';
@@ -374,7 +375,7 @@ test('skip prints downstream impact and retry refreshes a stale open window befo
       env: fake.env,
     });
     assert.equal(retrySettled.exitCode, 4);
-    assert.equal(parseEnvelope(retrySettled).error.code, 'ALREADY_SETTLED');
+    assert.equal(parseEnvelope(retrySettled).error.code, 'ATTEMPT_NOT_PROVEN_ENDED');
     assert.deepEqual(store.readControlRequests('wf-dag-failed').requests, []);
 
     assert.deepEqual(snapshotRepo(), before);
@@ -493,10 +494,17 @@ test('inspect supports read-only commands with --attempt, accept, reject, reply 
     );
     assert.equal(rejectNoYes.exitCode, 4);
     assert.equal(parseEnvelope(rejectNoYes).error.code, 'CONFIRMATION_REQUIRED');
-    assert.equal(
-      parseEnvelope(rejectNoYes).data.nextAction,
-      CLI + ` inspect wf-ins review-step --reject ${JSON.stringify(rejectReason)} --attempt 3 --yes --json`,
-    );
+    const rejectNextAction = parseEnvelope(rejectNoYes).data.nextAction;
+    const rejectArgStart = rejectNextAction.indexOf('--reject ') + '--reject '.length;
+    const rejectArgEnd = rejectNextAction.indexOf(' --attempt 3 --yes --json');
+    assert.ok(rejectArgEnd > rejectArgStart, `unexpected nextAction: ${rejectNextAction}`);
+    const bashPath = findWorkingBash();
+    if (bashPath) {
+      const roundTripped = await bashRoundTrip(bashPath, rejectNextAction.slice(rejectArgStart, rejectArgEnd));
+      assert.equal(roundTripped, rejectReason);
+    } else {
+      assert.equal(rejectNextAction.slice(rejectArgStart, rejectArgEnd), quoteCliArg(rejectReason));
+    }
 
     const rejectOk = await runCli(
       ['inspect', 'wf-ins', 'review-step', '--reject', rejectReason, '--yes', '--json'],
@@ -644,7 +652,7 @@ test('inspect includes exact --message-id in read-only reply command and confirm
     });
     assert.equal(readRes.exitCode, 0);
     const replyCmd = parseEnvelope(readRes).data.commands.reply;
-    assert.match(replyCmd, /--message-id "msg_q \\"1\\""/);
+    assert.match(replyCmd, /--message-id 'msg_q "1"'/);
     assert.match(replyCmd, /--attempt 1/);
 
     const confirmRes = await runCli(
@@ -653,8 +661,8 @@ test('inspect includes exact --message-id in read-only reply command and confirm
     );
     assert.equal(confirmRes.exitCode, 4);
     const nextAction = parseEnvelope(confirmRes).data.nextAction;
-    assert.match(nextAction, /--message-id "msg_q \\"1\\""/);
-    assert.match(nextAction, /--reply "go ahead"/);
+    assert.match(nextAction, /--message-id 'msg_q "1"'/);
+    assert.match(nextAction, /--reply 'go ahead'/);
     assert.match(nextAction, /--attempt 1/);
 
     const snapshot = store.readSnapshot('wf-reply-mid');
@@ -1059,4 +1067,161 @@ test('executeResume takes over unknown workflow with bound run and refuses unbou
   } finally {
     temp.cleanup();
   }
+});
+
+function findWorkingBash() {
+  const candidates = process.platform === 'win32'
+    ? ['C:\\Program Files\\Git\\bin\\bash.exe', 'bash']
+    : ['bash'];
+  return candidates.find((cmd) => cmd === 'bash' || fs.existsSync(cmd)) ?? null;
+}
+
+function bashRoundTrip(bashPath, quoted) {
+  return new Promise((resolve, reject) => {
+    const stdout = [];
+    const stderr = [];
+    const child = spawn(bashPath, ['-c', `printf '%s' ${quoted}`], {
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk) => stdout.push(chunk));
+    child.stderr.on('data', (chunk) => stderr.push(chunk));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code !== 0) reject(new Error(`bash exited ${code}: ${Buffer.concat(stderr).toString('utf8')}`));
+      else resolve(Buffer.concat(stdout).toString('utf8'));
+    });
+  });
+}
+
+test('quoteCliArg values survive a bash round trip unchanged', async (t) => {
+  const bashPath = findWorkingBash();
+  if (!bashPath) {
+    t.skip('bash not available');
+    return;
+  }
+  const cases = [
+    'plain-id_1.0/path:2@host',
+    'line1\nline2',
+    'col1\tcol2\tcol3',
+    'say "hi" \'ok\' \\slash',
+    'mix $HOME `id` !bang\nnext\tline',
+    '',
+  ];
+  for (const input of cases) {
+    const actual = await bashRoundTrip(bashPath, quoteCliArg(input));
+    assert.equal(actual, input, `round-trip mismatch for ${JSON.stringify(input)}`);
+  }
+
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  seedDagWorkflow(store, 'wf-quote', {
+    status: 'waiting',
+    runId: 'run-q',
+    coordinatorTerminal: 'term-q',
+    paused: false,
+    steps: {
+      scan: {
+        status: 'waiting_human',
+        attempt: 1,
+        dispatchId: 'ctx-q',
+        taskId: 'task-q',
+        question: { messageId: 'msg-q', text: 'Details?' },
+      },
+    },
+  });
+  const multiline = 'line1\nline2\tindented "quoted" \'single\'';
+  const res = await runCli(['inspect', 'wf-quote', 'scan', '--reply', multiline, '--json'], {
+    cwd: temp.home,
+    env: temp.env,
+  });
+  assert.equal(res.exitCode, 4);
+  const nextAction = parseEnvelope(res).data.nextAction;
+  const start = nextAction.indexOf('--reply ') + '--reply '.length;
+  const end = nextAction.indexOf(' --message-id ');
+  assert.ok(start > '--reply '.length - 1 && end > start, `unexpected nextAction: ${nextAction}`);
+  const actualReply = await bashRoundTrip(bashPath, nextAction.slice(start, end));
+  assert.equal(actualReply, multiline);
+});
+
+test('control CLI warns and points nextAction to resume when coordinator is provably gone', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  seedDagWorkflow(store, 'wf-gone', {
+    status: 'running',
+    runId: 'run-gone',
+    coordinatorTerminal: 'term-gone',
+    paused: false,
+    steps: {
+      scan: {
+        status: 'awaiting_acceptance',
+        attempt: 1,
+        dispatchId: 'ctx-gone',
+        taskId: 'task-gone',
+      },
+    },
+  });
+  store.appendEvent('wf-gone', { type: 'run_bound', runId: 'run-gone', payload: { runId: 'run-gone' } });
+  store.acquireOwnership('wf-gone', { owner: 'coordinator:999999@term-gone', pid: 999999 });
+
+  const resumeCmd = CLI + ' resume wf-gone --yes --json';
+  for (const args of [
+    ['stop', 'wf-gone', '--yes', '--json'],
+    ['pause', 'wf-gone', '--yes', '--json'],
+    ['skip', 'wf-gone', 'scan', '--yes', '--json'],
+    ['inspect', 'wf-gone', 'scan', '--accept', '--attempt', '1', '--yes', '--json'],
+  ]) {
+    const res = await runCli(args, { cwd: temp.home, env: temp.env });
+    assert.equal(res.exitCode, 0);
+    const body = parseEnvelope(res);
+    assert.equal(body.data.status, 'pending');
+    assert.equal(body.data.coordinatorLive, false);
+    assert.match(body.data.message, /not running/i);
+    assert.equal(body.data.nextAction, resumeCmd);
+  }
+  assert.equal(store.readControlRequests('wf-gone').requests.length, 4);
+});
+
+test('retry CLI reports ATTEMPT_NOT_PROVEN_ENDED with window, liveness and Orca error on terminal failed workflow', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+  seedDagWorkflow(store, 'wf-retry-unproven', {
+    status: 'failed',
+    runId: 'run-ru',
+    coordinatorTerminal: 'term-ru',
+    paused: false,
+    steps: {
+      scan: {
+        status: 'failed',
+        attempt: 1,
+        dispatchId: 'ctx-ru',
+        taskId: 'task-ru',
+        window: 'open',
+      },
+    },
+  });
+
+  const fakeOffline = makeFakeOrca([{
+    match: ['orchestration', 'worker-show'],
+    exitCode: 1,
+    stdout: { ok: false, error: { code: 'daemon_offline', message: 'Orca offline' } },
+  }], { env: temp.env });
+  t.after(fakeOffline.cleanup);
+
+  const offlineRes = await runCli(['retry', 'wf-retry-unproven', 'scan', '--yes', '--json'], {
+    cwd: temp.home,
+    env: fakeOffline.env,
+  });
+  assert.equal(offlineRes.exitCode, 4);
+  const offlineBody = parseEnvelope(offlineRes);
+  assert.equal(offlineBody.error.code, 'ATTEMPT_NOT_PROVEN_ENDED');
+  assert.match(offlineBody.error.message, /Orca offline/);
+  assert.equal(offlineBody.data.window, 'unknown');
+  assert.equal(offlineBody.data.liveness, null);
+  assert.match(offlineBody.data.error, /Orca offline/);
+  assert.deepEqual(store.readControlRequests('wf-retry-unproven').requests, []);
 });

@@ -763,3 +763,83 @@ test('validatePlan rejects "__proto__" step id and dependency cleanly while allo
   assert.deepEqual(safeResult.diagnostics, []);
   assert.deepEqual(safeResult.plan.order, ['constructor', 'toString', 'done']);
 });
+
+test('validatePlan rejects non-portable Windows filename step ids and case-insensitive duplicates', () => {
+  const invalidIds = [
+    'lint:src',
+    'a<b',
+    'a>b',
+    'a"b',
+    'a|b',
+    'a?b',
+    'a*b',
+    'a\nb',
+    'a\rb',
+    'a\tb',
+    'a\0b',
+    'a\x1fb',
+    'a\x7fb',
+    'step.',
+    'step ',
+    'CON',
+    'con',
+    'PRN',
+    'AUX',
+    'NUL',
+    'COM1',
+    'com9',
+    'LPT1',
+    'lpt9',
+    'CON.txt',
+    'nul.md',
+    'LPT1.foo.bar',
+  ];
+
+  for (const id of invalidIds) {
+    const result = validatePlan({
+      version: 1,
+      steps: [{ id, agent: 'antigravity', task: 't', access: 'read', accept: 'report' }],
+    });
+    assert.equal(result.ok, false, `expected invalid id: ${JSON.stringify(id)}`);
+    assert.equal(result.plan, null);
+    assert.deepEqual(
+      result.diagnostics.map((d) => d.code),
+      ['INVALID_ID'],
+      `expected INVALID_ID for ${JSON.stringify(id)}`,
+    );
+    assert.equal(result.diagnostics[0].field, 'steps[0].id');
+  }
+
+  const caseDup = validatePlan({
+    version: 1,
+    steps: [
+      { id: 'A', agent: 'antigravity', task: 'first', access: 'read', accept: 'report' },
+      { id: 'a', agent: 'antigravity', task: 'second', access: 'read', accept: 'report' },
+      { id: 'c', agent: 'antigravity', task: 'third', access: 'read', accept: 'report', dependsOn: ['a'] },
+    ],
+  });
+  assert.equal(caseDup.ok, false);
+  assert.equal(caseDup.plan, null);
+  const dupDiags = caseDup.diagnostics.filter((d) => d.code === 'DUPLICATE_ID');
+  assert.equal(dupDiags.length, 1);
+  assert.equal(dupDiags[0].stepId, 'a');
+  assert.equal(dupDiags[0].field, 'id');
+  assert.match(dupDiags[0].message, /"a"/);
+  assert.match(dupDiags[0].message, /"A"/);
+  assert.match(dupDiags[0].message, /case/i);
+  assert.ok(caseDup.diagnostics.some((d) => d.code === 'MISSING_DEPENDENCY' && d.stepId === 'c'));
+
+  const validLookalikes = validatePlan({
+    version: 1,
+    steps: [
+      { id: 'config', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'console', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'COM10', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'nul-check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'a.b', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'a b', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+    ],
+  });
+  assert.equal(validLookalikes.ok, true);
+  assert.deepEqual(validLookalikes.diagnostics, []);
+});

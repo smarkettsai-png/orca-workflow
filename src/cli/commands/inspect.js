@@ -20,6 +20,7 @@ import {
 } from '../args.js';
 import { EXIT_OK, EXIT_STATE_CONFLICT, okResponse, writeJson } from '../output.js';
 import {
+  buildControlQueuedData,
   checkExistingStep,
   failControlError,
   failStaleAttempt,
@@ -394,12 +395,7 @@ export async function inspectCommand(args, env = process.env) {
       home: store.root,
     });
     return writeJson(
-      okResponse({
-        workflowId,
-        requestId: submitted.requestId,
-        status: 'pending',
-        nextAction: formatStatusCommand(workflowId),
-      }),
+      okResponse(buildControlQueuedData(workflowId, submitted)),
       EXIT_OK,
     );
   } catch (error) {

@@ -466,3 +466,92 @@ test('runGate terminates real Windows child process tree before resolving timeou
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('runGate finishes with recorded exit code when exit fires before close and never times out', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const exitCode of [0, 3]) {
+    const child = createFakeChild(7100 + exitCode);
+    let stdoutDestroyed = 0;
+    let stderrDestroyed = 0;
+    child.stdout.destroy = () => {
+      stdoutDestroyed += 1;
+    };
+    child.stderr.destroy = () => {
+      stderrDestroyed += 1;
+    };
+    let taskkillCalls = 0;
+    const resultPromise = runGate({ command: 'daemon-cmd', timeoutMs: 100 }, process.cwd(), {
+      platform: 'win32',
+      spawn(cmd) {
+        if (cmd === 'taskkill') {
+          taskkillCalls += 1;
+          const killer = new EventEmitter();
+          queueMicrotask(() => killer.emit('close', 0, null));
+          return killer;
+        }
+        return child;
+      },
+    });
+
+    child.stdout.emit('data', Buffer.from('before-exit-'));
+    child.emit('exit', exitCode);
+    child.stdout.emit('data', Buffer.from('drained'));
+    child.stderr.emit('data', Buffer.from('warn'));
+    t.mock.timers.tick(500);
+
+    const result = await resultPromise;
+    assert.equal(result.passed, exitCode === 0);
+    assert.equal(result.exitCode, exitCode);
+    assert.equal(result.timedOut, undefined);
+    assert.equal(result.error, undefined);
+    assert.equal(result.stdout, 'before-exit-drained');
+    assert.equal(result.stderr, 'warn');
+    assert.equal(taskkillCalls, 0);
+    assert.equal(child.killCalls, 0);
+    assert.equal(stdoutDestroyed, 1);
+    assert.equal(stderrDestroyed, 1);
+  }
+});
+
+test('runGate returns exit code without killing a background process that inherits stdio', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gate-daemon-'));
+  const pidFile = path.join(dir, 'daemon.pid');
+  const daemonFile = path.join(dir, 'daemon.mjs');
+  const gateFile = path.join(dir, 'gate.mjs');
+  let daemonPid = null;
+  try {
+    fs.writeFileSync(daemonFile, 'setTimeout(() => {}, 6000);\n');
+    fs.writeFileSync(
+      gateFile,
+      [
+        "import { spawn } from 'node:child_process';",
+        "import fs from 'node:fs';",
+        "import os from 'node:os';",
+        `const d = spawn(process.execPath, [${JSON.stringify(daemonFile)}], { cwd: os.tmpdir(), stdio: 'inherit', detached: true });`,
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(d.pid));`,
+        "fs.writeSync(1, 'gate-ok');",
+        'd.unref();',
+      ].join('\n'),
+    );
+    const result = await runGate(
+      { command: `"${process.execPath}" "${gateFile}"`, timeoutMs: 1200 },
+      dir,
+    );
+
+    assert.equal(fs.existsSync(pidFile), true);
+    daemonPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(Number.isSafeInteger(daemonPid) && daemonPid > 0);
+    assert.equal(result.passed, true);
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.timedOut, undefined);
+    assert.equal(result.stdout, 'gate-ok');
+    assert.doesNotThrow(() => process.kill(daemonPid, 0));
+  } finally {
+    if (daemonPid) {
+      try {
+        process.kill(daemonPid);
+      } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   affectedDownstream,
@@ -393,7 +395,7 @@ test('submitControl validates inputs, writes requests with exact fields and para
     );
     await assert.rejects(
       () => submitControl({ store, workflowId: 'wf-ctl', action: 'retry', stepId: 'c' }),
-      (err) => err.code === 'ALREADY_SETTLED' && err.exitCode === 4,
+      (err) => err.code === 'ATTEMPT_NOT_PROVEN_ENDED' && err.exitCode === 4,
     );
 
     store.writeSnapshot('wf-ctl', {
@@ -825,6 +827,55 @@ test('planResumeAction handles unknown workflows according to liveness and bound
         { mode: 'control', status: terminal },
       );
     }
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('submitControl flags coordinatorLive false only when takeover is required', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const plan = { version: 1, steps: [{ id: 'a', access: 'read', paths: [] }] };
+  try {
+    store.initWorkflow('wf-dead-null', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-dead-null', { type: 'run_bound', runId: 'run-dn', payload: { runId: 'run-dn' } });
+    store.writeSnapshot('wf-dead-null', { status: 'running', runId: 'run-dn', coordinatorTerminal: 'term-dn', steps: {} });
+    const nullRes = await submitControl({ store, workflowId: 'wf-dead-null', action: 'stop' });
+    assert.equal(nullRes.coordinatorLive, false);
+    assert.equal(store.readControlRequests('wf-dead-null').requests.length, 1);
+
+    store.initWorkflow('wf-dead-pid', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-dead-pid', { type: 'run_bound', runId: 'run-dp', payload: { runId: 'run-dp' } });
+    store.writeSnapshot('wf-dead-pid', { status: 'running', runId: 'run-dp', coordinatorTerminal: 'term-dp', steps: {} });
+    store.acquireOwnership('wf-dead-pid', { owner: 'coordinator:999999@term-dp', pid: 999999 });
+    const deadRes = await submitControl({ store, workflowId: 'wf-dead-pid', action: 'pause' });
+    assert.equal(deadRes.coordinatorLive, false);
+    assert.equal(store.readControlRequests('wf-dead-pid').requests.length, 1);
+
+    store.initWorkflow('wf-live-pid', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-live-pid', { type: 'run_bound', runId: 'run-lp', payload: { runId: 'run-lp' } });
+    store.writeSnapshot('wf-live-pid', { status: 'running', runId: 'run-lp', coordinatorTerminal: 'term-lp', steps: {} });
+    store.acquireOwnership('wf-live-pid', { owner: `coordinator:${process.pid}@term-lp`, pid: process.pid });
+    const liveRes = await submitControl({ store, workflowId: 'wf-live-pid', action: 'stop' });
+    assert.equal(Object.hasOwn(liveRes, 'coordinatorLive'), false);
+
+    store.initWorkflow('wf-uncertain-corrupt', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-uncertain-corrupt', { type: 'run_bound', runId: 'run-uc', payload: { runId: 'run-uc' } });
+    store.writeSnapshot('wf-uncertain-corrupt', { status: 'running', runId: 'run-uc', coordinatorTerminal: 'term-uc', steps: {} });
+    fs.writeFileSync(path.join(temp.home, 'workflows', 'wf-uncertain-corrupt', 'owner.json'), '{broken', 'utf8');
+    const corruptRes = await submitControl({ store, workflowId: 'wf-uncertain-corrupt', action: 'stop' });
+    assert.equal(Object.hasOwn(corruptRes, 'coordinatorLive'), false);
+
+    store.initWorkflow('wf-starting-uncertain', { plan, source: { submittedBy: 'test' } });
+    const startingRes = await submitControl({ store, workflowId: 'wf-starting-uncertain', action: 'stop' });
+    assert.equal(Object.hasOwn(startingRes, 'coordinatorLive'), false);
+
+    store.initWorkflow('wf-opaque-owner', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-opaque-owner', { type: 'run_bound', runId: 'run-oo', payload: { runId: 'run-oo' } });
+    store.writeSnapshot('wf-opaque-owner', { status: 'running', runId: 'run-oo', coordinatorTerminal: 'term-oo', steps: {} });
+    store.acquireOwnership('wf-opaque-owner', { owner: 'external-opaque' });
+    const opaqueRes = await submitControl({ store, workflowId: 'wf-opaque-owner', action: 'stop' });
+    assert.equal(Object.hasOwn(opaqueRes, 'coordinatorLive'), false);
   } finally {
     temp.cleanup();
   }

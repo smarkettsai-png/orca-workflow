@@ -13,7 +13,9 @@ const STEP_FIELDS = new Set([
 const ALLOWED_AGENTS = new Set(['antigravity', 'copilot']);
 const ALLOWED_ACCESS = new Set(['read', 'write']);
 const ALLOWED_ACCEPT = new Set(['report', 'review']);
-const INVALID_ID_CHARS = /[\\/\0]/;
+const INVALID_ID_CHARS = /[\\/<>:"|?*\x00-\x1f\x7f]/;
+const INVALID_ID_TRAILING = /[. ]$/;
+const WINDOWS_RESERVED_ID = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -294,6 +296,7 @@ export function validatePlan(input, options = {}) {
   }
 
   const seenIds = new Set();
+  const seenIdsLower = new Map();
   const normalizedSteps = [];
   const allDepChecks = [];
   const uniqueNodes = [];
@@ -351,17 +354,20 @@ export function validatePlan(input, options = {}) {
         !isNonEmptyString(rawStep.id) ||
         rawStep.id === '.' ||
         rawStep.id === '..' ||
-        INVALID_ID_CHARS.test(rawStep.id)
+        INVALID_ID_CHARS.test(rawStep.id) ||
+        INVALID_ID_TRAILING.test(rawStep.id) ||
+        WINDOWS_RESERVED_ID.test(rawStep.id)
       ) {
         addDiagnostic(
           diagnostics,
           'INVALID_ID',
           null,
           `steps[${i}].id`,
-          `Step id ${JSON.stringify(rawStep.id)} must be non-empty, not "." or "..", and contain no path separators.`,
+          `Step id ${JSON.stringify(rawStep.id)} must be non-empty, not "." or "..", not end with a dot or space, not be a Windows reserved device name, and contain no path separators, Windows-invalid filename characters (<>:"|?*), or control characters.`,
         );
       } else {
         idValid = true;
+        const normalizedId = rawStep.id.toLowerCase();
         if (seenIds.has(rawStep.id)) {
           isDuplicateId = true;
           addDiagnostic(
@@ -371,8 +377,19 @@ export function validatePlan(input, options = {}) {
             'id',
             `Duplicate step id "${rawStep.id}".`,
           );
+        } else if (seenIdsLower.has(normalizedId)) {
+          isDuplicateId = true;
+          const existingId = seenIdsLower.get(normalizedId);
+          addDiagnostic(
+            diagnostics,
+            'DUPLICATE_ID',
+            rawStep.id,
+            'id',
+            `Step id "${rawStep.id}" conflicts with "${existingId}" when ignoring letter case.`,
+          );
         } else {
           seenIds.add(rawStep.id);
+          seenIdsLower.set(normalizedId, rawStep.id);
         }
       }
 
