@@ -711,3 +711,55 @@ test('validatePlan accepts platform-specific gate commands', () => {
     false,
   );
 });
+
+test('validatePlan rejects "__proto__" step id and dependency cleanly while allowing "constructor" and "toString"', () => {
+  const protoStep = JSON.parse(JSON.stringify({
+    version: 1,
+    steps: [
+      {
+        id: '__proto__',
+        agent: 'antigravity',
+        task: 'Proto id step.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  }));
+  const protoResult = validatePlan(protoStep);
+  assert.equal(protoResult.ok, false);
+  assert.equal(protoResult.plan, null);
+  const protoInvalid = protoResult.diagnostics.filter((d) => d.code === 'INVALID_ID');
+  assert.equal(protoInvalid.length, 1);
+  assert.equal(protoInvalid[0].stepId, null);
+  assert.equal(protoInvalid[0].field, 'steps[0].id');
+  assert.match(protoInvalid[0].message, /__proto__/);
+  assert.match(protoInvalid[0].message, /prototype/i);
+
+  const protoDepWithInvalidStep = JSON.parse(
+    '{"version":1,"steps":[{"id":"__proto__","agent":"antigravity","task":"p","access":"read","accept":"report"},{"id":"after","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
+  );
+  const depWithStepResult = validatePlan(protoDepWithInvalidStep);
+  assert.equal(depWithStepResult.ok, false);
+  assert.equal(depWithStepResult.plan, null);
+  assert.ok(depWithStepResult.diagnostics.some((d) => d.code === 'INVALID_ID' && d.field === 'steps[0].id'));
+  assert.ok(depWithStepResult.diagnostics.some((d) => d.code === 'MISSING_DEPENDENCY' && d.stepId === 'after'));
+
+  const protoDepOnly = JSON.parse(
+    '{"version":1,"steps":[{"id":"after","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
+  );
+  const depOnlyResult = validatePlan(protoDepOnly);
+  assert.equal(depOnlyResult.ok, false);
+  assert.equal(depOnlyResult.plan, null);
+  assert.deepEqual(
+    depOnlyResult.diagnostics.map((d) => d.code),
+    ['MISSING_DEPENDENCY'],
+  );
+
+  const safeObjectKeys = JSON.parse(
+    '{"version":1,"steps":[{"id":"constructor","agent":"antigravity","task":"c","access":"read","accept":"report"},{"id":"toString","agent":"antigravity","task":"t","access":"read","accept":"report"},{"id":"done","agent":"antigravity","task":"d","access":"read","accept":"report","dependsOn":["constructor","toString"]}]}',
+  );
+  const safeResult = validatePlan(safeObjectKeys);
+  assert.equal(safeResult.ok, true);
+  assert.deepEqual(safeResult.diagnostics, []);
+  assert.deepEqual(safeResult.plan.order, ['constructor', 'toString', 'done']);
+});

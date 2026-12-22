@@ -339,6 +339,14 @@ export function validatePlan(input, options = {}) {
           `steps[${i}].id`,
           `Field "id" is required in step at index ${i}.`,
         );
+      } else if (rawStep.id === '__proto__') {
+        addDiagnostic(
+          diagnostics,
+          'INVALID_ID',
+          null,
+          `steps[${i}].id`,
+          'Step id "__proto__" is reserved because plain-object storage treats it as a prototype property.',
+        );
       } else if (
         !isNonEmptyString(rawStep.id) ||
         rawStep.id === '.' ||
