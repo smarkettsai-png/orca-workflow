@@ -11,7 +11,13 @@ Windows 本機執行 `npm test`：578 項，577 通過，0 失敗，1 項僅限 
 - 工作者在流程外結束的偵測只由 `test/coordinator-worker-ended.test.js` 檢查，未納入模型。
 - 以一筆真實的已停止 Dispatch 確認結束證明成立。
 
-未實際切換到存在的工作者分頁，也未以真實 agy 測試關閉分頁後的偵測。
+真實 Orca 與兩個唯讀 agy 的實測（拋棄式 Pi、暫存資料）：
+
+- 在列表點選步驟後，Orca 的 `activeTabId` 由原分頁變成該工作者的分頁。
+- 關閉 agy 分頁後立即為 `waiting_human`，約 17 秒後步驟為 `failed`，列表顯示 `stopped`，另一個步驟繼續執行。
+- 外部 `worker-stop` 後約 16 秒步驟為 `failed`，流程結算為 `failed`，協調者分頁自動關閉。此時 Pi 已關閉，只核對了儲存的狀態。
+
+未測試在保留的 shell 中只退出 agy，也未在使用者日常使用的 Pi 上測試。
 
 ## 短標題、停止 gate 與防卡住 ade8e59f1102b09913410645c76270b6f0b9d849
 
