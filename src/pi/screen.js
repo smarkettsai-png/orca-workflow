@@ -1468,10 +1468,11 @@ export function parseTerminalKey(data, keybindings = null) {
   if (data === '\x1b[B' || data === '\x1bOB' || keybindings?.matches?.(data, 'tui.select.down')) {
     return 'down';
   }
-  if (data === '\r' || data === '\n') {
+  const isPrintable = data.charCodeAt(0) !== ESC_CODE && !/[\x00-\x1f\x7f]/.test(data);
+  if (data === '\r' || data === '\n' || (!isPrintable && keybindings?.matches?.(data, 'tui.select.confirm'))) {
     return 'enter';
   }
-  if (data === '\x1b') {
+  if (data === '\x1b' || (!isPrintable && keybindings?.matches?.(data, 'tui.select.cancel'))) {
     return 'escape';
   }
   if (data === '\x7f' || data === '\b') {
@@ -1480,7 +1481,7 @@ export function parseTerminalKey(data, keybindings = null) {
   if (data.length === 1 && data.charCodeAt(0) >= 32 && data.charCodeAt(0) !== 127) {
     return `char:${data}`;
   }
-  if (data.charCodeAt(0) !== ESC_CODE && !/[\x00-\x1f\x7f]/.test(data)) {
+  if (isPrintable) {
     return `char:${data}`;
   }
   return null;

@@ -1365,6 +1365,36 @@ test('refresh redraws when snapshot updatedAt changes without a new event and sk
   }
 });
 
+test('parseTerminalKey handles Kitty escape, Ctrl+C, and enter via keybindings while preserving raw keys and printable text', () => {
+  const bindings = {
+    'tui.select.cancel': new Set(['\x1b[27u', '\x1b[99;5u', '\x03']),
+    'tui.select.confirm': new Set(['\x1b[13u']),
+  };
+  const keybindings = {
+    matches(data, action) {
+      return bindings[action]?.has(data) ?? false;
+    },
+  };
+
+  assert.equal(parseTerminalKey('\x1b[27u', keybindings), 'escape');
+  assert.equal(parseTerminalKey('\x1b[99;5u', keybindings), 'escape');
+  assert.equal(parseTerminalKey('\x03', keybindings), 'escape');
+  assert.equal(parseTerminalKey('\x1b[13u', keybindings), 'enter');
+
+  assert.equal(parseTerminalKey('\x1b'), 'escape');
+  assert.equal(parseTerminalKey('\r'), 'enter');
+  assert.equal(parseTerminalKey('a', keybindings), 'char:a');
+
+  const printableBound = {
+    matches(data, action) {
+      return (data === 'c' && action === 'tui.select.cancel') ||
+        (data === 'k' && action === 'tui.select.confirm');
+    },
+  };
+  assert.equal(parseTerminalKey('c', printableBound), 'char:c');
+  assert.equal(parseTerminalKey('k', printableBound), 'char:k');
+});
+
 test('resume passes afterVersion only when current snapshot status is unknown', async () => {
   const temp = makeTempHome();
   try {
