@@ -1512,3 +1512,124 @@ test('workerRelease accepts already_released, release_pending, and omitted/null 
     temp.cleanup();
   }
 });
+
+test('workerShow exposes pendingTurnSettledRetained only when projection.stage.activity is the sole gap', async () => {
+  const baseShow = () => ({
+    dispatch: {
+      id: 'ctx_turn',
+      taskId: 'task_turn',
+      runId: 'run_turn',
+      assigneeHandle: 'term_turn',
+      status: 'completed',
+      completedAt: '2026-12-21T12:42:30.000Z',
+      capabilityRevokedAt: '2026-12-21T12:42:30.100Z',
+    },
+    worker: {
+      dispatchId: 'ctx_turn',
+      agentTerminalHandle: 'term_turn',
+      state: 'succeeded',
+      stage: 'settled',
+      worktreeId: 'ws_turn',
+    },
+    projection: {
+      liveness: { verdict: 'live' },
+      stage: {
+        worker: 'succeeded',
+        dispatch: 'completed',
+        detail: 'settled',
+        activity: 'working',
+      },
+      outcome: 'succeeded',
+      nextAction: { kind: 'none' },
+      attention: { requiresAction: false },
+    },
+    observation: {
+      agentWait: null,
+      exactWorker: true,
+      status: 'live',
+    },
+    terminalResource: {
+      handle: 'term_turn',
+      ownerDispatchId: 'ctx_turn',
+      ownershipState: 'owned',
+      releaseState: 'retained',
+      retainedReason: 'user_requested',
+    },
+  });
+
+  const doneShow = baseShow();
+  doneShow.projection.stage.activity = 'done';
+
+  const variants = [
+    ['done activity', doneShow, (shown) => {
+      assert.ok(shown.settledRetained);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working activity', baseShow(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained?.projectionStage?.activity, 'working');
+    }],
+    ['empty activity', (() => { const s = baseShow(); s.projection.stage.activity = ''; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['missing activity', (() => { const s = baseShow(); delete s.projection.stage.activity; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working with agentWait', (() => { const s = baseShow(); s.agentWait = { kind: 'approval' }; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working with requiresAction', (() => { const s = baseShow(); s.projection.attention.requiresAction = true; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working with borrowed', (() => { const s = baseShow(); s.worker.borrowed = true; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working with unowned', (() => { const s = baseShow(); s.terminalResource.ownershipState = 'unowned'; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working missing capabilityRevokedAt', (() => { const s = baseShow(); delete s.dispatch.capabilityRevokedAt; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+    ['working with followUpOf mismatch', (() => { const s = baseShow(); s.followUpOf = 'ctx_prev'; return s; })(), (shown) => {
+      assert.equal(shown.settledRetained, undefined);
+      assert.equal(shown.pendingTurnSettledRetained, undefined);
+    }],
+  ];
+
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    variants.map(([, payload]) => ({
+      match: ['orchestration', 'worker-show'],
+      once: true,
+      stdout: { ok: true, result: payload },
+      exitCode: 0,
+    })),
+    { env: temp.env },
+  );
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    for (const [label, , assertFn] of variants) {
+      const shown = await client.workerShow({ dispatch: 'ctx_turn', full: true });
+      try {
+        assertFn(shown);
+      } catch (error) {
+        error.message = `${label}: ${error.message}`;
+        throw error;
+      }
+    }
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

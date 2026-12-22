@@ -17,6 +17,9 @@ const LOCK_WAIT_BACKOFF_MS = 1000;
 const INBOX_LIMIT = 200;
 const INBOX_ATTEMPTS = 3;
 const INBOX_RETRY_MS = 50;
+const RELEASE_SHORT_RETRY_DELAYS_MS = [500, 1500, 3000];
+const RELEASE_TURN_WAIT_POLL_MS = 2000;
+const RELEASE_TURN_WAIT_LIMIT_MS = 60000;
 const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
 const TERMINAL_WORKFLOW_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
@@ -75,6 +78,46 @@ function sleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+export async function waitForRetainedWorkerProof({
+  initialProof,
+  recheck,
+  allowAcceptedSettledRetained,
+  turnWaitDeadline,
+  sleepFn = sleep,
+  nowFn = Date.now,
+}) {
+  let proof = initialProof;
+  const shouldRetry = (candidate) =>
+    allowAcceptedSettledRetained &&
+    !candidate.ended &&
+    !candidate.releasableRetained &&
+    candidate.window === 'retained' &&
+    candidate.liveness === 'live';
+
+  for (let i = 0; shouldRetry(proof); i += 1) {
+    let delay;
+    if (proof.waitingForTurnEnd) {
+      const remaining = turnWaitDeadline - nowFn();
+      if (remaining <= 0) {
+        break;
+      }
+      const baseDelay =
+        i < RELEASE_SHORT_RETRY_DELAYS_MS.length
+          ? RELEASE_SHORT_RETRY_DELAYS_MS[i]
+          : RELEASE_TURN_WAIT_POLL_MS;
+      delay = Math.min(baseDelay, remaining);
+    } else {
+      if (i >= RELEASE_SHORT_RETRY_DELAYS_MS.length) {
+        break;
+      }
+      delay = RELEASE_SHORT_RETRY_DELAYS_MS[i];
+    }
+    await sleepFn(delay);
+    proof = await recheck();
+  }
+  return proof;
 }
 
 function parseReport(body) {
@@ -928,6 +971,7 @@ export async function runCoordinator({
 
     async function cleanupRetainedAcceptedSteps() {
       const pendingCleanup = [];
+      const turnWaitDeadline = Date.now() + RELEASE_TURN_WAIT_LIMIT_MS;
       const { events, tailCorrupt } = store.readEvents(workflowId);
       if (tailCorrupt) {
         for (const [stepId, st] of stepStates) {
@@ -973,15 +1017,13 @@ export async function runCoordinator({
           allowAcceptedSettledRetained,
           ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),
         };
-        let proof = await proveWorkerEnded(orca, st, runId, options);
-        for (const delay of [500, 1500, 3000]) {
-          if (!allowAcceptedSettledRetained || proof.ended || proof.releasableRetained ||
-              proof.window !== 'retained' || proof.liveness !== 'live') {
-            break;
-          }
-          await sleep(delay);
-          proof = await proveWorkerEnded(orca, st, runId, options);
-        }
+        const initialProof = await proveWorkerEnded(orca, st, runId, options);
+        const proof = await waitForRetainedWorkerProof({
+          initialProof,
+          recheck: () => proveWorkerEnded(orca, st, runId, options),
+          allowAcceptedSettledRetained,
+          turnWaitDeadline,
+        });
         if (proof.ended) {
           if (proof.window !== undefined) {
             st.window = proof.window;

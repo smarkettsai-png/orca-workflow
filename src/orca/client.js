@@ -166,7 +166,13 @@ function readFollowUpChain(raw, dispatch, worker, projection, terminalResource, 
   };
 }
 
-function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminalState) {
+function readAcceptedSettledRetainedEvidence(
+  raw,
+  normalized,
+  identity,
+  terminalState,
+  { allowUnfinishedActivity = false } = {},
+) {
   const { dispatch, worker, projection, observation, terminalResource } = raw;
   if (!dispatch || !worker || !projection || !observation || !terminalResource) {
     return null;
@@ -259,7 +265,8 @@ function readAcceptedSettledRetainedEvidence(raw, normalized, identity, terminal
     stage.worker !== 'succeeded' ||
     stage.dispatch !== 'completed' ||
     stage.detail !== 'settled' ||
-    stage.activity !== 'done' ||
+    (!allowUnfinishedActivity && stage.activity !== 'done') ||
+    (allowUnfinishedActivity && !isNonEmptyString(stage.activity)) ||
     projection.outcome !== 'succeeded' ||
     !isPlainObject(nextAction) ||
     nextAction.kind !== 'none' ||
@@ -650,10 +657,16 @@ function parseWorkerShow(result, runResult, requestedDispatch) {
     }
   }
   const settledRetained = dispatch && worker
-    ? readAcceptedSettledRetainedEvidence(raw, result, identity, terminalState)
+    ? readAcceptedSettledRetainedEvidence(raw, result, identity, terminalState, {
+        allowUnfinishedActivity: true,
+      })
     : null;
   if (settledRetained !== null) {
-    result.settledRetained = settledRetained;
+    if (settledRetained.projectionStage.activity === 'done') {
+      result.settledRetained = settledRetained;
+    } else {
+      result.pendingTurnSettledRetained = settledRetained;
+    }
   }
   return { ...result };
 }

@@ -5,7 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { submitControl } from '../src/control/index.js';
 import { runCoordinator } from '../src/coordinator/index.js';
-import { canReleaseAcceptedSettledRetainedWorker } from '../src/coordinator/window.js';
+import { waitForRetainedWorkerProof } from '../src/coordinator/run.js';
+import { canReleaseAcceptedSettledRetainedWorker, proveWorkerEnded } from '../src/coordinator/window.js';
 import { validatePlan } from '../src/plan/index.js';
 import { runGate } from '../src/gate/runner.js';
 import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
@@ -2632,5 +2633,243 @@ test('stop releases retained accepted gated AGY step on cancelled settle and mer
       fake.cleanup();
       temp.cleanup();
     }
+  }
+});
+
+test('accepted gated AGY worker is released when activity becomes done after short retry delays', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'edit',
+    agent: 'antigravity',
+    task: 'Edit.',
+    access: 'write',
+    paths: ['src/late-done.js'],
+    accept: 'report',
+    gate: { command: nodeCommand('process.exit(0)') },
+  }]);
+  const runId = 'run_late_done';
+  const dispatchId = 'ctx_late_done';
+  const taskId = 'task_late_done';
+  const terminal = 'term_late_done';
+  const working = realSettledLiveRetainedShow({ dispatchId, taskId, runId, terminal });
+  working.projection.stage.activity = 'working';
+  const done = realSettledLiveRetainedShow({ dispatchId, taskId, runId, terminal });
+  const workingRules = Array.from({ length: 4 }, () => ({
+    match: ['orchestration', 'worker-show'],
+    matchContains: [dispatchId, '--full'],
+    once: true,
+    stdout: { ok: true, result: working },
+    exitCode: 0,
+  }));
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    workerStartKeptOpenRule(runId, dispatchId, taskId, terminal),
+    { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_late', dispatchId, taskId })] } }, exitCode: 0 },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    ...workingRules,
+    { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: done }, exitCode: 0 },
+    { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_late_done' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'succeeded');
+    assert.deepEqual(out.result.pendingCleanup, []);
+    assert.equal(out.result.steps.edit.window, 'released');
+    const releasedEvents = store.readEvents(workflowId).events.filter((e) => e.type === 'worker_released');
+    assert.deepEqual(releasedEvents.map((e) => e.dispatchId), [dispatchId]);
+    const releaseCalls = fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release');
+    assert.equal(releaseCalls.length, 1);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('waitForRetainedWorkerProof enforces a shared 60s limit across two workers that never finish', async () => {
+  let now = 1000;
+  const deadline = now + 60000;
+  const w1Delays = [];
+  const w2Delays = [];
+  const waiting = {
+    ended: false,
+    authorizedToStop: false,
+    releasableRetained: false,
+    waitingForTurnEnd: true,
+    window: 'retained',
+    liveness: 'live',
+  };
+
+  const p1 = await waitForRetainedWorkerProof({
+    initialProof: waiting,
+    recheck: async () => waiting,
+    allowAcceptedSettledRetained: true,
+    turnWaitDeadline: deadline,
+    sleepFn: async (ms) => {
+      w1Delays.push(ms);
+      now += ms;
+    },
+    nowFn: () => now,
+  });
+  const p2 = await waitForRetainedWorkerProof({
+    initialProof: waiting,
+    recheck: async () => waiting,
+    allowAcceptedSettledRetained: true,
+    turnWaitDeadline: deadline,
+    sleepFn: async (ms) => {
+      w2Delays.push(ms);
+      now += ms;
+    },
+    nowFn: () => now,
+  });
+
+  assert.equal(p1.releasableRetained, false);
+  assert.equal(p2.releasableRetained, false);
+  assert.equal(w1Delays.reduce((sum, ms) => sum + ms, 0), 60000);
+  assert.deepEqual(w2Delays, []);
+  assert.equal(now, deadline);
+});
+
+test('waitForRetainedWorkerProof keeps short delays for non-turn blockers and stops when a blocker appears', async () => {
+  const blocked = {
+    ended: false,
+    authorizedToStop: false,
+    releasableRetained: false,
+    window: 'retained',
+    liveness: 'live',
+  };
+  const waiting = { ...blocked, waitingForTurnEnd: true };
+  const ready = { ...blocked, releasableRetained: true };
+
+  const blockedDelays = [];
+  let blockedNow = 0;
+  await waitForRetainedWorkerProof({
+    initialProof: blocked,
+    recheck: async () => blocked,
+    allowAcceptedSettledRetained: true,
+    turnWaitDeadline: 60000,
+    sleepFn: async (ms) => {
+      blockedDelays.push(ms);
+      blockedNow += ms;
+    },
+    nowFn: () => blockedNow,
+  });
+  assert.deepEqual(blockedDelays, [500, 1500, 3000]);
+
+  const shiftDelays = [];
+  let shiftNow = 0;
+  let shiftCalls = 0;
+  await waitForRetainedWorkerProof({
+    initialProof: waiting,
+    recheck: async () => {
+      shiftCalls += 1;
+      return shiftCalls >= 5 ? blocked : waiting;
+    },
+    allowAcceptedSettledRetained: true,
+    turnWaitDeadline: 60000,
+    sleepFn: async (ms) => {
+      shiftDelays.push(ms);
+      shiftNow += ms;
+    },
+    nowFn: () => shiftNow,
+  });
+  assert.deepEqual(shiftDelays, [500, 1500, 3000, 2000, 2000]);
+
+  const lateDoneDelays = [];
+  let lateDoneNow = 0;
+  const lateDoneProof = await waitForRetainedWorkerProof({
+    initialProof: waiting,
+    recheck: async () => (lateDoneNow >= 23000 ? ready : waiting),
+    allowAcceptedSettledRetained: true,
+    turnWaitDeadline: 60000,
+    sleepFn: async (ms) => {
+      lateDoneDelays.push(ms);
+      lateDoneNow += ms;
+    },
+    nowFn: () => lateDoneNow,
+  });
+  assert.equal(lateDoneProof.releasableRetained, true);
+  assert.equal(lateDoneNow, 23000);
+});
+
+test('proveWorkerEnded sets waitingForTurnEnd only when unfinished activity is the sole gap', async () => {
+  const baseProof = (overrides = {}) => ({
+    observationStatus: 'live',
+    exactWorker: true,
+    agentWait: null,
+    dispatchStatus: 'completed',
+    completedAt: '2026-12-21T12:42:30.000Z',
+    capabilityRevokedAt: '2026-12-21T12:42:30.100Z',
+    workerState: 'succeeded',
+    workerStage: 'settled',
+    projectionStage: { worker: 'succeeded', dispatch: 'completed', detail: 'settled', activity: 'working' },
+    outcome: 'succeeded',
+    nextActionKind: 'none',
+    requiresAction: false,
+    ownershipState: 'owned',
+    ownerDispatchId: 'ctx_2',
+    releaseState: 'retained',
+    retainedReason: 'user_requested',
+    ...overrides,
+  });
+  const baseShow = (overrides = {}, proofOverrides = {}) => ({
+    dispatchId: 'ctx_2',
+    taskId: 'task_2',
+    runId: 'run_2',
+    terminal: 'term_2',
+    state: 'succeeded',
+    liveness: 'live',
+    terminalState: 'retained',
+    observation: { exactWorker: true },
+    pendingTurnSettledRetained: baseProof(proofOverrides),
+    ...overrides,
+  });
+  const step = { dispatchId: 'ctx_2', taskId: 'task_2', terminal: 'term_2' };
+  const makeOrca = (show) => ({ workerShow: async () => show });
+
+  const waiting = await proveWorkerEnded(makeOrca(baseShow()), step, 'run_2', {
+    allowReleaseRetained: true,
+    allowAcceptedSettledRetained: true,
+  });
+  assert.equal(waiting.releasableRetained, false);
+  assert.equal(waiting.waitingForTurnEnd, true);
+
+  const followUpMismatch = await proveWorkerEnded(
+    makeOrca(baseShow({}, {
+      followUpOf: 'ctx_other',
+      originDispatchId: 'ctx_other',
+      priorOwnerDispatchIds: ['ctx_other'],
+      handedOnTo: null,
+    })),
+    step,
+    'run_2',
+    {
+      allowReleaseRetained: true,
+      allowAcceptedSettledRetained: true,
+      expectedFollowUpChain: {
+        followUpOf: 'ctx_1',
+        originDispatchId: 'ctx_1',
+        priorOwnerDispatchIds: ['ctx_1'],
+        terminal: 'term_2',
+      },
+    },
+  );
+  assert.equal(followUpMismatch.waitingForTurnEnd, undefined);
+
+  const cases = [
+    ['requiresAction true', baseShow({}, { requiresAction: true }), { allowAcceptedSettledRetained: true }],
+    ['agentWait non-null', baseShow({}, { agentWait: { kind: 'approval' } }), { allowAcceptedSettledRetained: true }],
+    ['borrowed worker', baseShow({ borrowed: true }), { allowAcceptedSettledRetained: true }],
+    ['unowned worker', baseShow({ owned: false }), { allowAcceptedSettledRetained: true }],
+    ['wrong identity', baseShow({ dispatchId: 'ctx_other' }), { allowAcceptedSettledRetained: true }],
+    ['forStop true', baseShow(), { forStop: true, allowAcceptedSettledRetained: true }],
+    ['flag disabled', baseShow(), { allowAcceptedSettledRetained: false }],
+  ];
+  for (const [label, show, options] of cases) {
+    const result = await proveWorkerEnded(makeOrca(show), step, 'run_2', options);
+    assert.equal(result.waitingForTurnEnd, undefined, label);
+    assert.equal(result.releasableRetained, false, label);
   }
 });

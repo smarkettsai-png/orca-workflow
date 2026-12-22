@@ -189,12 +189,12 @@ function matchesExpectedFollowUpChain(proof, workerInfo, expectedFollowUpChain) 
   );
 }
 
-export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFollowUpChain = null } = {}) {
-  if (!workerInfo || typeof workerInfo !== 'object') {
-    return false;
-  }
-  const proof = workerInfo.settledRetained;
-  if (!proof || typeof proof !== 'object') {
+function matchesAcceptedSettledRetainedWorker(
+  workerInfo,
+  proof,
+  { expectedFollowUpChain = null, requireDoneActivity = true } = {},
+) {
+  if (!workerInfo || typeof workerInfo !== 'object' || !proof || typeof proof !== 'object') {
     return false;
   }
   if (workerInfo.observation?.exactWorker !== true || hasOwnershipVeto(workerInfo, { allowRetained: true })) {
@@ -207,6 +207,9 @@ export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFo
   const workerState =
     typeof workerInfo.state === 'string' ? workerInfo.state.trim().toLowerCase() : '';
   const stage = proof.projectionStage;
+  const activityOk = requireDoneActivity
+    ? stage?.activity === 'done'
+    : typeof stage?.activity === 'string' && stage.activity.trim().length > 0 && stage.activity !== 'done';
   return (
     workerInfo.borrowed !== true &&
     workerInfo.owned !== false &&
@@ -229,7 +232,7 @@ export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFo
     stage.worker === 'succeeded' &&
     stage.dispatch === 'completed' &&
     stage.detail === 'settled' &&
-    stage.activity === 'done' &&
+    activityOk &&
     proof.outcome === 'succeeded' &&
     proof.nextActionKind === 'none' &&
     proof.requiresAction === false &&
@@ -239,6 +242,13 @@ export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFo
     proof.retainedReason === 'user_requested' &&
     matchesExpectedFollowUpChain(proof, workerInfo, expectedFollowUpChain)
   );
+}
+
+export function canReleaseAcceptedSettledRetainedWorker(workerInfo, { expectedFollowUpChain = null } = {}) {
+  return matchesAcceptedSettledRetainedWorker(workerInfo, workerInfo?.settledRetained, {
+    expectedFollowUpChain,
+    requireDoneActivity: true,
+  });
 }
 
 function isNonEmptyId(value) {
@@ -317,13 +327,23 @@ export async function proveWorkerEnded(
     if (await isOperatorClosed(orca, step, show, window)) {
       return { ...unproven, ended: true, window: 'released', liveness };
     }
+    const releasableRetained =
+      (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
+      (allowAcceptedSettledRetained && !forStop &&
+        canReleaseAcceptedSettledRetainedWorker(show, { expectedFollowUpChain }));
+    const waitingForTurnEnd =
+      allowAcceptedSettledRetained &&
+      !forStop &&
+      !releasableRetained &&
+      matchesAcceptedSettledRetainedWorker(show, show.pendingTurnSettledRetained, {
+        expectedFollowUpChain,
+        requireDoneActivity: false,
+      });
     return {
       ...unproven,
       authorizedToStop: forStop && canStopWorker(show, step, { allowAutoKeptOpen }),
-      releasableRetained:
-        (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
-        (allowAcceptedSettledRetained && !forStop &&
-          canReleaseAcceptedSettledRetainedWorker(show, { expectedFollowUpChain })),
+      releasableRetained,
+      ...(waitingForTurnEnd ? { waitingForTurnEnd: true } : {}),
       window,
       liveness,
     };
