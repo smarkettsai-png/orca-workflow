@@ -5,6 +5,7 @@ const DEFAULT_TIMEOUT_MS = 90 * 60 * 1000;
 const DEFAULT_KILL_TIMEOUT_MS = 5000;
 const GROUP_PROBE_INTERVAL_MS = 20;
 const GROUP_KILL_GRACE_MS = 250;
+const EXIT_CLOSE_GRACE_MS = 250;
 
 export function resolveGateCommand(command, platform = process.platform) {
   if (isNonEmptyString(command)) {
@@ -210,16 +211,35 @@ export function runGate(gate, workspace, options = {}) {
     const stderrState = { chunks: [], bytes: 0, truncated: false };
     let settled = false;
     let timer = null;
+    let closeGraceTimer = null;
+    let exited = false;
+    let exitedCode = null;
     let timedOut = false;
+
+    const clearTimers = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (closeGraceTimer !== null) {
+        clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+      }
+    };
+
+    const destroyPipes = () => {
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {}
+    };
 
     const finish = (result) => {
       if (settled) {
         return;
       }
       settled = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
+      clearTimers();
       resolve(
         finishResult(
           result,
@@ -249,14 +269,11 @@ export function runGate(gate, workspace, options = {}) {
     }
 
     timer = setTimeout(() => {
-      if (settled) {
+      if (settled || exited) {
         return;
       }
       timedOut = true;
-      try {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-      } catch {}
+      destroyPipes();
       killProcessTree(child, {
         platform,
         spawnImpl,
@@ -278,9 +295,24 @@ export function runGate(gate, workspace, options = {}) {
         finish({ exitCode: null, error });
       }
     });
+    child.once('exit', (exitCode) => {
+      if (settled || timedOut) {
+        return;
+      }
+      exited = true;
+      exitedCode = exitCode ?? null;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      closeGraceTimer = setTimeout(() => {
+        destroyPipes();
+        finish({ exitCode: exitedCode });
+      }, EXIT_CLOSE_GRACE_MS);
+    });
     child.once('close', (exitCode) => {
       if (!timedOut) {
-        finish({ exitCode });
+        finish({ exitCode: exited ? exitedCode : exitCode });
       }
     });
   });
