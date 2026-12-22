@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { submitControl } from '../src/control/index.js';
 import { runCoordinator } from '../src/coordinator/index.js';
 import { canReleaseAcceptedSettledRetainedWorker } from '../src/coordinator/window.js';
 import { validatePlan } from '../src/plan/index.js';
@@ -1980,5 +1981,391 @@ test('follow-up live settled retained journal guards fail closed for invalid cha
       fake.cleanup();
       temp.cleanup();
     }
+  }
+});
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function waitForCondition(predicate, description, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await predicate();
+    if (value) {
+      return value;
+    }
+    await sleep(25);
+  }
+  throw new Error(`Timed out waiting for: ${description}`);
+}
+
+function endedShowFor({ dispatchId, runId, taskId, terminal }) {
+  const show = realWorkerShow({ dispatchId, runId, taskId, terminal, ended: true });
+  show.owned = true;
+  show.liveness = 'exited';
+  show.projection.liveness.verdict = 'exited';
+  return show;
+}
+
+function writeScenario(scenarioPath, rules) {
+  const tmpPath = `${scenarioPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(rules, null, 2), 'utf8');
+  fs.renameSync(tmpPath, scenarioPath);
+}
+
+test('gate repair is deferred when paused before gate fails, blocks conflicts and probing, and sends one repair on resume', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const marker = path.join(workspace, 'gate.marker');
+  const runId = 'run_gate_paused_before';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'scan',
+      agent: 'antigravity',
+      task: 'Run gated write.',
+      access: 'write',
+      paths: ['shared.txt'],
+      accept: 'report',
+      gate: {
+        command: nodeCommand(`const fs = require('node:fs'); const m = ${JSON.stringify(marker)}; if (fs.existsSync(m)) process.exit(0); fs.writeFileSync(m, '1'); process.stderr.write('first-fail'); process.exit(3);`),
+      },
+    },
+    {
+      id: 'conflict',
+      agent: 'antigravity',
+      task: 'Conflicting write.',
+      access: 'write',
+      paths: ['shared.txt'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    },
+  ], { maxParallel: 2 });
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_scan_1', dispatchId: 'ctx_scan_1', taskId: 'task_scan_1' });
+  const fixed = doneMessage({ id: 'msg_scan_fix', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix' });
+  const conflictDone = doneMessage({ id: 'msg_conflict_1', dispatchId: 'ctx_conflict_1', taskId: 'task_conflict_1' });
+  const baseRules = [
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_scan_1', taskId: 'task_scan_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_scan_1', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix', runId, state: 'ready', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_conflict_1', taskId: 'task_conflict_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_conflict_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+  ];
+  const checkMessages = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+  const fake = makeFakeOrca([...baseRules, checkMessages([])], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_p1' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, stallAfterMs: 60, checkTimeoutMs: 60 });
+  let settled = false;
+  runPromise.finally(() => { settled = true; });
+  try {
+    await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.scan?.status === 'running', 'scan running');
+    await submitControl({ store, workflowId, action: 'pause' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'paused'), 'paused event');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([initial])]);
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_failed'), 'gate_failed event');
+    const callsAtDefer = fake.readCalls();
+    const showAtDefer = callsAtDefer.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-show').length;
+    const readAtDefer = callsAtDefer.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-read').length;
+    const stallAtDefer = store.readEvents(workflowId).events.filter((e) => e.type === 'stall_suspected').length;
+    await sleep(220);
+    assert.equal(settled, false);
+    const snap = store.readSnapshot(workflowId);
+    assert.equal(snap.status, 'paused');
+    assert.equal(snap.steps.scan.status, 'running');
+    assert.equal(snap.steps.scan.lockHeld, true);
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1);
+    const midEvents = store.readEvents(workflowId).events;
+    assert.equal(midEvents.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    assert.equal(midEvents.filter((e) => e.type === 'gate_fix_dispatched').length, 0);
+    assert.equal(midEvents.filter((e) => e.type === 'stall_suspected').length, stallAtDefer);
+    const midCalls = fake.readCalls();
+    assert.equal(midCalls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+    assert.equal(midCalls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-show').length, showAtDefer);
+    assert.equal(midCalls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-read').length, readAtDefer);
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([])]);
+    await submitControl({ store, workflowId, action: 'resume' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_fix_dispatched'), 'gate_fix_dispatched');
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length, 1);
+    assert.equal(store.readSnapshot(workflowId).steps.conflict.status, 'pending');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([fixed])]);
+    await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.conflict?.status === 'running', 'conflict running');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([conflictDone])]);
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.scan.status, 'accepted');
+    assert.equal(out.result.steps.scan.gateFixes, 1);
+    assert.equal(out.result.steps.scan.gate.passed, true);
+    assert.equal(out.result.steps.conflict.status, 'accepted');
+    const finalEvents = store.readEvents(workflowId).events;
+    assert.equal(finalEvents.filter((e) => e.type === 'gate_failed').length, 1);
+    assert.equal(finalEvents.filter((e) => e.type === 'gate_fix_intent').length, 1);
+    assert.equal(finalEvents.filter((e) => e.type === 'gate_fix_dispatched').length, 1);
+    assert.equal(finalEvents.filter((e) => e.type === 'gate_passed' && e.stepId === 'scan').length, 1);
+    assert.equal(finalEvents.filter((e) => e.type === 'gate_passed' && e.stepId === 'conflict').length, 1);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 1);
+  } finally {
+    if (!settled) {
+      await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+      await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('pause queued during gate defers repair until resume without writing gate_fix_intent', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const marker = path.join(workspace, 'gate.marker');
+  const gateStarted = path.join(workspace, 'gate.started');
+  const gateRelease = path.join(workspace, 'gate.release');
+  const runId = 'run_gate_pause_during';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'scan',
+      agent: 'antigravity',
+      task: 'Run slow gate.',
+      access: 'write',
+      paths: ['a.txt'],
+      accept: 'report',
+      gate: {
+        command: nodeCommand(`const fs = require('node:fs'); const m = ${JSON.stringify(marker)}; const s = ${JSON.stringify(gateStarted)}; const r = ${JSON.stringify(gateRelease)}; if (fs.existsSync(m)) process.exit(0); fs.writeFileSync(s, '1'); const deadline = Date.now() + 8000; while (!fs.existsSync(r) && Date.now() < deadline) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } fs.writeFileSync(m, '1'); process.stderr.write('slow-fail'); process.exit(3);`),
+      },
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_scan_1', dispatchId: 'ctx_scan_1', taskId: 'task_scan_1' });
+  const fixed = doneMessage({ id: 'msg_scan_fix', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix' });
+  const baseRules = [
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_scan_1', taskId: 'task_scan_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_scan_1', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix', runId, state: 'ready', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0 },
+  ];
+  const checkMessages = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+  const fake = makeFakeOrca([...baseRules, checkMessages([initial])], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_p2' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  let settled = false;
+  runPromise.finally(() => { settled = true; });
+  try {
+    await waitForCondition(() => fs.existsSync(gateStarted), 'gate started');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([])]);
+    await submitControl({ store, workflowId, action: 'pause' });
+    fs.writeFileSync(gateRelease, 'go', 'utf8');
+    await waitForCondition(() => {
+      const evs = store.readEvents(workflowId).events;
+      return evs.some((e) => e.type === 'gate_failed') && evs.some((e) => e.type === 'paused');
+    }, 'gate_failed and paused');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([{ ...initial, id: 'msg_scan_again' }])]);
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'message' && e.messageId === 'msg_scan_again'), 'second worker_done');
+    await sleep(400);
+    assert.equal(settled, false);
+    assert.equal(store.readSnapshot(workflowId).steps.scan.status, 'running');
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1);
+    assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+    await submitControl({ store, workflowId, action: 'resume' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_fix_dispatched'), 'gate_fix_dispatched');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([fixed])]);
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.scan.gateFixes, 1);
+    assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'gate_fix_intent').length, 1);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 1);
+  } finally {
+    if (!fs.existsSync(gateRelease)) {
+      fs.writeFileSync(gateRelease, 'cleanup', 'utf8');
+    }
+    if (!settled) {
+      await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+      await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop queued during gate cancels without sending repair when finished worker ended', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const gateStarted = path.join(workspace, 'gate.started');
+  const gateRelease = path.join(workspace, 'gate.release');
+  const runId = 'run_gate_stop_during';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'scan',
+      agent: 'antigravity',
+      task: 'Run slow gate.',
+      access: 'write',
+      paths: ['a.txt'],
+      accept: 'report',
+      gate: {
+        command: nodeCommand(`const fs = require('node:fs'); const s = ${JSON.stringify(gateStarted)}; const r = ${JSON.stringify(gateRelease)}; fs.writeFileSync(s, '1'); const deadline = Date.now() + 8000; while (!fs.existsSync(r) && Date.now() < deadline) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } process.stderr.write('stop-fail'); process.exit(3);`),
+      },
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_scan_1', dispatchId: 'ctx_scan_1', taskId: 'task_scan_1' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_scan_1', taskId: 'task_scan_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0 },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShowFor({ dispatchId: 'ctx_scan_1', runId, taskId: 'task_scan_1', terminal: 'term_scan_1' }) }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_s1' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  try {
+    await waitForCondition(() => fs.existsSync(gateStarted), 'gate started');
+    await submitControl({ store, workflowId, action: 'stop' });
+    fs.writeFileSync(gateRelease, 'go', 'utf8');
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.scan.status, 'cancelled');
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    const events = store.readEvents(workflowId).events;
+    assert.equal(events.filter((e) => e.type === 'gate_failed').length, 1);
+    assert.equal(events.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    assert.equal(events.filter((e) => e.type === 'gate_fix_dispatched').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+  } finally {
+    if (!fs.existsSync(gateRelease)) {
+      fs.writeFileSync(gateRelease, 'cleanup', 'utf8');
+    }
+    await Promise.allSettled([runPromise]);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop while gate repair is deferred cancels without sending repair and releases write lock', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const runId = 'run_gate_stop_deferred';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'scan',
+      agent: 'antigravity',
+      task: 'Run failing gate.',
+      access: 'write',
+      paths: ['a.txt'],
+      accept: 'report',
+      gate: { command: nodeCommand("process.stderr.write('deferred-fail'); process.exit(3)") },
+    },
+  ]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const initial = doneMessage({ id: 'msg_scan_1', dispatchId: 'ctx_scan_1', taskId: 'task_scan_1' });
+  const baseRules = [
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_scan_1', taskId: 'task_scan_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShowFor({ dispatchId: 'ctx_scan_1', runId, taskId: 'task_scan_1', terminal: 'term_scan_1' }) }, exitCode: 0 },
+  ];
+  const checkMessages = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+  const fake = makeFakeOrca([...baseRules, checkMessages([])], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_s2' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  try {
+    await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.scan?.status === 'running', 'scan running');
+    await submitControl({ store, workflowId, action: 'pause' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'paused'), 'paused event');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([initial])]);
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_failed'), 'gate_failed event');
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1);
+    assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    await submitControl({ store, workflowId, action: 'stop' });
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.scan.status, 'cancelled');
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    const events = store.readEvents(workflowId).events;
+    assert.equal(events.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    assert.equal(events.filter((e) => e.type === 'gate_fix_dispatched').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+  } finally {
+    await Promise.allSettled([runPromise]);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('another running step completes while a gate repair is deferred', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const marker = path.join(workspace, 'gate.marker');
+  const runId = 'run_gate_peer_completes';
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'scan',
+      agent: 'antigravity',
+      task: 'Run gated step.',
+      access: 'read',
+      accept: 'report',
+      gate: {
+        command: nodeCommand(`const fs = require('node:fs'); const m = ${JSON.stringify(marker)}; if (fs.existsSync(m)) process.exit(0); fs.writeFileSync(m, '1'); process.stderr.write('peer-test-fail'); process.exit(3);`),
+      },
+    },
+    {
+      id: 'peer',
+      agent: 'antigravity',
+      task: 'Other running step.',
+      access: 'read',
+      accept: 'report',
+    },
+  ], { maxParallel: 2 });
+  const scanInitial = doneMessage({ id: 'msg_scan_1', dispatchId: 'ctx_scan_1', taskId: 'task_scan_1' });
+  const peerDone = doneMessage({ id: 'msg_peer_1', dispatchId: 'ctx_peer_1', taskId: 'task_peer_1' });
+  const scanFixed = doneMessage({ id: 'msg_scan_fix', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix' });
+  const baseRules = [
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_scan_1', taskId: 'task_scan_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_peer_1', taskId: 'task_peer_1', runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_peer_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_scan_1', dispatchId: 'ctx_scan_fix', taskId: 'task_scan_fix', runId, state: 'ready', terminal: 'term_scan_1', workspace: 'ws::current' } }, exitCode: 0 },
+  ];
+  const checkMessages = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+  const fake = makeFakeOrca([...baseRules, checkMessages([])], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_peer' } });
+  const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+  let settled = false;
+  runPromise.finally(() => { settled = true; });
+  try {
+    await waitForCondition(() => {
+      const steps = store.readSnapshot(workflowId)?.steps;
+      return steps?.scan?.status === 'running' && steps?.peer?.status === 'running';
+    }, 'both running');
+    await submitControl({ store, workflowId, action: 'pause' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'paused'), 'paused event');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([scanInitial])]);
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_failed'), 'gate_failed event');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([peerDone])]);
+    await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.peer?.status === 'accepted', 'peer accepted while paused');
+    const snap = store.readSnapshot(workflowId);
+    assert.equal(snap.status, 'paused');
+    assert.equal(snap.steps.peer.status, 'accepted');
+    assert.equal(snap.steps.scan.status, 'running');
+    assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'gate_fix_intent').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 0);
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([])]);
+    await submitControl({ store, workflowId, action: 'resume' });
+    await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_fix_dispatched'), 'gate_fix_dispatched');
+    writeScenario(fake.scenarioPath, [...baseRules, checkMessages([scanFixed])]);
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.scan.status, 'accepted');
+    assert.equal(out.result.steps.scan.gateFixes, 1);
+    assert.equal(out.result.steps.peer.status, 'accepted');
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'send').length, 1);
+  } finally {
+    if (!settled) {
+      await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+      await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+    }
+    fake.cleanup();
+    temp.cleanup();
   }
 });

@@ -283,6 +283,7 @@ export async function runCoordinator({
     const recordedMessages = new Map();
     const recordedGatePasses = new Map();
     const recordedGateFailures = new Map();
+    const deferredGateRepairs = new Map();
     const dispatchTerminals = new Map();
     const formerRecipients = new Set();
     const appliedMessageIds = new Set();
@@ -491,6 +492,77 @@ export async function runCoordinator({
         },
       });
       return true;
+    }
+
+    function hasPendingPauseOrStop() {
+      return readUnhandledRequests().some((req) => req.action === 'pause' || req.action === 'stop');
+    }
+
+    async function applyPendingPauseOrStop() {
+      if (!hasPendingPauseOrStop()) {
+        return { settled: null, changed: false };
+      }
+      const stopReason =
+        dispatchToStepId.size === 0
+          ? 'Stopped before worker dispatch.'
+          : 'Stopped by user request.';
+      return handleControlRequests(stopReason);
+    }
+
+    async function resolveGateFix(step, st, { gateResult, gateEvidence, messageId }) {
+      const eventFields = { messageId };
+      const repair = await dispatchGateFix(step, st, gateResult);
+      if (repair === true) {
+        return { settled: null, changed: true };
+      }
+      if (repair) {
+        const reason = `${gateEvidence} Fix dispatch failed: ${repair.error.message}`;
+        if (!repair.proven) {
+          return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
+        }
+        st.status = 'failed';
+        st.reason = reason;
+        st.reasons = [reason];
+        store.appendEvent(workflowId, {
+          type: 'gate_fix_failed', runId, stepId: step.id, attempt: st.attempt,
+          taskId: st.taskId ?? undefined, dispatchId: st.dispatchId, messageId,
+          payload: { message: repair.error.message, proven: true },
+        });
+      } else {
+        st.status = 'failed';
+      }
+      await finishFailedGate(step.id, st, eventFields);
+      return { settled: null, changed: true };
+    }
+
+    async function drainDeferredGateRepairs() {
+      let changed = false;
+      for (const [stepId, deferred] of [...deferredGateRepairs.entries()]) {
+        if (paused) {
+          break;
+        }
+        const midControl = await applyPendingPauseOrStop();
+        if (midControl.changed) {
+          changed = true;
+        }
+        if (midControl.settled !== null) {
+          return { settled: midControl.settled, changed: true };
+        }
+        if (paused) {
+          break;
+        }
+        deferredGateRepairs.delete(stepId);
+        const step = stepById.get(stepId);
+        const st = stepStates.get(stepId);
+        const repairOutcome = await resolveGateFix(step, st, deferred);
+        if (repairOutcome.settled !== null) {
+          return { settled: repairOutcome.settled, changed: true };
+        }
+        if (repairOutcome.changed) {
+          changed = true;
+        }
+      }
+      return { settled: null, changed };
     }
 
     function updateStepLockDispatch(stepId, dispatchId, attempt = undefined) {
@@ -2820,7 +2892,7 @@ export async function runCoordinator({
           continue;
         }
 
-        if (st.status !== 'running' && st.status !== 'waiting_human') {
+        if ((st.status !== 'running' && st.status !== 'waiting_human') || deferredGateRepairs.has(routedStepId)) {
           store.appendEvent(workflowId, {
             type: 'message_ignored',
             runId,
@@ -2921,25 +2993,26 @@ export async function runCoordinator({
                 const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
                 return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
               }
-              if (!gateResult.timedOut && !isNonRepairableGateError(gateResult.error)) {
-                const repair = await dispatchGateFix(step, st, gateResult);
-                if (repair === true) {
-                  changed = true;
-                  continue;
-                }
-                if (repair) {
-                  const reason = `${gateEvidence} Fix dispatch failed: ${repair.error.message}`;
-                  if (!repair.proven) {
-                    return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
+              if (!gateResult.timedOut && !isNonRepairableGateError(gateResult.error) &&
+                  isAgyGatedStep(step) && st.gateFixes < 1 && st.dispatchId) {
+                if (paused || hasPendingPauseOrStop()) {
+                  st.status = 'running';
+                  const midControl = await applyPendingPauseOrStop();
+                  if (midControl.settled !== null) {
+                    return { settled: midControl.settled, changed: true };
                   }
-                  st.reason = reason;
-                  st.reasons = [reason];
-                  store.appendEvent(workflowId, {
-                    type: 'gate_fix_failed', runId, stepId: step.id, attempt: st.attempt,
-                    taskId: st.taskId ?? undefined, dispatchId: st.dispatchId, messageId: message.id,
-                    payload: { message: repair.error.message, proven: true },
-                  });
+                  if (paused) {
+                    deferredGateRepairs.set(step.id, { gateResult, gateEvidence, messageId: message.id });
+                    changed = true;
+                    continue;
+                  }
                 }
+                const repairOutcome = await resolveGateFix(step, st, { gateResult, gateEvidence, messageId: message.id });
+                if (repairOutcome.settled !== null) {
+                  return { settled: repairOutcome.settled, changed: true };
+                }
+                changed = true;
+                continue;
               }
               await finishFailedGate(step.id, st, eventFields);
               changed = true;
@@ -3017,7 +3090,7 @@ export async function runCoordinator({
       const nowIso = new Date(nowMs).toISOString();
 
       for (const [stepId, st] of activeSteps()) {
-        if (!st.dispatchId) {
+        if (!st.dispatchId || deferredGateRepairs.has(stepId)) {
           continue;
         }
         const lastActMs = Date.parse(st.lastActivityAt ?? st.startedAt ?? workflowStartedAt);
@@ -4074,6 +4147,16 @@ export async function runCoordinator({
       }
 
       let stateChanged = controlResult.changed;
+
+      if (!paused) {
+        const repairResult = await drainDeferredGateRepairs();
+        if (repairResult.settled !== null) {
+          return repairResult.settled;
+        }
+        if (repairResult.changed) {
+          stateChanged = true;
+        }
+      }
 
       let evaluation = evaluateWorkflow();
       if (!paused && evaluation.settleStatus !== 'unknown') {
