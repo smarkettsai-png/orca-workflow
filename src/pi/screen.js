@@ -1592,7 +1592,8 @@ export function createWorkflowScreenController({
   function refreshWorkflowData(workflowId, { force = false } = {}) {
     const snapshot = safeRead(() => store.readSnapshot(workflowId), null);
     const seq = typeof snapshot?.lastSeq === 'number' ? snapshot.lastSeq : null;
-    const key = seq === null ? null : `${workflowId}:${seq}`;
+    const updatedAt = typeof snapshot?.updatedAt === 'string' ? snapshot.updatedAt : '';
+    const key = seq === null ? null : `${workflowId}:${seq}:${updatedAt}`;
     const resumePlan = planResumeAction({ store, workflowId, snapshot });
     if (!force && state.workflowId === workflowId && key !== null && key === lastSnapshotKey &&
         selectedIdentity(snapshot) === selectedIdentity()) {

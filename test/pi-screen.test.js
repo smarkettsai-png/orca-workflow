@@ -1286,6 +1286,85 @@ test('Pi p offers takeover confirmation and footer hint for unknown workflow wit
   }
 });
 
+test('refresh redraws when snapshot updatedAt changes without a new event and skips unchanged snapshots', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const workflowId = seedWorkflow(store, {
+      sessionId: 'sess_updated_at',
+      status: 'running',
+      plan: makeSamplePlan(),
+      steps: {
+        prep: { status: 'running', attempt: 1, dispatchId: 'ctx_u1', taskId: 't_u1' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+    const initial = store.readSnapshot(workflowId);
+    let currentUpdatedAt = '2026-12-22T00:00:01.000Z';
+    let readPlanCount = 0;
+    const countingStore = {
+      ...store,
+      readSnapshot(id) {
+        const snap = store.readSnapshot(id);
+        return snap ? { ...snap, updatedAt: currentUpdatedAt } : snap;
+      },
+      readPlan(id) {
+        readPlanCount += 1;
+        return store.readPlan(id);
+      },
+    };
+    let changeCount = 0;
+    const ctrl = createWorkflowScreenController({
+      store: countingStore,
+      sessionId: 'sess_updated_at',
+      onChange() {
+        changeCount += 1;
+      },
+    });
+    await ctrl.handleKey('enter');
+    const readsAfterEnter = readPlanCount;
+    const changesAfterEnter = changeCount;
+
+    ctrl.refresh();
+    assert.equal(readPlanCount, readsAfterEnter);
+    assert.equal(changeCount, changesAfterEnter);
+
+    store.writeSnapshot(workflowId, {
+      status: 'waiting',
+      runId: 'run_screen',
+      coordinatorTerminal: 'term_coord',
+      paused: false,
+      lastSeq: initial.lastSeq,
+      steps: {
+        prep: {
+          status: 'waiting_human',
+          attempt: 1,
+          dispatchId: 'ctx_u1',
+          taskId: 't_u1',
+          agentWait: { kind: 'permission', source: 'hook' },
+        },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+    currentUpdatedAt = '2026-12-22T00:00:02.000Z';
+
+    ctrl.refresh();
+    assert.equal(readPlanCount, readsAfterEnter + 1);
+    assert.equal(changeCount, changesAfterEnter + 1);
+    assert.match(ctrl.render(180, 24).join('\n'), /WAITING \(permission\).*open the worker tab/i);
+
+    const readsAfterUpdate = readPlanCount;
+    const changesAfterUpdate = changeCount;
+    ctrl.refresh();
+    assert.equal(readPlanCount, readsAfterUpdate);
+    assert.equal(changeCount, changesAfterUpdate);
+  } finally {
+    temp.cleanup();
+  }
+});
+
 test('resume passes afterVersion only when current snapshot status is unknown', async () => {
   const temp = makeTempHome();
   try {
