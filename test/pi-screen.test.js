@@ -1208,3 +1208,80 @@ test('Pi p offers takeover resume confirmation for stopped coordinator and refus
     temp.cleanup();
   }
 });
+
+test('Pi p offers takeover confirmation and footer hint for unknown workflow with bound run', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const wfUnknown = seedWorkflow(store, {
+      sessionId: 'sess_unknown_pi',
+      status: 'unknown',
+      paused: false,
+      plan,
+      steps: {
+        prep: { status: 'unknown', attempt: 1, reason: 'missing receipt' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+      events: [{ type: 'run_bound', runId: 'run_screen', payload: {} }],
+    });
+
+    let takeoverCalls = 0;
+    const ctrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_unknown_pi',
+      takeoverFn: async () => {
+        takeoverCalls += 1;
+        return { previousPaused: false, status: 'unknown', runId: 'run_screen' };
+      },
+    });
+    await ctrl.handleKey('enter');
+    assert.match(ctrl.render(160).join('\n'), /p resume \(takeover\)/);
+    await ctrl.handleKey('char:p');
+    assert.equal(ctrl.getState().view, 'confirm');
+    assert.equal(ctrl.getState().confirm.kind, 'resume-takeover');
+    assert.equal(ctrl.getState().confirm.status, 'unknown');
+    const confirmLines = ctrl.render(160).join('\n');
+    assert.match(confirmLines, /Resume workflow via takeover/);
+    assert.match(confirmLines, /Previous status: unknown/);
+    assert.equal(takeoverCalls, 0);
+    await ctrl.handleKey('char:y');
+    assert.equal(takeoverCalls, 1);
+    assert.equal(store.readControlRequests(wfUnknown).requests.length, 0);
+
+    const wfUnbound = seedWorkflow(store, {
+      sessionId: 'sess_unknown_pi',
+      status: 'unknown',
+      paused: false,
+      plan,
+      steps: {
+        prep: { status: 'unknown', attempt: 1, reason: 'no run' },
+        impl: { status: 'pending', attempt: 0 },
+        review_step: { status: 'pending', attempt: 0 },
+      },
+    });
+    const unboundCtrl = createWorkflowScreenController({
+      store,
+      sessionId: 'sess_unknown_pi',
+      takeoverFn: async () => {
+        takeoverCalls += 1;
+        return { previousPaused: false, status: 'unknown', runId: null };
+      },
+    });
+    const rows = unboundCtrl.getState().workflows;
+    const idx = rows.findIndex((r) => r.workflowId === wfUnbound);
+    while (unboundCtrl.getState().listIndex !== idx) {
+      await unboundCtrl.handleKey('down');
+    }
+    await unboundCtrl.handleKey('enter');
+    assert.doesNotMatch(unboundCtrl.render(160).join('\n'), /p resume \(takeover\)/);
+    await unboundCtrl.handleKey('char:p');
+    assert.notEqual(unboundCtrl.getState().view, 'confirm');
+    assert.match(unboundCtrl.getState().notice ?? '', /no bound Run/);
+    assert.equal(takeoverCalls, 1);
+    assert.equal(store.readControlRequests(wfUnbound).requests.length, 0);
+  } finally {
+    temp.cleanup();
+  }
+});

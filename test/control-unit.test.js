@@ -5,6 +5,7 @@ import {
   availableActions,
   controlOutcome,
   describeStep,
+  planResumeAction,
   submitControl,
 } from '../src/control/index.js';
 import { createStore } from '../src/store/index.js';
@@ -741,6 +742,88 @@ test('describeStep excludes stale historical result for awaiting_acceptance retr
         stepId: 'b',
       }).result;
       assert.deepEqual(result, b === current ? current : null);
+    }
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('planResumeAction handles unknown workflows according to liveness and bound run', () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    const plan = makeDagPlan();
+
+    store.initWorkflow('wf-unk-bound', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-unk-bound', { type: 'run_bound', runId: 'run-u1', payload: { runId: 'run-u1' } });
+    const boundSnap = store.writeSnapshot('wf-unk-bound', {
+      status: 'unknown',
+      runId: 'run-u1',
+      coordinatorTerminal: 'term-dead',
+      paused: false,
+      steps: { a: { status: 'unknown', attempt: 1 } },
+    });
+    assert.deepEqual(
+      planResumeAction({ store, workflowId: 'wf-unk-bound', snapshot: boundSnap }),
+      { mode: 'takeover', status: 'unknown', wasPaused: false },
+    );
+
+    store.acquireOwnership('wf-unk-bound', { owner: 'coordinator:999999@term_dead', pid: 999999 });
+    assert.deepEqual(
+      planResumeAction({ store, workflowId: 'wf-unk-bound', snapshot: boundSnap }),
+      { mode: 'takeover', status: 'unknown', wasPaused: false },
+    );
+
+    store.initWorkflow('wf-unk-live', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-unk-live', { type: 'run_bound', runId: 'run-u2', payload: { runId: 'run-u2' } });
+    const liveSnap = store.writeSnapshot('wf-unk-live', {
+      status: 'unknown',
+      runId: 'run-u2',
+      coordinatorTerminal: 'term-live',
+      paused: false,
+      steps: { a: { status: 'unknown', attempt: 1 } },
+    });
+    store.acquireOwnership('wf-unk-live', { owner: `coordinator:${process.pid}@term_live`, pid: process.pid });
+    const livePlan = planResumeAction({ store, workflowId: 'wf-unk-live', snapshot: liveSnap });
+    assert.notEqual(livePlan.mode, 'takeover');
+    assert.deepEqual(livePlan, { mode: 'control', status: 'unknown' });
+
+    store.initWorkflow('wf-unk-unbound', { plan, source: { submittedBy: 'test' } });
+    store.appendEvent('wf-unk-unbound', { type: 'submitted', payload: {} });
+    const unboundSnap = store.writeSnapshot('wf-unk-unbound', {
+      status: 'unknown',
+      runId: null,
+      coordinatorTerminal: null,
+      paused: false,
+      steps: { a: { status: 'unknown', attempt: 1 } },
+    });
+    const unboundPlanNoOwner = planResumeAction({ store, workflowId: 'wf-unk-unbound', snapshot: unboundSnap });
+    assert.equal(unboundPlanNoOwner.mode, 'refuse');
+    assert.equal(unboundPlanNoOwner.code, 'TAKEOVER_UNAVAILABLE');
+    assert.equal(unboundPlanNoOwner.status, 'unknown');
+    assert.match(unboundPlanNoOwner.message, /no bound Run/);
+
+    store.acquireOwnership('wf-unk-unbound', { owner: 'coordinator:999999@term_dead', pid: 999999 });
+    const unboundPlanDeadOwner = planResumeAction({ store, workflowId: 'wf-unk-unbound', snapshot: unboundSnap });
+    assert.equal(unboundPlanDeadOwner.mode, 'refuse');
+    assert.equal(unboundPlanDeadOwner.code, 'TAKEOVER_UNAVAILABLE');
+    assert.equal(unboundPlanDeadOwner.status, 'unknown');
+
+    for (const terminal of ['succeeded', 'failed', 'cancelled']) {
+      const id = `wf-term-${terminal}`;
+      store.initWorkflow(id, { plan, source: { submittedBy: 'test' } });
+      store.appendEvent(id, { type: 'run_bound', runId: `run-${terminal}`, payload: { runId: `run-${terminal}` } });
+      const snap = store.writeSnapshot(id, {
+        status: terminal,
+        runId: `run-${terminal}`,
+        coordinatorTerminal: 'term-dead',
+        paused: false,
+        steps: {},
+      });
+      assert.deepEqual(
+        planResumeAction({ store, workflowId: id, snapshot: snap }),
+        { mode: 'control', status: terminal },
+      );
     }
   } finally {
     temp.cleanup();

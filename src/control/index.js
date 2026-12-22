@@ -238,7 +238,7 @@ export function planResumeAction({ store, workflowId, snapshot }) {
       status,
     };
   }
-  if (SETTLED_STATUSES.has(status) || checkOwnershipLive(ownership).live) {
+  if (TERMINAL_STATUSES.has(status) || checkOwnershipLive(ownership).live) {
     return { mode: 'control', status };
   }
   let hasBoundRun = false;
@@ -251,7 +251,7 @@ export function planResumeAction({ store, workflowId, snapshot }) {
   if (hasBoundRun) {
     return { mode: 'takeover', status, wasPaused: status === 'paused' || snapshot?.paused === true };
   }
-  if (ownership !== null || status === 'starting' || status === 'paused' || snapshot?.paused === true) {
+  if (ownership !== null || status === 'starting' || status === 'paused' || status === 'unknown' || snapshot?.paused === true) {
     return {
       mode: 'refuse',
       code: 'TAKEOVER_UNAVAILABLE',

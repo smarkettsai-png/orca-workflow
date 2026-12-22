@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { executeResume } from '../src/control/index.js';
 import { createStore } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 import { realWorkerShow } from './helpers/worker-show-fixture.js';
@@ -973,6 +974,88 @@ test('help prints supported commands and usage envelope', async () => {
     }
     assert.equal(Array.isArray(env.data.usage), true);
     assert.ok(env.data.usage.length >= 11);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+test('executeResume takes over unknown workflow with bound run and refuses unbound unknown', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  try {
+    seedDagWorkflow(store, 'wf-unk-bound', {
+      status: 'unknown',
+      runId: 'run-unk',
+      coordinatorTerminal: 'term-dead',
+      paused: false,
+      steps: { scan: { status: 'unknown', attempt: 1, reason: 'missing receipt' } },
+    });
+    store.appendEvent('wf-unk-bound', {
+      type: 'run_bound',
+      runId: 'run-unk',
+      payload: { runId: 'run-unk', coordinatorTerminal: 'term-dead' },
+    });
+
+    const confirmRes = await runCli(['resume', 'wf-unk-bound', '--json'], { cwd: temp.home, env: temp.env });
+    assert.equal(confirmRes.exitCode, 4);
+    const confirmEnv = parseEnvelope(confirmRes);
+    assert.equal(confirmEnv.error.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(confirmEnv.data.nextAction, CLI + ' resume wf-unk-bound --yes --json');
+
+    let takeoverCalls = 0;
+    const outcome = await executeResume({
+      store,
+      workflowId: 'wf-unk-bound',
+      env: temp.env,
+      takeoverFn: async ({ workflowId, home }) => {
+        takeoverCalls += 1;
+        assert.equal(workflowId, 'wf-unk-bound');
+        assert.equal(home, store.root);
+        return {
+          status: 'unknown',
+          runId: 'run-unk',
+          coordinatorTerminal: 'term-takeover',
+          previousPaused: false,
+        };
+      },
+    });
+    assert.equal(takeoverCalls, 1);
+    assert.equal(outcome.takeover, true);
+    assert.equal(outcome.status, 'unknown');
+    assert.equal(outcome.runId, 'run-unk');
+    assert.equal(outcome.coordinatorTerminal, 'term-takeover');
+    assert.equal(outcome.requestId, null);
+    assert.deepEqual(store.readControlRequests('wf-unk-bound').requests, []);
+
+    seedDagWorkflow(store, 'wf-unk-unbound', {
+      status: 'unknown',
+      runId: null,
+      coordinatorTerminal: null,
+      paused: false,
+      steps: { scan: { status: 'unknown', attempt: 1, reason: 'no run' } },
+    });
+    await assert.rejects(
+      () =>
+        executeResume({
+          store,
+          workflowId: 'wf-unk-unbound',
+          env: temp.env,
+          takeoverFn: async () => {
+            takeoverCalls += 1;
+            return { status: 'unknown', runId: null, coordinatorTerminal: null, previousPaused: false };
+          },
+        }),
+      (err) => err.code === 'TAKEOVER_UNAVAILABLE' && err.exitCode === 4,
+    );
+    assert.equal(takeoverCalls, 1);
+
+    const unboundCli = await runCli(['resume', 'wf-unk-unbound', '--yes', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(unboundCli.exitCode, 4);
+    assert.equal(parseEnvelope(unboundCli).error.code, 'TAKEOVER_UNAVAILABLE');
+    assert.deepEqual(store.readControlRequests('wf-unk-unbound').requests, []);
   } finally {
     temp.cleanup();
   }
