@@ -2,6 +2,17 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 短標題、停止 gate 與防卡住 ade8e59f1102b09913410645c76270b6f0b9d849
+
+Windows 本機執行 `npm test`：529 項，528 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
+
+- `GateLifecycle` 新增 `aborted` 階段：有效停止會中斷執行中的 gate，之後只能取消或轉為 unknown；gate 通過時若已有停止要求，該次通過不採計。
+- 新增 `AbortedGateOnlyStops`。讓中斷的 gate 走失敗流程後，此性質產生反例。
+- 保留終端的證明函式移到 `src/coordinator/window.js`，相關變異改指向該檔案；其餘變異只更新比對文字。
+- 等鎖 10 分鐘上限、Orca 重啟重試、送出時重試、`inspect --release` 與標題規則只由 `npm test` 檢查，未納入模型。
+
+未在真實 Pi 停止 gate，也未以新版協調器經歷真實 Orca 重啟。
+
 ## agy 收尾等待與回報文字隔離 965f1bf0a6bd73ef88bc82bc049db5b967347932
 
 Windows 本機執行 `npm test`：491 項，490 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。

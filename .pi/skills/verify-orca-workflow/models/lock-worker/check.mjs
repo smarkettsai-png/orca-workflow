@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const GROUP = 'lock-worker';
-const SYNC_COMMIT = '965f1bf0a6bd73ef88bc82bc049db5b967347932';
+const SYNC_COMMIT = 'ade8e59f1102b09913410645c76270b6f0b9d849';
 const PROOF_MODE = process.argv.includes('--proof');
 const REPO_ROOT = process.cwd();
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -215,7 +215,12 @@ function wfId(prefix) {
 }
 
 function initWorkflow(api, home, ws, planInput, prefix = '0000') {
-  const validated = api.validatePlan(planInput);
+  const withTitles = {
+    title: 'Lock worker check',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = api.validatePlan(withTitles);
   assert.equal(validated.ok, true, `Plan validation failed: ${JSON.stringify(validated.diagnostics)}`);
   const store = api.createStore(home);
   const workflowId = wfId(prefix);
@@ -620,7 +625,7 @@ const PROPERTY_SPECS = [
     },
     mutation: {
       file: 'coordinator/run.js',
-      target: '                if (await reclaimStoppedWriter(lockRes.holder)) {\n                  continue;\n                }',
+      target: '                if (await reclaimStoppedWriter(lockRes.holder)) {\n                  lockWaitTimers.delete(stepId);\n                  continue;\n                }',
       replacement: '                if (false) {\n                  continue;\n                }',
       description: 'dispatchReadySteps never invokes reclaimStoppedWriter for blocked writer',
     },
@@ -745,9 +750,9 @@ const PROPERTY_SPECS = [
       }
     },
     mutation: {
-      file: 'coordinator/run.js',
-      target: "        if (ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {",
-      replacement: "        if (false && ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {",
+      file: 'coordinator/window.js',
+      target: "    if (ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {",
+      replacement: "    if (false && ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {",
       description: 'isWorkflowRetainedDispatch ignores window_kept_open events',
     },
   },
@@ -1391,9 +1396,9 @@ async function runFollowUpMutationProof(scratch) {
   const cases = [
     {
       name: 'run_disable_follow_up_chain',
-      file: 'coordinator/run.js',
-      target: '        const expectedFollowUpChain = isFollowUp\n          ? resolveAcceptedFollowUpChain(retention, st, runId)\n          : null;',
-      replacement: '        const expectedFollowUpChain = null;',
+      file: 'coordinator/window.js',
+      target: '  const expectedFollowUpChain = isFollowUp\n    ? resolveAcceptedFollowUpChain(retention, st, runId, { requireAccepted })\n    : null;',
+      replacement: '  const expectedFollowUpChain = null;',
       check: (api, sc) => probeFollowUpLiveCleanup(api, sc),
     },
     {
@@ -1473,14 +1478,14 @@ function proveAcceptedCleanup(scratch) {
     fs.cpSync(path.join(REPO_ROOT, name), path.join(root, name), { recursive: true });
   }
   checkAcceptedCleanup(root);
-  const file = path.join(root, 'src', 'coordinator', 'run.js');
+  const file = path.join(root, 'src', 'coordinator', 'window.js');
   const source = fs.readFileSync(file, 'utf8');
   const target = [
-    '        const options = {',
-    '          allowReleaseRetained: true,',
-    '          allowAcceptedSettledRetained,',
-    '          ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),',
-    '        };',
+    '  return {',
+    '    allowReleaseRetained: true,',
+    '    allowAcceptedSettledRetained,',
+    '    ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),',
+    '  };',
   ].join('\n');
   assert.equal(source.split(target).length, 2);
   fs.writeFileSync(file, source.replace(target, target.replace('allowAcceptedSettledRetained,', 'allowAcceptedSettledRetained: false,')));

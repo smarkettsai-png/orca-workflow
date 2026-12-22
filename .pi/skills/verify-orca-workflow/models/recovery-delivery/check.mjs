@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = process.cwd();
-const SYNC_COMMIT = '965f1bf0a6bd73ef88bc82bc049db5b967347932';
+const SYNC_COMMIT = 'ade8e59f1102b09913410645c76270b6f0b9d849';
 const GROUP = 'recovery-delivery';
 const PROOF_MODE = process.argv.includes('--proof');
 const EXPECTED_PROPERTIES = [
@@ -241,7 +241,12 @@ function makeIsolatedHome(scratchDir, label) {
 }
 
 function initSeededWorkflow(mod, { home, workspace, planInput, host = 'cli', origin = null, submitterTerminal = 'term_sub' }) {
-  const validated = mod.validatePlan(planInput);
+  const withTitles = {
+    title: 'Recovery delivery check',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = mod.validatePlan(withTitles);
   if (!validated.ok) {
     throw new Error(`Invalid test plan: ${JSON.stringify(validated.diagnostics)}`);
   }
@@ -1267,8 +1272,8 @@ const MUTATIONS = [
     property: 'V08.3',
     id: 'M_V08_3_confirm_after_send_error',
     file: 'src/pi/delivery.js',
-    target: "try {\n    send(message);\n  } catch {\n    return 'unconfirmed';\n  }",
-    replacement: "try {\n    send(message);\n  } catch {\n    // mutated: falsely fall through and confirm delivered\n  }",
+    target: "try {\n    send(message, { result, plan: resolvedPlan });\n  } catch {\n    return 'unconfirmed';\n  }",
+    replacement: "try {\n    send(message, { result, plan: resolvedPlan });\n  } catch {\n    // mutated: falsely fall through and confirm delivered\n  }",
     description: 'Fall through and append delivered receipt even when send() throws',
   },
 ];

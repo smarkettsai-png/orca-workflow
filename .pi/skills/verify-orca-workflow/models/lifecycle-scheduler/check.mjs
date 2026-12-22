@@ -12,7 +12,7 @@ const REPO_ROOT = process.cwd();
 const DEFAULT_SRC_ROOT = path.join(REPO_ROOT, 'src');
 const PROOF_MODE = process.argv.includes('--proof');
 const GROUP = 'lifecycle-scheduler';
-const SYNC_COMMIT = '965f1bf0a6bd73ef88bc82bc049db5b967347932';
+const SYNC_COMMIT = 'ade8e59f1102b09913410645c76270b6f0b9d849';
 const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
 class PropertyError extends Error {
@@ -445,7 +445,12 @@ function makeWorkspace(baseDir) {
 }
 
 function initWorkflow(mods, home, workspaceRoot, planInput, { submitterTerminal = 'term_sub' } = {}) {
-  const validated = mods.validatePlan(planInput);
+  const withTitles = {
+    title: 'Lifecycle scheduler check',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = mods.validatePlan(withTitles);
   assert.equal(validated.ok, true, `Plan validation failed: ${JSON.stringify(validated.diagnostics)}`);
   const store = mods.createStore(home);
   const workflowId = mods.newWorkflowId();
@@ -1265,8 +1270,8 @@ const MUTATIONS = [
     file: 'coordinator/run.js',
     expectedCode: 'ASSERTION_V01_2',
     description: 'Dispatch as unpaused despite a persisted pause, bypassing both loop and batch guards',
-    target: "      if (!paused && evaluation.settleStatus !== 'unknown') {\n        const dispatchResult = await dispatchReadySteps();",
-    replacement: "      if (evaluation.settleStatus !== 'unknown') {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
+    target: "      if (!paused && !orcaOutage && evaluation.settleStatus !== 'unknown') {\n        const dispatchResult = await dispatchReadySteps();",
+    replacement: "      if (!orcaOutage && evaluation.settleStatus !== 'unknown') {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
   },
   {
     propertyId: 'V01.3',

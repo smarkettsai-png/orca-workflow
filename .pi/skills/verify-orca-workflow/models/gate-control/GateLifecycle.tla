@@ -56,7 +56,7 @@ vars == <<
 StepStatuses == {"pending", "dispatching", "running", "accepted", "failed", "cancelled", "unknown"}
 WfStatuses == {"starting", "running", "stopping", "succeeded", "failed", "cancelled", "unknown"}
 Windows == {"none", "open", "retained", "released"}
-GatePhases == {"idle", "running", "passed", "failed", "timed_out"}
+GatePhases == {"idle", "running", "passed", "failed", "timed_out", "aborted"}
 DispatchOutcomes == {"none", "failed", "succeeded"}
 RetryModes == {"none", "retry_of", "fresh_task"}
 
@@ -255,6 +255,22 @@ GateResolveTimeout ==
         dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
+\* src/coordinator/run.js: executeGate polls for a valid stop and aborts the running gate; no gate result is recorded
+GateResolveAborted ==
+    /\ gatePhase = "running"
+    /\ ~gateTimedOut
+    /\ stopRequested
+    /\ gatePhase' = "aborted"
+    /\ UNCHANGED <<
+        hostSupported, stepStatus, wfStatus, attempt, currentDispatch, oldDispatches,
+        lockHeld, window, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
+        lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
+        acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
+        stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
+        retried, takeoverCount, repairDispatched,
+        dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
+        >>
+
 \* src/gate/runner.js: late child close(0) after timeout is ignored by settled guard
 GateLateCloseAfterTimeout ==
     /\ gateTimedOut
@@ -359,7 +375,7 @@ HandleGateFailExhausted ==
 HandleGateOutcomeUnknown ==
     /\ wfStatus = "running"
     /\ stepStatus = "running"
-    /\ (gatePhase = "timed_out" \/ (gatePhase = "failed" /\ gateFixes < 1 /\ ~stopRequested))
+    /\ (gatePhase \in {"timed_out", "aborted"} \/ (gatePhase = "failed" /\ gateFixes < 1 /\ ~stopRequested))
     /\ stepStatus' = "unknown"
     /\ wfStatus' = "unknown"
     /\ gatePhase' = "idle"
@@ -431,7 +447,7 @@ RequestStop ==
         dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
-\* src/coordinator/run.js: handleStop (runs when gatePhase = "idle", after await runGate returns)
+\* src/coordinator/run.js: handleStop (runs when gatePhase = "idle"; HandleStopActive also covers a gate aborted or passed while a stop is pending)
 HandleStopPendingOrFailed ==
     /\ wfStatus = "running"
     /\ stopRequested
@@ -459,10 +475,11 @@ HandleStopActive ==
     /\ wfStatus = "running"
     /\ stopRequested
     /\ ~stopHandled
-    /\ (gatePhase = "idle" \/ (gatePhase = "failed" /\ gateFixes < 1))
+    /\ (gatePhase \in {"idle", "passed", "aborted"} \/ (gatePhase = "failed" /\ gateFixes < 1))
     /\ stepStatus \in {"dispatching", "running"}
     /\ stopHandled' = TRUE
     /\ gatePhase' = "idle"
+    /\ gatePassedForAttempt' = IF gatePhase = "passed" THEN 0 ELSE gatePassedForAttempt
     /\ IF window = "retained" /\ dispatchOutcome # "succeeded"
        THEN /\ stopProvenFlag' = FALSE
             /\ wfStatus' = "unknown"
@@ -477,7 +494,7 @@ HandleStopActive ==
                /\ UNCHANGED <<stepStatus, lockHeld, window>>
     /\ UNCHANGED <<
         hostSupported, attempt, currentDispatch, oldDispatches,
-        gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
+        gateEvalAttempt, lastGateAttempt,
         lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
         stopRequested, retryRequested, retryCount, retried, takeoverCount,
@@ -607,6 +624,7 @@ Next ==
     \/ GateResolvePass
     \/ GateResolveFail
     \/ GateResolveTimeout
+    \/ GateResolveAborted
     \/ GateLateCloseAfterTimeout
     \/ CommitGatePass
     \/ HandleGateFailStartRepair
@@ -686,5 +704,8 @@ UnknownKeepsLock ==
 
 NoRepairAfterStop ==
     [][stopRequested => repairCount' = repairCount]_vars
+
+AbortedGateOnlyStops ==
+    [][gatePhase = "aborted" => stepStatus' \in {"running", "cancelled", "unknown"}]_vars
 
 ====

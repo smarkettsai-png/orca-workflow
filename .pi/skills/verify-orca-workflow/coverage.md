@@ -1,6 +1,6 @@
 # verify-orca-workflow 涵蓋報告（V01–V08）
 
-- **同步基準 commit**：`965f1bf0a6bd73ef88bc82bc049db5b967347932`
+- **同步基準 commit**：`ade8e59f1102b09913410645c76270b6f0b9d849`
 - **性質總數**：**40 項相異性質**（`V01: 5`, `V02: 5`, `V03: 6`, `V04: 6`, `V05: 6`, `V06: 5`, `V07: 4`, `V08: 3`）
 - **TLA+ 模型總數** 8 個，Recovery 使用完整設定。
 - **子驗證目錄**：
@@ -38,7 +38,7 @@
 | `lifecycle-scheduler` | `SchedulerDag.tla` | `SchedulerDag.cfg` | `Steps={"s1","s2","s3"}`, `MaxParallel=2`, `MaxAttempt=2` | `TypeOK`, `V02_1`–`V02_5`, `NoDispatchWithUnknown` | 啟用 |
 | `lock-worker` | `V03WriteLock.tla` | `V03WriteLock.cfg` | 2 workflows, 3 owners, 3 workers, 2 attempts, 3 paths | `TypeOK`, `V03_1`–`V03_5`, `V03_6`（`WF_vars`） | `CHECK_DEADLOCK TRUE` |
 | `lock-worker` | `V04WindowLifecycle.tla` | `V04WindowLifecycle.cfg` | 2 workflows, 3 workers, 2 attempts, 3 ownership, 3 retained, 5 release modes | `TypeOK`, `V04_1`–`V04_5`, `V04_6`（`WF_vars`） | `CHECK_DEADLOCK TRUE` |
-| `gate-control` | `GateLifecycle.tla` | `GateLifecycle.cfg` | `MaxAttempts=2`, `MaxRepairs=2`, `MaxRetries=1`, `MaxTakeovers=1` | `TypeOK`, `V05_1`–`V05_6`, `NoReleaseDuringRepair`, `UnknownKeepsLock`, `NoRepairAfterStop` | 啟用 |
+| `gate-control` | `GateLifecycle.tla` | `GateLifecycle.cfg` | `MaxAttempts=2`, `MaxRepairs=2`, `MaxRetries=1`, `MaxTakeovers=1` | `TypeOK`, `V05_1`–`V05_6`, `NoReleaseDuringRepair`, `UnknownKeepsLock`, `NoRepairAfterStop`, `AbortedGateOnlyStops` | 啟用 |
 | `gate-control` | `ControlRace.tla` | `ControlRace.cfg` | `Slots={1,2}`, `ReqIds={"r1","r2"}`, 5 種競態情境 | `TypeOK`, `V06_1`–`V06_5` | 啟用 |
 | `recovery-delivery` | `Recovery.tla` | `Recovery.cfg` | `Owners={"o1","o2"}`, `Versions={1,2}`, `MaxCrashes=2` | `TypeOK`, `V07_1`–`V07_4` | `CHECK_DEADLOCK TRUE` |
 | `recovery-delivery` | `Delivery.tla` | `Delivery.cfg` | `Versions={1,2}`, `MaxCrashes=2` | `TypeOK`, `V08_1`–`V08_3`, `DroppedResultIsAnnounced` | `CHECK_DEADLOCK TRUE` |
@@ -85,7 +85,7 @@
 | `V04.1` | 嚴格核對 worker 身分（`runId`/`taskId`/`dispatchId`/`terminal`） | `src/coordinator/window.js`（`verifyWorkerIdentity:165`, `proveWorkerEnded:191`） | `V04WindowLifecycle.tla`: `V04_1_IdentityMatch` |
 | `V04.2` | 存活或不確定狀態不得判定已結束 | `src/coordinator/window.js`（`isWorkerProvenEnded:65`, `proveWorkerEnded:191`） | `V04WindowLifecycle.tla`: `V04_2_LiveOrUncertainNeverProvenEnded` |
 | `V04.3` | 借用或非自有 worker 不得自動釋放 | `src/coordinator/window.js`（`hasOwnershipVeto:107`, `canReleaseRetainedWorker:130`）、`src/coordinator/run.js`（`reclaimStoppedWriter:544`） | `V04WindowLifecycle.tla`: `V04_3_NoBorrowedOrUnownedAutoRelease` |
-| `V04.4` | 尊重 `window_kept_open`（自動釋放與停止） | `src/coordinator/run.js`（`isWorkflowRetainedDispatch`, `canAllowAutoKeptOpenForStop`） | `V04WindowLifecycle.tla`: `V04_4_RespectWindowKeptOpen` |
+| `V04.4` | 尊重 `window_kept_open`（自動釋放與停止） | `src/coordinator/window.js`（`isWorkflowRetainedDispatch`）、`src/coordinator/run.js`（`canAllowAutoKeptOpenForStop`） | `V04WindowLifecycle.tla`: `V04_4_RespectWindowKeptOpen` |
 | `V04.5` | 必要釋放成功前不得解鎖 | `src/coordinator/run.js`（`releaseRetainedWorker:486`, `tryReleaseFailedStepWriteLock:505`, `reclaimStoppedWriter:544`, `handleStop:1107`） | `V04WindowLifecycle.tla`: `V04_5_NoUnlockBeforeRequiredRelease` |
 | `V04.6` | 公平釋放條件下符合資格的保留 worker 最終完成清理 | `src/coordinator/run.js`（`reclaimStoppedWriter:544`, `releaseRetainedWorker:486`） | `V04WindowLifecycle.tla`: `V04_6_EligibleRetainedEventuallyCleaned` |
 

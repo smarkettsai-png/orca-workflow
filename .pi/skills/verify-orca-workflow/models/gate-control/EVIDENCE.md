@@ -1,7 +1,7 @@
 # V05 / V06 驗證證據與涵蓋範圍（gate-control）
 
 - **群組**：`gate-control`
-- **同步 commit**：`965f1bf0a6bd73ef88bc82bc049db5b967347932`
+- **同步 commit**：`ade8e59f1102b09913410645c76270b6f0b9d849`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 - **範疇**：僅涵蓋 `.pi/skills/verify-orca-workflow/models/gate-control`；未修改任何產品程式碼、未執行 Git 寫入、未安裝套件、未存取網路、未派送真實 worker。

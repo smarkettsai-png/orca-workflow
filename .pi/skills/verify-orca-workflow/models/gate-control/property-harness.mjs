@@ -167,7 +167,11 @@ function makeSandbox(label) {
 }
 
 function initWorkflow(home, workspace, steps) {
-  const validated = validatePlan({ version: 1, steps });
+  const validated = validatePlan({
+    version: 1,
+    title: 'Gate control check',
+    steps: steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  });
   assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
   const store = createStore(home);
   const workflowId = newWorkflowId();

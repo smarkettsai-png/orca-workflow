@@ -379,7 +379,12 @@ function createSandbox(scratchRoot, name) {
 }
 
 function initWorkflow(mods, home, ws, planInput, tag, origin = { host: 'cli' }) {
-  const validated = mods.validatePlan(planInput);
+  const withTitles = {
+    title: `Interaction ${tag}`,
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: step.task, ...step })),
+  };
+  const validated = mods.validatePlan(withTitles);
   assert.equal(validated.ok, true, `Invalid plan for ${tag}: ${JSON.stringify(validated.diagnostics)}`);
   const store = mods.createStore(home);
   const workflowId = makeWfId(tag);

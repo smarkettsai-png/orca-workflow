@@ -67,7 +67,7 @@ const MUTATIONS = [
     id: 'V05.6',
     file: 'gate/runner.js',
     description: 'Treat gate timeout as passed=true',
-    target: '    passed: !timedOut && exitCode === 0,',
+    target: '    passed: !timedOut && !aborted && exitCode === 0,',
     replacement: '    passed: timedOut || exitCode === 0,',
   },
   {
@@ -326,7 +326,7 @@ function main() {
 
     const summary = {
       group: 'gate-control',
-      syncCommit: '965f1bf0a6bd73ef88bc82bc049db5b967347932',
+      syncCommit: 'ade8e59f1102b09913410645c76270b6f0b9d849',
       mode: PROOF_MODE ? 'proof' : 'baseline',
       versions: {
         node: process.version,
@@ -355,7 +355,7 @@ try {
 } catch (error) {
   const failure = {
     group: 'gate-control',
-    syncCommit: '965f1bf0a6bd73ef88bc82bc049db5b967347932',
+    syncCommit: 'ade8e59f1102b09913410645c76270b6f0b9d849',
     mode: PROOF_MODE ? 'proof' : 'baseline',
     properties: {},
     mutations: [],
