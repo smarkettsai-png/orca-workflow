@@ -1358,6 +1358,39 @@ export async function runCoordinator({
       return entries;
     }
 
+    async function settleEvaluation(evaluation) {
+      const pendingCleanup = await cleanupRetainedAcceptedSteps();
+      if (evaluation.settleStatus !== 'unknown') {
+        return settle({ status: evaluation.settleStatus, pendingCleanup });
+      }
+      const seenDispatches = new Set(pendingCleanup.map((entry) => entry.dispatchId || null));
+      const addCleanup = (dispatchId) => {
+        const key = dispatchId || null;
+        if (!seenDispatches.has(key)) {
+          seenDispatches.add(key);
+          pendingCleanup.push(buildCleanupEntry(key));
+        }
+      };
+      for (const entry of collectActivePendingCleanup()) {
+        addCleanup(entry.dispatchId);
+      }
+      const reasons = [];
+      for (const [id, st] of stepStates) {
+        if (st.status !== 'unknown') {
+          continue;
+        }
+        addCleanup(st.dispatchId);
+        if (st.reasons.length > 0) {
+          reasons.push(`Step "${id}" unknown: ${st.reasons.join('; ')}`);
+        } else if (st.reason) {
+          reasons.push(`Step "${id}" unknown: ${st.reason}`);
+        } else {
+          reasons.push(`Step "${id}" unknown.`);
+        }
+      }
+      return settle({ status: 'unknown', reasons, pendingCleanup });
+    }
+
     function evaluateWorkflow() {
       const schedule = nextDispatchable(plan, schedulerState(), plan.maxParallel);
       const blockedMap = blockedMapFromSchedule(schedule);
@@ -4042,7 +4075,8 @@ export async function runCoordinator({
 
       let stateChanged = controlResult.changed;
 
-      if (!paused) {
+      let evaluation = evaluateWorkflow();
+      if (!paused && evaluation.settleStatus !== 'unknown') {
         const dispatchResult = await dispatchReadySteps();
         if (dispatchResult.settled !== null) {
           return dispatchResult.settled;
@@ -4050,12 +4084,11 @@ export async function runCoordinator({
         if (dispatchResult.changed) {
           stateChanged = true;
         }
+        evaluation = evaluateWorkflow();
       }
 
-      const evaluation = evaluateWorkflow();
       if (evaluation.settleStatus !== null) {
-        const pendingCleanup = await cleanupRetainedAcceptedSteps();
-        return settle({ status: evaluation.settleStatus, pendingCleanup });
+        return await settleEvaluation(evaluation);
       }
       if (stateChanged || evaluation.status !== lastWrittenStatus) {
         writeNonTerminalSnapshot(evaluation.status, evaluation.blockedMap);
@@ -4132,8 +4165,7 @@ export async function runCoordinator({
       if (messageResult.changed || probeChanged) {
         const postMsgEval = evaluateWorkflow();
         if (postMsgEval.settleStatus !== null) {
-          const pendingCleanup = await cleanupRetainedAcceptedSteps();
-          return settle({ status: postMsgEval.settleStatus, pendingCleanup });
+          return await settleEvaluation(postMsgEval);
         }
         writeNonTerminalSnapshot(postMsgEval.status, postMsgEval.blockedMap);
         lastWrittenStatus = postMsgEval.status;
