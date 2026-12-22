@@ -349,10 +349,6 @@ export async function runCoordinator({
     }
 
     async function dispatchGateFix(step, st, gateResult) {
-      if (!isAgyGatedStep(step) || st.gateFixes >= 1 || !st.dispatchId) {
-        return null;
-      }
-
       const previousDispatchId = st.dispatchId;
       const previousTaskId = st.taskId;
       const fixPath = path.join(
@@ -515,22 +511,18 @@ export async function runCoordinator({
       if (repair === true) {
         return { settled: null, changed: true };
       }
-      if (repair) {
-        const reason = `${gateEvidence} Fix dispatch failed: ${repair.error.message}`;
-        if (!repair.proven) {
-          return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
-        }
-        st.status = 'failed';
-        st.reason = reason;
-        st.reasons = [reason];
-        store.appendEvent(workflowId, {
-          type: 'gate_fix_failed', runId, stepId: step.id, attempt: st.attempt,
-          taskId: st.taskId ?? undefined, dispatchId: st.dispatchId, messageId,
-          payload: { message: repair.error.message, proven: true },
-        });
-      } else {
-        st.status = 'failed';
+      const reason = `${gateEvidence} Fix dispatch failed: ${repair.error.message}`;
+      if (!repair.proven) {
+        return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
       }
+      st.status = 'failed';
+      st.reason = reason;
+      st.reasons = [reason];
+      store.appendEvent(workflowId, {
+        type: 'gate_fix_failed', runId, stepId: step.id, attempt: st.attempt,
+        taskId: st.taskId ?? undefined, dispatchId: st.dispatchId, messageId,
+        payload: { message: repair.error.message, proven: true },
+      });
       await finishFailedGate(step.id, st, eventFields);
       return { settled: null, changed: true };
     }
