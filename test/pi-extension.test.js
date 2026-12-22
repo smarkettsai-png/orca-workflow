@@ -957,3 +957,474 @@ test('message_end ignores mismatched or malformed messages and writes delivered 
     temp.cleanup();
   }
 });
+
+async function stopAndWaitOwnership(store, workflowId) {
+  if (!workflowId) {
+    return;
+  }
+  try {
+    if (store.readOwnership(workflowId) !== null) {
+      const snap = store.readSnapshot(workflowId);
+      store.appendControlRequest(workflowId, {
+        requestId: `req_cleanup_${Date.now()}`,
+        action: 'stop',
+        stepId: null,
+        expectedAttempt: null,
+        snapshotSeq: snap?.lastSeq ?? 0,
+        params: {},
+      });
+    }
+  } catch {
+  }
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && store.readOwnership(workflowId) !== null) {
+    await sleep(30);
+  }
+}
+
+function makeFastFailOrcaEnv(baseEnv, handle, runId) {
+  const script = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(1);
+const key = args.slice(0, 2).join(' ');
+if (key === 'agent installed') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [{ id: 'antigravity', name: 'Antigravity', default: true }] } }));
+} else if (key === 'terminal create') {
+  const cmd = args[args.indexOf('--command') + 1];
+  const m = cmd.match(/(\\S+)\\s+--home\\s+(?:"([^"]+)"|'([^']+)')/);
+  const wfDir = path.join(m[2] ?? m[3], 'workflows', m[1]);
+  const snapPath = path.join(wfDir, 'snapshot.json');
+  const resPath = path.join(wfDir, 'result-1.json');
+  const launcher = "require('node:child_process').spawn(process.argv[1], { shell: true, stdio: 'ignore', windowsHide: true }).on('exit', (c) => process.exit(c ?? 0));";
+  const child = spawn(process.execPath, ['-e', launcher, cmd], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, ORCA_TERMINAL_HANDLE: ${JSON.stringify(handle)} },
+  });
+  child.unref();
+  const deadline = Date.now() + 10000;
+  const poll = () => {
+    try {
+      const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+      if (snap.status === 'failed' && fs.existsSync(resPath)) {
+        process.stdout.write(JSON.stringify({ ok: true, result: { terminal: { handle: ${JSON.stringify(handle)} } } }));
+        return;
+      }
+    } catch {}
+    if (Date.now() >= deadline) {
+      process.stderr.write('timed out waiting for fast fail snapshot');
+      process.exit(1);
+    }
+    setTimeout(poll, 20);
+  };
+  poll();
+} else if (key === 'orchestration run-create' || key === 'orchestration run-current') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { runId: ${JSON.stringify(runId)} } }));
+} else if (key === 'terminal close') {
+  process.stdout.write(JSON.stringify({ ok: true, result: {} }));
+} else {
+  process.exit(64);
+}
+`;
+  return {
+    ...baseEnv,
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, '-e', script]),
+  };
+}
+
+test('OrcaWorkflow delivers failure result as followUp when gated step fails fast with runId', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const otherPlatform = process.platform === 'win32' ? 'unix' : 'windows';
+  const orcaEnv = makeFastFailOrcaEnv(
+    { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_pi_fast_fail' },
+    'term_coord_pi_fast_fail',
+    'run_pi_fast_fail',
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_pi_fast_fail',
+    sessionFile: '/tmp/sess_pi_fast_fail.jsonl',
+    cwd: workspace,
+  });
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({ env: orcaEnv, home: temp.home, pollMs: 40 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+
+    const tool = pi.tools.get('OrcaWorkflow');
+    const response = await tool.execute(
+      'call_fast_fail',
+      {
+        plan: {
+          version: 1,
+          steps: [
+            {
+              id: 'gated',
+              agent: 'antigravity',
+              task: 'Run gate.',
+              access: 'read',
+              accept: 'report',
+              gate: { command: { [otherPlatform]: 'echo ok' } },
+            },
+          ],
+        },
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    const workflowId = response.details.workflowId;
+    assert.equal(response.details.status, 'failed');
+    assert.equal(response.details.runId, 'run_pi_fast_fail');
+
+    await waitFor(() => pi.messages.length === 1, 5000, 'fast-fail followUp delivery');
+    assert.equal(pi.messages[0].options.deliverAs, 'followUp');
+    assert.match(pi.messages[0].message.content, /failed/i);
+    assert.match(pi.messages[0].message.content, /has no command for/i);
+    await waitFor(
+      () => store.readDeliveryReceipts(workflowId).receipts.length === 2,
+      5000,
+      'fast-fail delivery receipts',
+    );
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    for (const item of store.listWorkflows()) {
+      await stopAndWaitOwnership(store, item.workflowId);
+    }
+    temp.cleanup();
+  }
+});
+
+test('OrcaAgent does not warn as running on definite terminal create rejection', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        stdout: {
+          ok: false,
+          error: {
+            code: 'worktree_not_found',
+            message: 'Worktree does not exist.',
+          },
+        },
+        exitCode: 1,
+      },
+    ],
+    { env: temp.env },
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_pi_reject_create',
+    sessionFile: null,
+    cwd: workspace,
+  });
+  const intervals = trackIntervals();
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 40 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const tool = pi.tools.get('OrcaAgent');
+
+    await assert.rejects(
+      () => tool.execute('call_reject', { agent: 'antigravity', task: 'Read.' }, undefined, undefined, ctx),
+      (error) => {
+        assert.match(error.message, /^COORDINATOR_START_FAILED:/);
+        assert.match(error.message, /Worktree does not exist\./);
+        assert.doesNotMatch(error.message, /may still be running/i);
+        return true;
+      },
+    );
+
+    const [wf] = store.listWorkflows();
+    assert.ok(wf);
+    assert.equal(store.readSnapshot(wf.workflowId).status, 'failed');
+    await intervals.waitTicks(0, 3);
+    assert.equal(pi.messages.length, 0);
+    assert.equal(ctx.statuses.length, 0);
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('OrcaAgent watches workflow and warns not to resubmit when terminal create outcome is ambiguous', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        stdout: 'unreadable{{{',
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_pi_ambiguous_create',
+    sessionFile: null,
+    cwd: workspace,
+  });
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({ env: fake.env, home: temp.home, pollMs: 40 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const tool = pi.tools.get('OrcaAgent');
+
+    let thrown = null;
+    await assert.rejects(
+      () => tool.execute('call_ambig', { agent: 'antigravity', task: 'Read.' }, undefined, undefined, ctx),
+      (error) => {
+        thrown = error;
+        assert.match(error.message, /^COORDINATOR_START_FAILED:/);
+        assert.match(error.message, /may still be running/i);
+        assert.match(error.message, /must not be resubmitted/i);
+        return true;
+      },
+    );
+
+    const [wf] = store.listWorkflows();
+    assert.ok(wf);
+    assert.ok(thrown.message.includes(`${CLI} status ${wf.workflowId} --json`));
+    assert.equal(store.readSnapshot(wf.workflowId).status, 'starting');
+
+    store.writeResult(wf.workflowId, {
+      status: 'succeeded',
+      steps: { task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Late settle.', evidence: [] } },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(wf.workflowId, {
+      status: 'succeeded',
+      runId: 'run_late_ambig',
+      coordinatorTerminal: 'term_late_ambig',
+      lastSeq: 2,
+      steps: {
+        task: { status: 'accepted', attempt: 1, dispatchId: 'ctx_1', taskId: 't_1', reason: null },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 3000, 'late ambiguous result delivered');
+    assert.match(pi.messages[0].message.content, /Late settle\./);
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('OrcaAgent watches workflow on COORDINATOR_NOT_READY and delivers result when coordinator becomes ready late', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const gateFile = path.join(temp.home, 'release-run-create.flag');
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'create'],
+        spawnCommand: true,
+        env: { ORCA_TERMINAL_HANDLE: 'term_coord_late_ready' },
+        stdout: { ok: true, result: { terminal: { handle: 'term_coord_late_ready' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-create'],
+        waitForFile: gateFile,
+        waitForFileTimeoutMs: 15000,
+        stdout: { ok: true, result: { runId: 'run_late_ready' } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'run-current'],
+        stdout: { ok: true, result: { runId: 'run_late_ready' } },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'worker-start'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_late_ready',
+            taskId: 'task_late_ready',
+            runId: 'run_late_ready',
+            state: 'ready',
+            agent: 'antigravity',
+            mode: 'terminal',
+            terminal: 'term_worker_late_ready',
+            workspace: 'ws_1::ws',
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['orchestration', 'check'],
+        delayMs: 100,
+        stdout: {
+          ok: true,
+          result: {
+            messages: [
+              {
+                id: 'msg_late_ready',
+                type: 'worker_done',
+                subject: 'Done',
+                body: JSON.stringify({
+                  summary: 'Finished after late ready.',
+                  evidence: ['README.md:1'],
+                  checks: [],
+                  blockers: [],
+                }),
+                payload: {
+                  taskId: 'task_late_ready',
+                  dispatchId: 'ctx_late_ready',
+                  outcome: 'succeeded',
+                  filesModified: [],
+                },
+              },
+            ],
+          },
+        },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'close'],
+        stdout: { ok: true, result: {} },
+        exitCode: 0,
+      },
+    ],
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_submitter_late_ready' } },
+  );
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_pi_late_ready',
+    sessionFile: '/tmp/sess_pi_late_ready.jsonl',
+    cwd: workspace,
+  });
+  const store = createStore(temp.home);
+
+  try {
+    createOrcaWorkflowExtension({
+      env: fake.env,
+      home: temp.home,
+      pollMs: 40,
+      readyTimeoutMs: 350,
+    })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const tool = pi.tools.get('OrcaAgent');
+
+    let thrown = null;
+    await assert.rejects(
+      () => tool.execute('call_late', { agent: 'antigravity', task: 'Read late.' }, undefined, undefined, ctx),
+      (error) => {
+        thrown = error;
+        assert.match(error.message, /^COORDINATOR_NOT_READY:/);
+        assert.match(error.message, /may still be running/i);
+        assert.match(error.message, /must not be resubmitted/i);
+        return true;
+      },
+    );
+
+    const [wf] = store.listWorkflows();
+    assert.ok(wf);
+    assert.ok(thrown.message.includes(`${CLI} status ${wf.workflowId} --json`));
+    assert.equal(
+      fake.readCalls().some((call) => call.argv[0] === 'terminal' && call.argv[1] === 'close'),
+      false,
+    );
+
+    fs.writeFileSync(gateFile, 'go\n', 'utf8');
+
+    await waitFor(() => pi.messages.length === 1, 15000, 'late ready result delivered');
+    assert.equal(pi.messages[0].options.deliverAs, 'followUp');
+    assert.match(pi.messages[0].message.content, /Finished after late ready\./);
+    await waitFor(
+      () => store.readDeliveryReceipts(wf.workflowId).receipts.length === 2,
+      5000,
+      'late ready delivery receipts',
+    );
+    await waitFor(() => store.readOwnership(wf.workflowId) === null, 5000, 'late coordinator exited');
+  } finally {
+    try {
+      fs.writeFileSync(gateFile, 'go\n', 'utf8');
+    } catch {
+    }
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    for (const item of store.listWorkflows()) {
+      await stopAndWaitOwnership(store, item.workflowId);
+    }
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('reload-settled workflow notifies once for v1 and delivers CLI retry v2 once on message_end', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const ctx = createFakeCtx({
+    sessionId: 'sess_reload_cli_retry',
+    sessionFile: null,
+    cwd: temp.home,
+  });
+  const intervals = trackIntervals();
+
+  try {
+    const workflowId = seedSettledWorkflow(store, {
+      sessionId: 'sess_reload_cli_retry',
+      status: 'failed',
+    });
+
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 25 })(pi);
+    pi.handlers.get('session_start')({ reason: 'reload' }, ctx);
+    await waitFor(() => ctx.notices.length === 1, 2000, 'v1 retrieval notice');
+    assert.equal(ctx.statuses.length, 0);
+    assert.equal(pi.messages.length, 0);
+
+    settleWorkflow(store, workflowId, {
+      status: 'succeeded',
+      summary: 'Retried after reload.',
+      lastSeq: 2,
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'v2 queued after reload CLI retry');
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[0].message.content, /Retried after reload\./);
+    assert.equal(ctx.statuses.length, 0);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [[2, 'intent']],
+    );
+
+    pi.deliverNext(ctx);
+    const ticksAfterV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterV2 + 8);
+    assert.equal(pi.messages.length, 1);
+    assert.equal(ctx.notices.length, 1);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
+      [
+        [2, 'intent'],
+        [2, 'delivered'],
+      ],
+    );
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});

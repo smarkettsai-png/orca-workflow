@@ -19,6 +19,7 @@ import { buildAgentPlan } from './plan.js';
 import { openWorkflowScreen } from './screen.js';
 
 const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
+const DORMANT_CHECK_TICKS = 5;
 
 const ORCA_AGENT_PARAMETERS = {
   type: 'object',
@@ -80,9 +81,40 @@ function isIdleAndEmpty(ctx) {
   return ctx.isIdle() === true && ctx.hasPendingMessages() === false;
 }
 
+function formatDiagnosticLine(diagnostic) {
+  if (!diagnostic || typeof diagnostic !== 'object') {
+    return null;
+  }
+  const parts = [];
+  if (typeof diagnostic.code === 'string' && diagnostic.code.length > 0) {
+    parts.push(diagnostic.code);
+  }
+  if (typeof diagnostic.stepId === 'string' && diagnostic.stepId.length > 0) {
+    parts.push(`step ${diagnostic.stepId}`);
+  }
+  if (typeof diagnostic.field === 'string' && diagnostic.field.length > 0) {
+    parts.push(`field ${diagnostic.field}`);
+  }
+  const message = typeof diagnostic.message === 'string' ? diagnostic.message : '';
+  if (parts.length === 0 && message.length === 0) {
+    return null;
+  }
+  const prefix = parts.length > 0 ? `${parts.join(' ')}: ` : '';
+  return `- ${prefix}${message}`;
+}
+
 function formatToolError(error) {
   if (error && typeof error.code === 'string' && error.code.length > 0) {
-    return new Error(`${error.code}: ${error.message}`, { cause: error });
+    const lines = [`${error.code}: ${error.message}`];
+    if (Array.isArray(error.details?.diagnostics)) {
+      for (const diagnostic of error.details.diagnostics) {
+        const line = formatDiagnosticLine(diagnostic);
+        if (line !== null) {
+          lines.push(line);
+        }
+      }
+    }
+    return new Error(lines.join('\n'), { cause: error });
   }
   return error;
 }
@@ -91,6 +123,7 @@ export function createOrcaWorkflowExtension({
   env = process.env,
   home,
   pollMs = 1000,
+  readyTimeoutMs,
   orca = null,
   submitControlFn = submitControl,
   takeoverFn,
@@ -145,6 +178,12 @@ export function createOrcaWorkflowExtension({
       return true;
     }
 
+    function markDormant(entry, version) {
+      entry.dormant = true;
+      entry.dormantVersion = version;
+      entry.nextDormantCheckTick = tickSeq + DORMANT_CHECK_TICKS;
+    }
+
     function checkAwaitingDelivery(workflowId, entry, ctx) {
       const awaiting = entry.awaitingDelivery;
       if (awaiting === null) {
@@ -153,7 +192,7 @@ export function createOrcaWorkflowExtension({
       if (getDeliveryState(store, workflowId, awaiting.version) === 'already') {
         entry.awaitingDelivery = null;
         if (shouldDropWatch(workflowId, entry, awaiting.version)) {
-          watched.delete(workflowId);
+          markDormant(entry, awaiting.version);
         }
         return;
       }
@@ -166,13 +205,16 @@ export function createOrcaWorkflowExtension({
       }
       entry.awaitingDelivery = null;
       if (shouldDropWatch(workflowId, entry, awaiting.version)) {
-        watched.delete(workflowId);
+        markDormant(entry, awaiting.version);
       }
     }
 
     function watchWorkflow(workflowId, seenLive, { afterVersion = null, pendingRequestId = null } = {}) {
       const existing = watched.get(workflowId);
       if (existing) {
+        existing.dormant = false;
+        existing.dormantVersion = null;
+        existing.nextDormantCheckTick = 0;
         if (seenLive) {
           existing.seenLive = true;
           existing.lastSeq = null;
@@ -189,10 +231,14 @@ export function createOrcaWorkflowExtension({
       watched.set(workflowId, {
         seenLive,
         lastSeq: null,
+        hasStatus: false,
         notified: false,
         afterVersion,
         pendingRequestId,
         awaitingDelivery: null,
+        dormant: false,
+        dormantVersion: null,
+        nextDormantCheckTick: 0,
       });
     }
 
@@ -205,22 +251,41 @@ export function createOrcaWorkflowExtension({
 
       const sessionId = ctx.sessionManager.getSessionId();
       const sessionFile = ctx.sessionManager.getSessionFile() ?? null;
-      const submitted = await submitWorkflow({
-        planPath,
-        workspaceRoot: workspace ?? ctx.cwd,
-        env,
-        home: resolvedHome,
-        origin: {
-          host: 'pi',
-          sessionId,
-          sessionFile,
-        },
-      });
+      let submitted;
+      try {
+        submitted = await submitWorkflow({
+          planPath,
+          workspaceRoot: workspace ?? ctx.cwd,
+          env,
+          home: resolvedHome,
+          ...(readyTimeoutMs !== undefined ? { readyTimeoutMs } : {}),
+          origin: {
+            host: 'pi',
+            sessionId,
+            sessionFile,
+          },
+        });
+      } catch (error) {
+        const workflowId = error?.details?.workflowId;
+        const mayStillBeRunning =
+          typeof workflowId === 'string' &&
+          workflowId.length > 0 &&
+          (error.code === 'COORDINATOR_NOT_READY' || error.details?.startOutcome === 'unknown');
+        if (mayStillBeRunning) {
+          watchWorkflow(workflowId, true);
+          const wrapped = new Error(
+            `${error.message}\nThis workflow may still be running and must not be resubmitted. Check status: ${formatStatusCommand(workflowId)}`,
+            { cause: error },
+          );
+          wrapped.code = error.code;
+          wrapped.exitCode = error.exitCode;
+          wrapped.details = error.details;
+          throw wrapped;
+        }
+        throw error;
+      }
 
-      const isSettled =
-        SETTLED_STATUSES.has(submitted.status) &&
-        store.readLatestResult(submitted.workflowId) !== null;
-      watchWorkflow(submitted.workflowId, !isSettled);
+      watchWorkflow(submitted.workflowId, true);
 
       let stepCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
       try {
@@ -245,6 +310,34 @@ export function createOrcaWorkflowExtension({
 
       for (const [workflowId, entry] of [...watched.entries()]) {
         try {
+          if (entry.dormant) {
+            if (tickSeq < entry.nextDormantCheckTick) {
+              continue;
+            }
+            const dormantSnapshot = store.readSnapshot(workflowId);
+            if (dormantSnapshot === null) {
+              if (!matchesSession(store.readSource(workflowId), sessionId)) {
+                watched.delete(workflowId);
+                continue;
+              }
+              entry.nextDormantCheckTick = tickSeq + DORMANT_CHECK_TICKS;
+              continue;
+            }
+            const dormantResult = store.readLatestResult(workflowId);
+            const dormantSettled =
+              SETTLED_STATUSES.has(dormantSnapshot.status) && dormantResult !== null;
+            if (dormantSettled && dormantResult.version <= entry.dormantVersion) {
+              entry.nextDormantCheckTick = tickSeq + DORMANT_CHECK_TICKS;
+              continue;
+            }
+            entry.dormant = false;
+            entry.dormantVersion = null;
+            entry.nextDormantCheckTick = 0;
+            entry.seenLive = true;
+            entry.notified = false;
+            entry.lastSeq = dormantSettled ? dormantSnapshot.lastSeq : null;
+          }
+
           const source = store.readSource(workflowId);
           if (!matchesSession(source, sessionId)) {
             watched.delete(workflowId);
@@ -275,7 +368,7 @@ export function createOrcaWorkflowExtension({
                     entry.afterVersion = null;
                     entry.pendingRequestId = null;
                     if (entry.awaitingDelivery === null) {
-                      watched.delete(workflowId);
+                      markDormant(entry, latestResult.version);
                     }
                   }
                 } catch {
@@ -290,6 +383,7 @@ export function createOrcaWorkflowExtension({
             entry.seenLive = true;
             if (entry.lastSeq !== snapshot.lastSeq) {
               entry.lastSeq = snapshot.lastSeq;
+              entry.hasStatus = true;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
                 formatWorkflowStatusLine(workflowId, snapshot),
@@ -317,6 +411,7 @@ export function createOrcaWorkflowExtension({
             }
             if (entry.lastSeq !== snapshot.lastSeq) {
               entry.lastSeq = snapshot.lastSeq;
+              entry.hasStatus = true;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
                 formatWorkflowStatusLine(workflowId, snapshot),
@@ -339,9 +434,12 @@ export function createOrcaWorkflowExtension({
             });
             if (outcome === 'queued') {
               entry.notified = false;
-              ctx.ui.setStatus(statusKeyFor(workflowId), undefined);
+              if (entry.hasStatus) {
+                entry.hasStatus = false;
+                ctx.ui.setStatus(statusKeyFor(workflowId), undefined);
+              }
               if (getDeliveryState(store, workflowId, latestResult.version) === 'already') {
-                watched.delete(workflowId);
+                markDormant(entry, latestResult.version);
               } else {
                 entry.awaitingDelivery = {
                   version: latestResult.version,
@@ -355,8 +453,11 @@ export function createOrcaWorkflowExtension({
               entry.notified = true;
               ctx.ui.notify(settledNoticeFor(workflowId, snapshot.status), 'warning');
             }
-            ctx.ui.setStatus(statusKeyFor(workflowId), undefined);
-            watched.delete(workflowId);
+            if (entry.hasStatus) {
+              entry.hasStatus = false;
+              ctx.ui.setStatus(statusKeyFor(workflowId), undefined);
+            }
+            markDormant(entry, latestResult.version);
             continue;
           }
 
@@ -365,7 +466,7 @@ export function createOrcaWorkflowExtension({
             entry.notified = true;
             ctx.ui.notify(settledNoticeFor(workflowId, snapshot.status), 'info');
           }
-          watched.delete(workflowId);
+          markDormant(entry, latestResult.version);
         } catch {
           continue;
         }
@@ -515,7 +616,7 @@ export function createOrcaWorkflowExtension({
         if (entry?.awaitingDelivery?.version === parsed.version) {
           entry.awaitingDelivery = null;
           if (shouldDropWatch(parsed.workflowId, entry, parsed.version)) {
-            watched.delete(parsed.workflowId);
+            markDormant(entry, parsed.version);
           }
         }
       } catch {
