@@ -9,8 +9,11 @@ import {
   readSnapshotSafe,
   requireFlagValue,
   statusFromSnapshot,
+  TERMINAL_STATUSES,
 } from '../args.js';
 import { EXIT_INPUT_ERROR, EXIT_OK, okResponse, writeJson } from '../output.js';
+
+const SETTLED_STATUSES = new Set([...TERMINAL_STATUSES, 'unknown']);
 
 function parseResultArgs(args) {
   let workflowId = null;
@@ -84,8 +87,13 @@ export async function resultCommand(args, env = process.env) {
     );
   }
 
+  const snapRes = readSnapshotSafe(store, workflowId);
   const latest = store.readLatestResult(workflowId);
-  if (latest !== null) {
+  const status = snapRes.ok ? statusFromSnapshot(snapRes.snapshot) : null;
+  const shouldReturnLatest =
+    latest !== null && (!snapRes.ok || snapRes.snapshot === null || SETTLED_STATUSES.has(status));
+
+  if (shouldReturnLatest) {
     const refreshed = await withRefreshedWindows(latest, env);
     return writeJson(
       okResponse({
@@ -97,19 +105,20 @@ export async function resultCommand(args, env = process.env) {
     );
   }
 
-  const snapRes = readSnapshotSafe(store, workflowId);
   if (!snapRes.ok) {
     return failWithError(snapRes.code, snapRes.message, snapRes.exitCode, snapRes.data);
   }
 
-  return writeJson(
-    okResponse({
-      workflowId,
-      settled: false,
-      status: statusFromSnapshot(snapRes.snapshot),
-      result: null,
-      nextAction: formatStatusCommand(workflowId),
-    }),
-    EXIT_OK,
-  );
+  const data = {
+    workflowId,
+    settled: false,
+    status,
+    result: null,
+    nextAction: formatStatusCommand(workflowId),
+  };
+  if (latest !== null) {
+    data.previousVersion = latest.version;
+  }
+
+  return writeJson(okResponse(data), EXIT_OK);
 }

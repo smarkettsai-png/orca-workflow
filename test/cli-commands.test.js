@@ -420,6 +420,116 @@ test('result handles settled, unsettled, --version and bad versions', async () =
   }
 });
 
+test('result returns unsettled state with previousVersion while a retried workflow is running', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const before = snapshotRepo();
+  try {
+    seedWorkflow(store, 'wf-retry-running');
+    const v1 = store.writeResult('wf-retry-running', {
+      status: 'failed',
+      steps: {},
+      reasons: ['attempt 1 failed'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot('wf-retry-running', {
+      status: 'running',
+      runId: 'run-retry-2',
+      coordinatorTerminal: 'term-retry-2',
+      steps: {
+        'step-a': {
+          status: 'running',
+          attempt: 2,
+          dispatchId: 'ctx-2',
+          taskId: 'task-2',
+          reason: null,
+        },
+      },
+    });
+
+    const runningRes = await runCli(['result', 'wf-retry-running', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(runningRes.exitCode, 0);
+    assert.equal(runningRes.stderr, '');
+    assert.deepEqual(parseEnvelope(runningRes), {
+      schemaVersion: 1,
+      ok: true,
+      data: {
+        workflowId: 'wf-retry-running',
+        settled: false,
+        status: 'running',
+        result: null,
+        nextAction: CLI + ' status wf-retry-running --json',
+        previousVersion: 1,
+      },
+      error: null,
+    });
+
+    const versionRes = await runCli(['result', 'wf-retry-running', '--version', '1', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(versionRes.exitCode, 0);
+    assert.equal(versionRes.stderr, '');
+    assert.deepEqual(parseEnvelope(versionRes), {
+      schemaVersion: 1,
+      ok: true,
+      data: {
+        workflowId: 'wf-retry-running',
+        settled: true,
+        result: v1,
+      },
+      error: null,
+    });
+
+    const v2 = store.writeResult('wf-retry-running', {
+      status: 'succeeded',
+      steps: {},
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot('wf-retry-running', {
+      status: 'succeeded',
+      runId: 'run-retry-2',
+      coordinatorTerminal: 'term-retry-2',
+      steps: {
+        'step-a': {
+          status: 'succeeded',
+          attempt: 2,
+          dispatchId: 'ctx-2',
+          taskId: 'task-2',
+          reason: null,
+        },
+      },
+    });
+
+    const settledRes = await runCli(['result', 'wf-retry-running', '--json'], {
+      cwd: temp.home,
+      env: temp.env,
+    });
+    assert.equal(settledRes.exitCode, 0);
+    assert.equal(settledRes.stderr, '');
+    assert.deepEqual(parseEnvelope(settledRes), {
+      schemaVersion: 1,
+      ok: true,
+      data: {
+        workflowId: 'wf-retry-running',
+        settled: true,
+        result: v2,
+      },
+      error: null,
+    });
+
+    assert.deepEqual(snapshotRepo(), before);
+  } finally {
+    temp.cleanup();
+  }
+});
+
 test('stop requires --yes, rejects terminal workflows, and appends stop request otherwise', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
