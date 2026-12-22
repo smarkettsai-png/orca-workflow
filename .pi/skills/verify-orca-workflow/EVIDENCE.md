@@ -2,6 +2,15 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## agy 收尾等待與回報文字隔離 965f1bf0a6bd73ef88bc82bc049db5b967347932
+
+Windows 本機執行 `npm test`：491 項，490 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
+
+- 真實 Orca 取樣（工作流 `20261222t095601794z-0000-60eb537dd2ea`）：`ctx_73a36b53786f` 在 `worker_done` 後約 27 秒，`projection.stage.activity` 才由 `working` 變為 `done`，其餘釋放條件已先成立。
+- 60 秒共用等待上限與結果訊息的資料區塊只由 `npm test` 檢查，未納入模型；模型未修改。
+
+未以新版協調器在真實 Orca 上驗證等待後的自動釋放。
+
 ## 使用者可觸及問題的修復 822e0284e21d483095df2f5045f5f3a3ea9d77e5
 
 Windows 本機執行 `npm test`：482 項，481 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。

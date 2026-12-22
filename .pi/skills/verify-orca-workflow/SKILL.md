@@ -7,7 +7,7 @@ description: 以 TLA+ (TLC 2.19)、真實生產 JS 屬性檢查、隔離語意�
 
 本 Skill 提供 `orca-workflow` 的可重複、零外部相依形式驗證與實作驗證套件，涵蓋 **V01–V08 共 40 項相異性質**（計數：`5, 5, 6, 6, 6, 5, 4, 3`）、**8 個真實 TLA+ 模型** 與 **12 項可執行跨群組交錯檢查**。
 
-- **同步基準 commit**：`822e0284e21d483095df2f5045f5f3a3ea9d77e5`
+- **同步基準 commit**：`965f1bf0a6bd73ef88bc82bc049db5b967347932`
 - **Skill 位置**：`.pi/skills/verify-orca-workflow/`（專案層級 Pi Skill 探索路徑，不需修改使用者設定）
 - **相關文件與腳本**：
   - [coverage.md](coverage.md)：40 項性質、真實檔案／函式對應、8 個 TLA+ 模型與同步稽核清單
@@ -65,7 +65,7 @@ node .pi/skills/verify-orca-workflow/verify.mjs --proof
 
 ### 常見錯誤分流
 
-1. **`STALE_SYNC`**：被覆蓋的 `src/` 檔案相對 `822e0284e21d483095df2f5045f5f3a3ea9d77e5` 有已提交或未提交變更。請依下方「同步更新流程」先審查差異，再決定是否更新模型、驗證器與 `SYNC_COMMIT`。
+1. **`STALE_SYNC`**：被覆蓋的 `src/` 檔案相對 `965f1bf0a6bd73ef88bc82bc049db5b967347932` 有已提交或未提交變更。請依下方「同步更新流程」先審查差異，再決定是否更新模型、驗證器與 `SYNC_COMMIT`。
 2. **TLC 反例（如 `Recovery.cfg` exit `12`）**：
    - 先檢查 `violatedInvariant` 與 `shortestTrace`（例如 `S1:Initial -> ... -> S11:TakeoverReplay`）。
    - V07.2 已修復。接管時應重驗 `worker_done`，只重用相同訊息、run、step、attempt、task 與 dispatch 的成功 gate。必須只接受一次，不能再次執行 gate。
@@ -87,7 +87,7 @@ node .pi/skills/verify-orca-workflow/verify.mjs --proof
 
 ```powershell
 # 1. 檢查自同步基準以來的已提交與工作樹差異
-git diff --stat 822e0284e21d483095df2f5045f5f3a3ea9d77e5 -- src/accept/validate.js src/control/index.js src/coordinator/ src/gate/runner.js src/pi/delivery.js src/pi/extension.js src/plan/paths.js src/plan/validate.js src/scheduler/schedule.js src/store/
+git diff --stat 965f1bf0a6bd73ef88bc82bc049db5b967347932 -- src/accept/validate.js src/control/index.js src/coordinator/ src/gate/runner.js src/pi/delivery.js src/pi/extension.js src/plan/paths.js src/plan/validate.js src/scheduler/schedule.js src/store/
 # 2. 檢查未提交變更（含 staged / unstaged / untracked）
 git status --porcelain -- src/accept/validate.js src/control/index.js src/coordinator/ src/gate/runner.js src/pi/delivery.js src/pi/extension.js src/plan/paths.js src/plan/validate.js src/scheduler/schedule.js src/store/
 ```
