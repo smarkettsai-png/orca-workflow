@@ -20,7 +20,7 @@ vars == <<
   accepted, dispatchLog, dupDispatch, depViolation, capViolation
 >>
 
-StepStates == {"pending", "dispatching", "running", "waiting_human", "awaiting_acceptance", "accepted", "failed", "skipped", "cancelled"}
+StepStates == {"pending", "dispatching", "running", "waiting_human", "awaiting_acceptance", "accepted", "failed", "skipped", "cancelled", "unknown"}
 TerminalBlocking == {"failed", "skipped", "cancelled"}
 
 DepsOf(mode, s) ==
@@ -82,7 +82,12 @@ Init ==
   /\ depViolation = FALSE
   /\ capViolation = FALSE
 
+HasUnknown ==
+  \E s \in Steps : stepStatus[s] = "unknown"
+
+(* run.js main loop: an unknown step settles the workflow before dispatchReadySteps. *)
 Dispatch(s) ==
+  /\ ~HasUnknown
   /\ IsReady(s)
   /\ stepAttempt[s] < MaxAttempt
   /\ LET nextA == stepAttempt[s] + 1
@@ -110,7 +115,7 @@ WaitHuman(s, live) ==
 
 FinishRun(s, nextSt) ==
   /\ stepStatus[s] \in {"running", "waiting_human"}
-  /\ nextSt \in {"awaiting_acceptance", "accepted", "failed"}
+  /\ nextSt \in {"awaiting_acceptance", "accepted", "failed", "unknown"}
   /\ stepStatus' = [stepStatus EXCEPT ![s] = nextSt]
   /\ stepLive' = [stepLive EXCEPT ![s] = FALSE]
   /\ accepted' = IF nextSt = "accepted" THEN accepted \cup {s} ELSE accepted
@@ -143,7 +148,7 @@ RetryStep(s) ==
   /\ UNCHANGED <<dagMode, capacity, stepAttempt, dispatchLog, dupDispatch, depViolation, capViolation>>
 
 Done ==
-  /\ \A s \in Steps :
+  /\ HasUnknown \/ \A s \in Steps :
        \/ stepStatus[s] \in {"accepted", "skipped", "cancelled"}
        \/ (stepStatus[s] = "failed" /\ stepAttempt[s] = MaxAttempt)
        \/ (stepStatus[s] = "pending" /\ HasBlockingDep(dagMode, stepStatus, s))
@@ -154,7 +159,7 @@ Next ==
   \/ \E s \in Steps : Dispatch(s)
   \/ \E s \in Steps : StartRunning(s)
   \/ \E s \in Steps : \E live \in BOOLEAN : WaitHuman(s, live)
-  \/ \E s \in Steps : \E nextSt \in {"awaiting_acceptance", "accepted", "failed"} : FinishRun(s, nextSt)
+  \/ \E s \in Steps : \E nextSt \in {"awaiting_acceptance", "accepted", "failed", "unknown"} : FinishRun(s, nextSt)
   \/ \E s \in Steps : AcceptAwaiting(s)
   \/ \E s \in Steps : RejectAwaiting(s)
   \/ \E s \in Steps : SkipStep(s)
@@ -175,6 +180,9 @@ V02_2_CapacityRespected ==
 (* V02.3: Each (stepId, attempt) is dispatched at most once. *)
 V02_3_NoDuplicateDispatchPerAttempt ==
   ~dupDispatch
+
+NoDispatchWithUnknown ==
+  [][HasUnknown => dispatchLog' = dispatchLog]_vars
 
 (* V02.4: Blocked steps (direct or transitive) are never ready. *)
 V02_4_FailurePropagationRespectsDeps ==

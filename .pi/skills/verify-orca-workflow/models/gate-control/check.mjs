@@ -23,8 +23,8 @@ const MUTATIONS = [
     id: 'V05.1',
     file: 'coordinator/run.js',
     description: 'Skip failing Node gate rejection so gated step accepts without passing gate',
-    target: '            if (!gateResult.passed) {',
-    replacement: '            if (false && !gateResult.passed) {',
+    target: '\n            if (!gateRecord.passed) {',
+    replacement: '\n            if (false && !gateRecord.passed) {',
   },
   {
     id: 'V05.2',
@@ -37,8 +37,8 @@ const MUTATIONS = [
     id: 'V05.3',
     file: 'coordinator/run.js',
     description: 'Relax automatic gate repair cap from 1 to 2',
-    target: '      if (!isAgyGatedStep(step) || st.gateFixes >= 1 || !st.dispatchId) {',
-    replacement: '      if (!isAgyGatedStep(step) || st.gateFixes >= 2 || !st.dispatchId) {',
+    target: 'isAgyGatedStep(step) && st.gateFixes < 1 && st.dispatchId) {',
+    replacement: 'isAgyGatedStep(step) && st.gateFixes < 2 && st.dispatchId) {',
   },
   {
     id: 'V05.4',
@@ -326,7 +326,7 @@ function main() {
 
     const summary = {
       group: 'gate-control',
-      syncCommit: '0f033a89e3ff762e7c7c316336a5683c7dffbf67',
+      syncCommit: '5f8bd551b42c4e9e86c4348f4043755d62a11305',
       mode: PROOF_MODE ? 'proof' : 'baseline',
       versions: {
         node: process.version,
@@ -355,7 +355,7 @@ try {
 } catch (error) {
   const failure = {
     group: 'gate-control',
-    syncCommit: '0f033a89e3ff762e7c7c316336a5683c7dffbf67',
+    syncCommit: '5f8bd551b42c4e9e86c4348f4043755d62a11305',
     mode: PROOF_MODE ? 'proof' : 'baseline',
     properties: {},
     mutations: [],

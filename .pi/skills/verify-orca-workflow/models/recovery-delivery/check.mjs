@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = process.cwd();
-const SYNC_COMMIT = '0f033a89e3ff762e7c7c316336a5683c7dffbf67';
+const SYNC_COMMIT = '5f8bd551b42c4e9e86c4348f4043755d62a11305';
 const GROUP = 'recovery-delivery';
 const PROOF_MODE = process.argv.includes('--proof');
 const EXPECTED_PROPERTIES = [
@@ -1081,6 +1081,7 @@ async function verifyV08_2(mod, scratchDir) {
 
   const sent = [];
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'queued', 'initial v1 delivery');
+  assertPropEqual('V08.2', mod.getDeliveryState(store, workflowId, 1), 'unconfirmed', 'queued v1 must not count as delivered');
   assertPropEqual('V08.2', mod.confirmDelivery({ store, workflowId, version: 1, sessionId }), 'delivered', 'v1 confirmed on message_end');
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'already', 'second v1 call must return already');
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sent.push(m) }), 'already', 'third v1 call must return already');
@@ -1115,7 +1116,7 @@ async function verifyV08_2(mod, scratchDir) {
   assertPropEqual('V08.2', mod.deliverResult({ store, workflowId, sessionId, send: (m) => sentV2.push(m) }), 'already', 'v2 second call must return already');
   assertPropEqual('V08.2', sentV2.length, 1, 'confirmed v2 must never be redelivered');
 
-  return { passed: true, checks: 11 };
+  return { passed: true, checks: 12 };
 }
 
 async function verifyV08_3(mod, scratchDir) {

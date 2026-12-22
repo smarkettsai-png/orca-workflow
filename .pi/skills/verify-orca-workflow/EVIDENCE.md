@@ -2,6 +2,18 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 接手、延後修復與 Pi 送達確認 5f8bd551b42c4e9e86c4348f4043755d62a11305
+
+Windows 本機執行 `npm test`：435 項，434 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
+
+- `SchedulerDag` 新增 `unknown` 步驟與 `NoDispatchWithUnknown`。
+- `GateLifecycle` 新增停止後不修復、延後修復時接手、結果不明保留寫鎖，以及 `NoRepairAfterStop`、`UnknownKeepsLock`。
+- `Delivery` 將送出與確認分開，新增佇列遭清空、排隊時離開 Pi、逾時後才確認，以及 `DroppedResultIsAnnounced`。
+- 分別移除停止、unknown 與丟棄提示的保護後，`NoRepairAfterStop`、`NoDispatchWithUnknown`、`DroppedResultIsAnnounced` 均產生反例。
+- 假 Orca 的修復回應改為 `follow_up`，假 Pi 改由 `message_end` 確認送達。
+
+未執行真實 Pi 按 Esc 與真實 Orca 接手。
+
 ## Gate 重試與修復後關窗 0f033a89e3ff762e7c7c316336a5683c7dffbf67
 
 Windows 工作區執行 `npm test` 通過 390/390。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` 耗時 167.3 秒，exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。V05.4 增加 1 個重試變異，V04.6 增加 3 個所有權轉移變異，總表按性質 ID 去重。

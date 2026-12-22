@@ -1,6 +1,6 @@
 # verify-orca-workflow 涵蓋報告（V01–V08）
 
-- **同步基準 commit**：`0f033a89e3ff762e7c7c316336a5683c7dffbf67`
+- **同步基準 commit**：`5f8bd551b42c4e9e86c4348f4043755d62a11305`
 - **性質總數**：**40 項相異性質**（`V01: 5`, `V02: 5`, `V03: 6`, `V04: 6`, `V05: 6`, `V06: 5`, `V07: 4`, `V08: 3`）
 - **TLA+ 模型總數** 8 個，Recovery 使用完整設定。
 - **子驗證目錄**：
@@ -35,13 +35,13 @@
 | Suite | 模型檔 | 設定檔 | 關鍵常數 / 邊界 | 涵蓋不變量／活性 | 死結檢查 |
 | --- | --- | --- | --- | --- | --- |
 | `lifecycle-scheduler` | `LifecycleControl.tla` | `LifecycleControl.cfg` | `Owners={o1,o2}`, `Steps={s1,s2}`, `MaxAttempt=2`, `MaxGen=3`, `MaxVersion=2` | `TypeOK`, `V01_1`–`V01_5` | 啟用 |
-| `lifecycle-scheduler` | `SchedulerDag.tla` | `SchedulerDag.cfg` | `Steps={"s1","s2","s3"}`, `MaxParallel=2`, `MaxAttempt=2` | `TypeOK`, `V02_1`–`V02_5` | 啟用 |
+| `lifecycle-scheduler` | `SchedulerDag.tla` | `SchedulerDag.cfg` | `Steps={"s1","s2","s3"}`, `MaxParallel=2`, `MaxAttempt=2` | `TypeOK`, `V02_1`–`V02_5`, `NoDispatchWithUnknown` | 啟用 |
 | `lock-worker` | `V03WriteLock.tla` | `V03WriteLock.cfg` | 2 workflows, 3 owners, 3 workers, 2 attempts, 3 paths | `TypeOK`, `V03_1`–`V03_5`, `V03_6`（`WF_vars`） | `CHECK_DEADLOCK TRUE` |
 | `lock-worker` | `V04WindowLifecycle.tla` | `V04WindowLifecycle.cfg` | 2 workflows, 3 workers, 2 attempts, 3 ownership, 3 retained, 5 release modes | `TypeOK`, `V04_1`–`V04_5`, `V04_6`（`WF_vars`） | `CHECK_DEADLOCK TRUE` |
-| `gate-control` | `GateLifecycle.tla` | `GateLifecycle.cfg` | `MaxAttempts=2`, `MaxRepairs=2`, `MaxRetries=1`, `MaxTakeovers=1` | `TypeOK`, `V05_1`–`V05_6`, `NoReleaseDuringRepair` | 啟用 |
+| `gate-control` | `GateLifecycle.tla` | `GateLifecycle.cfg` | `MaxAttempts=2`, `MaxRepairs=2`, `MaxRetries=1`, `MaxTakeovers=1` | `TypeOK`, `V05_1`–`V05_6`, `NoReleaseDuringRepair`, `UnknownKeepsLock`, `NoRepairAfterStop` | 啟用 |
 | `gate-control` | `ControlRace.tla` | `ControlRace.cfg` | `Slots={1,2}`, `ReqIds={"r1","r2"}`, 5 種競態情境 | `TypeOK`, `V06_1`–`V06_5` | 啟用 |
 | `recovery-delivery` | `Recovery.tla` | `Recovery.cfg` | `Owners={"o1","o2"}`, `Versions={1,2}`, `MaxCrashes=2` | `TypeOK`, `V07_1`–`V07_4` | `CHECK_DEADLOCK TRUE` |
-| `recovery-delivery` | `Delivery.tla` | `Delivery.cfg` | `Versions={1,2}`, `MaxCrashes=2` | `TypeOK`, `V08_1`–`V08_3` | `CHECK_DEADLOCK TRUE` |
+| `recovery-delivery` | `Delivery.tla` | `Delivery.cfg` | `Versions={1,2}`, `MaxCrashes=2` | `TypeOK`, `V08_1`–`V08_3`, `DroppedResultIsAnnounced` | `CHECK_DEADLOCK TRUE` |
 
 ## 3. 全部 40 項性質與真實程式碼映射
 
@@ -141,7 +141,7 @@
 ## 5. 已知限制與未涵蓋邊界
 
 - TLA+ 模型採有限狀態上界，未模擬 OS 崩潰斷電、`fsync` 重排、符號連結競態、Windows PID 重用或真實 Orca runtime。
-- `src/coordinator/run.js:315`（`dispatchGateFix`）未先寫入 `dispatch_intent` 即派工修正；未納入 `Recovery.tla`。
+- `dispatchGateFix` 派工前會寫入 `gate_fix_intent`，接手時據此判定結果不明；此路徑由 `test/coordinator-gate.test.js` 與 `test/coordinator-w5-a1-regressions.test.js` 檢查，未納入 `Recovery.tla`。
 - `src/coordinator/run.js:1275`（`handleReply`）外部 `orca.reply` 發生於寫入 `question_replied` 之前，其間當機無法由本地日誌反推。
 - `src/pi/delivery.js` 假設同一 `sessionId` 不會由兩個獨立行程並發呼叫 `deliverResult`（缺乏跨行程檔案鎖）。
 - P0 修復前的紀錄與修復後驗收分列於 [EVIDENCE.md](./EVIDENCE.md)。

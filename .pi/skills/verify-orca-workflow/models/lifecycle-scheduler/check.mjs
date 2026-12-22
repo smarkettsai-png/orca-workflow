@@ -12,7 +12,7 @@ const REPO_ROOT = process.cwd();
 const DEFAULT_SRC_ROOT = path.join(REPO_ROOT, 'src');
 const PROOF_MODE = process.argv.includes('--proof');
 const GROUP = 'lifecycle-scheduler';
-const SYNC_COMMIT = '0f033a89e3ff762e7c7c316336a5683c7dffbf67';
+const SYNC_COMMIT = '5f8bd551b42c4e9e86c4348f4043755d62a11305';
 const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
 class PropertyError extends Error {
@@ -1265,8 +1265,8 @@ const MUTATIONS = [
     file: 'coordinator/run.js',
     expectedCode: 'ASSERTION_V01_2',
     description: 'Dispatch as unpaused despite a persisted pause, bypassing both loop and batch guards',
-    target: "      if (!paused) {\n        const dispatchResult = await dispatchReadySteps();",
-    replacement: "      {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
+    target: "      if (!paused && evaluation.settleStatus !== 'unknown') {\n        const dispatchResult = await dispatchReadySteps();",
+    replacement: "      if (evaluation.settleStatus !== 'unknown') {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
   },
   {
     propertyId: 'V01.3',

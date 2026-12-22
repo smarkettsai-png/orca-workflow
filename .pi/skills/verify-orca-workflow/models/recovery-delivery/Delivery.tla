@@ -33,7 +33,7 @@ vars == <<
 >>
 
 WfStatuses == {"running", "stopping", "settled_ok", "settled_fail", "settled_cancelled"}
-SendOutcomes == {"none", "ok", "threw_before", "threw_after", "crashed_before", "crashed_after"}
+SendOutcomes == {"none", "ok", "dropped", "threw_before", "threw_after", "crashed_before", "crashed_after"}
 
 IsSettledStatus(s) == s \in {"settled_ok", "settled_fail", "settled_cancelled"}
 
@@ -292,17 +292,62 @@ DeliverCrashAfterSend ==
             afterVersion, extSeenLive,
             deliveryIntent, deliveryConfirmed, deliveryTailCorrupt >>
 
+\* sendMessage only queues ("ok"). message_end confirms, even after the wait for it ended.
 DeliverConfirmReceipt ==
     \E v \in Versions :
-        /\ deliveryInFlight = v
         /\ sendOutcome[v] = "ok"
+        /\ ~deliveryConfirmed[v]
+        /\ ~deliveryTailCorrupt[v]
         /\ deliveryConfirmed' = [deliveryConfirmed EXCEPT ![v] = TRUE]
-        /\ deliveryInFlight' = 0
+        /\ deliveryInFlight' = IF deliveryInFlight = v THEN 0 ELSE deliveryInFlight
         /\ extWatching' = IF v = curVer THEN FALSE ELSE extWatching
         /\ UNCHANGED <<
             curVer, wfStatus, resultWritten, resultStatus, settledEvent, coordCrashed, stopRequested,
             afterVersion, extSeenLive, extNotified,
             deliveryIntent, deliveryTailCorrupt, sendCount, sendOutcome, crashes >>
+
+\* Esc empties the queue: agent_settled finds Pi idle and shows the retrieval notice
+DeliverQueueDropped ==
+    \E v \in Versions :
+        /\ deliveryInFlight = v
+        /\ sendOutcome[v] = "ok"
+        /\ sendOutcome' = [sendOutcome EXCEPT ![v] = "dropped"]
+        /\ deliveryInFlight' = 0
+        /\ extNotified' = [extNotified EXCEPT ![v] = TRUE]
+        /\ extWatching' = IF v = curVer THEN FALSE ELSE extWatching
+        /\ UNCHANGED <<
+            curVer, wfStatus, resultWritten, resultStatus, settledEvent, coordCrashed, stopRequested,
+            afterVersion, extSeenLive,
+            deliveryIntent, deliveryConfirmed, deliveryTailCorrupt, sendCount, crashes >>
+
+\* Pi exits while the message is queued: the next session_start reads intent only
+DeliverQuitWhileQueued ==
+    \E v \in Versions :
+        /\ deliveryInFlight = v
+        /\ sendOutcome[v] = "ok"
+        /\ crashes < MaxCrashes
+        /\ sendOutcome' = [sendOutcome EXCEPT ![v] = "dropped"]
+        /\ deliveryInFlight' = 0
+        /\ extSeenLive' = FALSE
+        /\ extWatching' = TRUE
+        /\ crashes' = crashes + 1
+        /\ UNCHANGED <<
+            curVer, wfStatus, resultWritten, resultStatus, settledEvent, coordCrashed, stopRequested,
+            afterVersion, extNotified,
+            deliveryIntent, deliveryConfirmed, deliveryTailCorrupt, sendCount >>
+
+\* Idle tick before message_end warns, or a newer version supersedes the wait; the message stays queued
+DeliverStopWaiting ==
+    \E v \in Versions :
+        /\ deliveryInFlight = v
+        /\ sendOutcome[v] = "ok"
+        /\ deliveryInFlight' = 0
+        /\ extNotified' = [extNotified EXCEPT ![v] = (@ \/ v = curVer)]
+        /\ extWatching' = IF v = curVer THEN FALSE ELSE extWatching
+        /\ UNCHANGED <<
+            curVer, wfStatus, resultWritten, resultStatus, settledEvent, coordCrashed, stopRequested,
+            afterVersion, extSeenLive,
+            deliveryIntent, deliveryConfirmed, deliveryTailCorrupt, sendCount, sendOutcome, crashes >>
 
 DeliverTruncateDeliveredReceipt ==
     \E v \in Versions :
@@ -321,14 +366,16 @@ DeliverTruncateDeliveredReceipt ==
 
 \* Re-invocation of deliverResult after already confirmed or unconfirmed is a no-op
 DeliverCheckSkip ==
+    /\ extSeenLive
     /\ IsSettledStatus(wfStatus)
     /\ resultWritten[curVer]
     /\ deliveryInFlight = 0
     /\ (deliveryConfirmed[curVer] \/ deliveryIntent[curVer])
     /\ extWatching' = FALSE
+    /\ extNotified' = [extNotified EXCEPT ![curVer] = (@ \/ ~deliveryConfirmed[curVer])]
     /\ UNCHANGED <<
         curVer, wfStatus, resultWritten, resultStatus, settledEvent, coordCrashed, stopRequested,
-        afterVersion, extSeenLive, extNotified,
+        afterVersion, extSeenLive,
         deliveryIntent, deliveryConfirmed, deliveryTailCorrupt, deliveryInFlight,
         sendCount, sendOutcome, crashes >>
 
@@ -358,6 +405,9 @@ Next ==
     \/ DeliverCrashBeforeSend
     \/ DeliverCrashAfterSend
     \/ DeliverConfirmReceipt
+    \/ DeliverQueueDropped
+    \/ DeliverQuitWhileQueued
+    \/ DeliverStopWaiting
     \/ DeliverTruncateDeliveredReceipt
     \/ DeliverCheckSkip
     \/ DoneStutter
@@ -379,5 +429,8 @@ V08_3_InterruptedNeverFalselyConfirmed ==
     \A v \in Versions :
         deliveryConfirmed[v] =>
             (sendOutcome[v] = "ok" /\ sendCount[v] = 1 /\ ~deliveryTailCorrupt[v])
+
+DroppedResultIsAnnounced ==
+    sendOutcome[curVer] = "dropped" => (extNotified[curVer] \/ extWatching)
 
 =============================================================================

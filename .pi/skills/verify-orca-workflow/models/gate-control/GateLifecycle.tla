@@ -288,7 +288,8 @@ CommitGatePass ==
 HandleGateFailStartRepair ==
     /\ wfStatus = "running"
     /\ stepStatus = "running"
-    /\ gatePhase \in {"failed", "timed_out"}
+    /\ gatePhase = "failed"
+    /\ ~stopRequested
     /\ gateFixes < 1
     /\ gateFixes < MaxRepairs
     /\ attempt < MaxAttempts
@@ -317,7 +318,8 @@ HandleGateFailStartRepair ==
 HandleGateFailFixFailed ==
     /\ wfStatus = "running"
     /\ stepStatus = "running"
-    /\ gatePhase \in {"failed", "timed_out"}
+    /\ gatePhase = "failed"
+    /\ ~stopRequested
     /\ gateFixes < 1
     /\ stepStatus' = "failed"
     /\ gatePhase' = "idle"
@@ -338,7 +340,7 @@ HandleGateFailExhausted ==
     /\ wfStatus = "running"
     /\ stepStatus = "running"
     /\ gatePhase \in {"failed", "timed_out"}
-    /\ (gateFixes >= 1 \/ attempt >= MaxAttempts)
+    /\ (gateFixes >= 1 \/ attempt >= MaxAttempts \/ gatePhase = "timed_out")
     /\ stepStatus' = "failed"
     /\ gatePhase' = "idle"
     /\ releasePending' = TRUE
@@ -351,6 +353,33 @@ HandleGateFailExhausted ==
         stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount,
         retried, takeoverCount,
         dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
+        >>
+
+\* Uncertain repair dispatch or unconfirmed gate termination -> settleUnknownGate keeps the write lock
+HandleGateOutcomeUnknown ==
+    /\ wfStatus = "running"
+    /\ stepStatus = "running"
+    /\ (gatePhase = "timed_out" \/ (gatePhase = "failed" /\ gateFixes < 1 /\ ~stopRequested))
+    /\ stepStatus' = "unknown"
+    /\ wfStatus' = "unknown"
+    /\ gatePhase' = "idle"
+    /\ UNCHANGED <<
+        hostSupported, attempt, currentDispatch, oldDispatches, lockHeld, window, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven, stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount, retried, takeoverCount, repairDispatched, dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
+        >>
+
+\* Coordinator dies while a repair is deferred: takeover finds gate_failed without gate_fix_intent -> failed, retryable
+TakeoverDeferredRepair ==
+    /\ wfStatus = "running"
+    /\ stepStatus = "running"
+    /\ gatePhase = "failed"
+    /\ gateFixes < 1
+    /\ takeoverCount < MaxTakeovers
+    /\ takeoverCount' = takeoverCount + 1
+    /\ stepStatus' = "failed"
+    /\ gatePhase' = "idle"
+    /\ releasePending' = TRUE
+    /\ UNCHANGED <<
+        hostSupported, wfStatus, attempt, currentDispatch, oldDispatches, lockHeld, window, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt, lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate, acceptedFromAttempt, acceptedGatePassed, workerEndedProven, stopRequested, stopHandled, stopProvenFlag, retryRequested, retryCount, retried, repairDispatched, dispatchOutcome, completedDispatches, failedDispatches, retryMode, retryOfDispatch
         >>
 
 \* src/coordinator/run.js: tryReleaseFailedStepWriteLock (after gate failure exhausted, never during repair!)
@@ -430,10 +459,11 @@ HandleStopActive ==
     /\ wfStatus = "running"
     /\ stopRequested
     /\ ~stopHandled
-    /\ gatePhase = "idle"
+    /\ (gatePhase = "idle" \/ (gatePhase = "failed" /\ gateFixes < 1))
     /\ stepStatus \in {"dispatching", "running"}
     /\ stopHandled' = TRUE
-    /\ IF window = "retained"
+    /\ gatePhase' = "idle"
+    /\ IF window = "retained" /\ dispatchOutcome # "succeeded"
        THEN /\ stopProvenFlag' = FALSE
             /\ wfStatus' = "unknown"
             /\ UNCHANGED <<stepStatus, lockHeld, window>>
@@ -447,7 +477,7 @@ HandleStopActive ==
                /\ UNCHANGED <<stepStatus, lockHeld, window>>
     /\ UNCHANGED <<
         hostSupported, attempt, currentDispatch, oldDispatches,
-        gatePhase, gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
+        gateEvalAttempt, gatePassedForAttempt, lastGateAttempt,
         lastGatePassed, gateTimedOut, gateFixes, repairCount, workerClaimedGate,
         acceptedFromAttempt, acceptedGatePassed, releasePending, workerEndedProven,
         stopRequested, retryRequested, retryCount, retried, takeoverCount,
@@ -582,6 +612,8 @@ Next ==
     \/ HandleGateFailStartRepair
     \/ HandleGateFailFixFailed
     \/ HandleGateFailExhausted
+    \/ HandleGateOutcomeUnknown
+    \/ TakeoverDeferredRepair
     \/ ReleaseFailedWorkerOk
     \/ ReleaseFailedWorkerBlocked
     \/ RequestStop
@@ -648,5 +680,11 @@ V05_6_NoFalseSuccessOnTimeoutStopRepair ==
 
 NoReleaseDuringRepair ==
     (repairDispatched /\ stepStatus = "running") => window # "released"
+
+UnknownKeepsLock ==
+    (wfStatus = "unknown" /\ stepStatus \in {"dispatching", "running", "unknown"}) => lockHeld
+
+NoRepairAfterStop ==
+    [][stopRequested => repairCount' = repairCount]_vars
 
 ====

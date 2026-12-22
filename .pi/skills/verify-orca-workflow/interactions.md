@@ -1,6 +1,6 @@
 # verify-orca-workflow 互動矩陣與跨群組交錯（28 對 + 12 項實測 + 高階競態）
 
-- **同步基準 commit**：`0f033a89e3ff762e7c7c316336a5683c7dffbf67`
+- **同步基準 commit**：`5f8bd551b42c4e9e86c4348f4043755d62a11305`
 - **群組範圍**：`V01`–`V08`（共 `C(8,2) = 28` 對無序群組組合，全部映射至證據、非互動說明或明確缺口）
 - **可執行跨群組驗證器**：[interactions.mjs](interactions.mjs)（涵蓋全部 12 項指定交錯，直接對真實 `src/` 模組執行）
 
@@ -38,7 +38,7 @@
 | 9 | `V02×V04` | 非互動／間接耦合 | 排程器只看 `status`/`accepted`/容量，不直接操作保留視窗；間接透過 V03 鎖回收銜接 | 無直接共享狀態；間接由 `ready-lock-loss` + `retained-next-writer` 銜接 |
 | 10 | `V02×V05` | 互動已測 | 門禁失敗阻止下游依賴（維持非 `accepted`）；retry 重置 `accepted[stepId]` 與遞增 `attempt` | `stale-message-retry`、`models/lifecycle-scheduler/check.mjs`（V02.5）、`GateLifecycle.tla` |
 | 11 | `V02×V06` | 互動已測 | `skip`/`retry` 與下游阻塞集合、舊 `attempt` 訊息隔離 | `stale-message-retry`、`models/lifecycle-scheduler/check.mjs`（V02.3, V02.5） |
-| 12 | `V02×V07` | 互動已測（有缺口） | `dispatch_intent` 與接管重播不重複派工；**缺口**：`dispatchGateFix` 無前置 `dispatch_intent` | `models/recovery-delivery/check.mjs`（V07.3）；`Recovery.tla`；缺口：`src/coordinator/run.js:315` |
+| 12 | `V02×V07` | 互動已測（有缺口） | `dispatch_intent` 與接管重播不重複派工；**缺口**：`dispatchGateFix` 的接手路徑未納入 `Recovery.tla` | `models/recovery-delivery/check.mjs`（V07.3）；`Recovery.tla`；缺口：`src/coordinator/run.js:315` |
 | 13 | `V02×V08` | 非互動／結構隔離 | 通知層僅讀取最終 `snapshot.status` 與 `result-N.json`，不參與 DAG 排程 | 正交模組邊界（`src/scheduler/schedule.js` vs `src/pi/delivery.js`） |
 | 14 | `V03×V04` | 互動已測 + 已知發現 | 保留視窗釋放成功前不得解鎖；`window_kept_open` 阻止回收 | `retained-next-writer`；`V03WriteLock.tla` + `V04WindowLifecycle.tla`；基線發現 `FINDING-V04.4-FOLLOWUP-KEPT-OPEN` |
 | 15 | `V03×V05` | 互動已測（部分） | Gated write 步驟在門禁修復期間持續持有寫鎖，僅於通過或失敗且釋放後解鎖 | `release-repair`；**缺口**：Windows `taskkill` unref（`FINDING-06`）可能導致慢退出門禁子行程短暫與修復 worker 重疊 |
@@ -50,7 +50,7 @@
 | 21 | `V04×V07` | 部分覆蓋／明確缺口 | `reclaimStoppedWriter` 讀取 `holderEvents` 若 `tailCorrupt` 則保守拒絕釋放保留視窗；**缺口**：未以獨立 TLA+ 模型窮舉 `quarantineEventsTail` 與 `worker_released` 雙階段崩潰交錯 | 靜態確認 `src/coordinator/run.js:560`（`allowReleaseRetained = !tailCorrupt && ...`）；缺口：無獨立雙崩潰實測 |
 | 22 | `V04×V08` | 非互動／結構隔離 | 視窗釋放與否不直接阻擋通知投遞（通知僅依賴最終 `snapshot.status` 與 `result-N.json`） | 正交模組邊界（`src/coordinator/window.js` vs `src/pi/delivery.js`） |
 | 23 | `V05×V06` | 互動已測 + 已知發現 | 門禁失敗與手動 retry / 舊訊息隔離 / `accept` 繞過檢查 | `stale-message-retry`、`gate-failure-manual-retry`、`models/gate-control/check.mjs`；基線發現 `FINDING-02`（copilot review+gate）、`FINDING-04`（retry 未清 `st.gate`） |
-| 24 | `V05×V07` | 互動已測 | 通過 gate 後當機接管。另有 `dispatchGateFix` 無前置 `dispatch_intent` 的缺口 | `gate-pass-crash-before-accepted` |
+| 24 | `V05×V07` | 互動已測 | 通過 gate 後當機接管。`dispatchGateFix` 的接手路徑未納入 `Recovery.tla` | `gate-pass-crash-before-accepted` |
 | 25 | `V05×V08` | 非互動／間接耦合 | 門禁結果先寫入 `step_failed`/`step_accepted` 再透過 `settle()` 寫 `result-N.json`，通知僅在定案後觸發 | 間接由 `gate-failure-manual-retry`（version 遞增）+ `settlement-recovery-delivery` 涵蓋 |
 | 26 | `V06×V07` | 互動已測（有缺口） | 控制效果已寫入事件但收據未寫入即當機，接管補寫收據不重施；**缺口**：`handleReply` 外部 `orca.reply` 與本地事件寫入間無法復原 | `control-effect-crash-before-receipt`；`Recovery.tla`；缺口：`src/coordinator/run.js:1275` |
 | 27 | `V06×V08` | 非互動／間接耦合 | `retry` / `accept` / `reject` 透過 `settle()` 與 `afterVersion` 影響後續通知（新版本 `v2` 才重送） | `models/recovery-delivery/check.mjs`（V08.2 retry `v1 -> v2`）；`Delivery.tla` |
