@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { submitControl } from '../src/control/index.js';
 import { runCoordinator, submitWorkflow } from '../src/coordinator/index.js';
 import { validatePlan } from '../src/plan/index.js';
-import { createStore, newWorkflowId } from '../src/store/index.js';
+import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
@@ -53,9 +54,11 @@ async function waitForSettled(store, workflowId, timeoutMs = 10000) {
 function makePlan(overrides = {}) {
   return {
     version: 1,
+    title: 'Read README',
     steps: [
       {
         id: 'scan',
+        title: 'Summarize README',
         agent: 'antigravity',
         task: 'Read README and summarize.',
         access: 'read',
@@ -187,6 +190,11 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
         exitCode: 0,
       },
       {
+        match: ['terminal', 'rename'],
+        stdout: { ok: true, result: { renamed: true } },
+        exitCode: 0,
+      },
+      {
         match: ['orchestration', 'check'],
         delayMs: 300,
         stdout: { ok: true, result: { messages: [doneMessage()] } },
@@ -252,16 +260,22 @@ test('happy path submits, spawns coordinator, verifies call order, and settles s
       'orchestration run-create',
       'orchestration run-current',
       'orchestration worker-start',
+      'terminal rename',
       'orchestration check',
       'terminal close',
     ]);
-    assert.equal(getArgValue(calls[6], '--terminal'), 'term_coord_1');
+    assert.equal(getArgValue(calls[1], '--title'), 'Read README');
+    assert.equal(getArgValue(calls[7], '--terminal'), 'term_coord_1');
 
     const startArgv = calls[4];
-    const checkArgv = calls[5];
+    const renameArgv = calls[5];
+    const checkArgv = calls[6];
     assert.equal(getArgValue(startArgv, '--run'), 'run_coord_1');
     assert.equal(getArgValue(startArgv, '--worktree'), 'current');
+    assert.equal(getArgValue(startArgv, '--task-title'), 'Summarize README');
     assert.equal(startArgv.includes('--name'), false);
+    assert.equal(getArgValue(renameArgv, '--terminal'), 'term_worker_1');
+    assert.equal(getArgValue(renameArgv, '--title'), 'Summarize README');
     const specFile = getArgValue(startArgv, '--spec-file');
     assert.ok(specFile && fs.existsSync(specFile));
     assert.match(fs.readFileSync(specFile, 'utf8'), /Read README and summarize\./);
@@ -1009,6 +1023,360 @@ test('question message marks workflow waiting and step waiting_human before fina
     assert.match(capturedStdout, /Open the worker tab/);
   } finally {
     process.stdout.write = origWrite;
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('worker terminal rename runs after dispatched event and failure does not fail step', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const eventsPath = path.join(temp.home, 'workflows', workflowId, 'events.jsonl');
+  const observedPath = path.join(temp.home, 'rename-observed.json');
+  const logPath = path.join(temp.home, 'calls.jsonl');
+  const script = `
+const fs = require('node:fs');
+const args = process.argv.slice(1);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n', 'utf8');
+const key = args.slice(0, 2).join(' ');
+if (key === 'orchestration run-create' || key === 'orchestration run-current') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { runId: 'run_rename_1' } }));
+} else if (key === 'orchestration worker-start') {
+  process.stdout.write(JSON.stringify(${JSON.stringify(workerStartFixture({ runId: 'run_rename_1', dispatchId: 'ctx_rename_1', taskId: 'task_rename_1', terminal: 'term_rename_1' }))}));
+} else if (key === 'terminal rename') {
+  const eventsText = fs.readFileSync(${JSON.stringify(eventsPath)}, 'utf8');
+  const eventTypes = eventsText.trim().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line).type);
+  fs.writeFileSync(${JSON.stringify(observedPath)}, JSON.stringify({ args, hasDispatched: eventTypes.includes('dispatched') }), 'utf8');
+  process.stderr.write('rename failed');
+  process.exit(1);
+} else if (key === 'orchestration check') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { messages: [${JSON.stringify(doneMessage({ dispatchId: 'ctx_rename_1', taskId: 'task_rename_1' }))}] } }));
+} else {
+  process.exit(64);
+}
+`;
+  const env = {
+    ...temp.env,
+    ORCA_TERMINAL_HANDLE: 'term_coord_rename',
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, '-e', script]),
+  };
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env });
+    assert.equal(out.status, 'succeeded');
+    assert.equal(store.readSnapshot(workflowId).steps.scan.status, 'accepted');
+
+    const observed = JSON.parse(fs.readFileSync(observedPath, 'utf8'));
+    assert.equal(observed.hasDispatched, true);
+    assert.equal(getArgValue(observed.args, '--terminal'), 'term_rename_1');
+    assert.equal(getArgValue(observed.args, '--title'), 'Summarize README');
+
+    const calls = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(calls.filter((argv) => argv[1] === 'worker-start').length, 1);
+    assert.equal(calls.filter((argv) => argv[0] === 'terminal' && argv[1] === 'rename').length, 1);
+  } finally {
+    temp.cleanup();
+  }
+});
+
+function initWriteWorkflow(home, workspace, { stepId = 'edit', paths = ['src/a.js'] } = {}) {
+  const validated = validatePlan({
+    version: 1,
+    title: 'Write workflow',
+    steps: [{
+      id: stepId,
+      title: 'Edit file',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths,
+      accept: 'review',
+    }],
+  });
+  assert.equal(validated.ok, true);
+  const store = createStore(home);
+  const workflowId = newWorkflowId();
+  store.initWorkflow(workflowId, {
+    plan: validated.plan,
+    source: { submittedAt: new Date().toISOString(), workspaceRoot: workspace, submitterTerminal: 'term_sub', host: 'cli' },
+  });
+  store.appendEvent(workflowId, { type: 'submitted', payload: { host: 'cli', workspaceRoot: workspace } });
+  return { store, workflowId };
+}
+
+test('bounded lock wait fails waiting step for settled or dead holder without deleting lock and leaves step retryable', async () => {
+  for (const kind of ['settled', 'dead_owner']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const locks = createWriteLockManager(temp.home);
+    const { store, workflowId: holderWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'hold' });
+    store.writeSnapshot(holderWf, {
+      status: kind === 'settled' ? 'failed' : 'running',
+      runId: 'run_holder',
+      coordinatorTerminal: 'term_holder_coord',
+      paused: false,
+      steps: { hold: { status: kind === 'settled' ? 'failed' : 'running', attempt: 1, dispatchId: 'ctx_hold', taskId: 'task_hold', terminal: 'term_hold', window: 'retained', lockHeld: true } },
+    });
+    if (kind === 'settled') {
+      store.keepWindowOpen(holderWf, 'term_hold');
+    }
+    locks.acquire({ workflowId: holderWf, stepId: 'hold', attempt: 1, dispatchId: 'ctx_hold', workspaceRoot: workspace, paths: ['src/a.js'], owner: 'holder-owner' });
+    locks.updateDispatch({ workflowId: holderWf, stepId: 'hold', attempt: 1, workspaceRoot: workspace, dispatchId: 'ctx_hold', owner: 'holder-owner' });
+
+    const { workflowId: waiterWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'wait' });
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_wait' } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_wait' } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], stdout: { ok: false, error: { code: 'unavailable', message: 'busy' } }, exitCode: 1 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_wait_coord' } });
+
+    try {
+      const out = await runCoordinator({ workflowId: waiterWf, home: temp.home, env: fake.env, lockWaitTimeoutMs: 120 });
+      assert.equal(out.status, 'failed', kind);
+      const step = out.result.steps.wait;
+      assert.equal(step.status, 'failed', kind);
+      assert.equal(step.attempt, 0, kind);
+      assert.equal(step.dispatchId, null, kind);
+      const reason = step.reasons.join(' ');
+      assert.ok(reason.includes(holderWf), kind);
+      assert.ok(reason.includes('hold'), kind);
+      assert.match(reason, new RegExp(`inspect\\s+${holderWf}\\s+hold\\s+--json`), kind);
+      assert.equal(fake.readCalls().some((c) => c.argv[1] === 'worker-start'), false, kind);
+      assert.equal(locks.list({ workspaceRoot: workspace }).length, 1, kind);
+    } finally {
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('bounded lock wait never times out for a live running holder', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const locks = createWriteLockManager(temp.home);
+  const { store, workflowId: holderWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'hold' });
+  store.writeSnapshot(holderWf, {
+    status: 'running',
+    runId: 'run_live',
+    coordinatorTerminal: 'term_live_coord',
+    paused: false,
+    steps: { hold: { status: 'running', attempt: 1, dispatchId: 'ctx_live', taskId: 'task_live', terminal: 'term_live', window: 'open', lockHeld: true } },
+  });
+  const holderToken = store.acquireOwnership(holderWf, { owner: 'live-owner', pid: process.pid, terminal: 'term_live_coord' });
+  locks.acquire({ workflowId: holderWf, stepId: 'hold', attempt: 1, dispatchId: 'ctx_live', workspaceRoot: workspace, paths: ['src/a.js'], owner: 'live-owner' });
+
+  const { workflowId: waiterWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'wait' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_wait_live' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_wait_live' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_wait_live_coord' } });
+
+  try {
+    const running = runCoordinator({ workflowId: waiterWf, home: temp.home, env: fake.env, lockWaitTimeoutMs: 100 });
+    await sleep(320);
+    const snap = store.readSnapshot(waiterWf);
+    assert.equal(snap.status, 'running');
+    assert.equal(snap.steps.wait.status, 'pending');
+    await submitControl({ store, workflowId: waiterWf, action: 'stop' });
+    const out = await running;
+    assert.equal(out.status, 'cancelled');
+    assert.equal(locks.list({ workspaceRoot: workspace }).length, 1);
+  } finally {
+    store.releaseOwnership(holderWf, holderToken);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('bounded lock wait excludes paused time and resets when holder changes', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const locks = createWriteLockManager(temp.home);
+  const { store, workflowId: holderA } = initWriteWorkflow(temp.home, workspace, { stepId: 'holdA' });
+  const { workflowId: holderB } = initWriteWorkflow(temp.home, workspace, { stepId: 'holdB' });
+  for (const [id, stepId] of [[holderA, 'holdA'], [holderB, 'holdB']]) {
+    store.writeSnapshot(id, {
+      status: 'failed',
+      runId: `run_${stepId}`,
+      coordinatorTerminal: `term_${stepId}`,
+      paused: false,
+      steps: { [stepId]: { status: 'failed', attempt: 1, dispatchId: `ctx_${stepId}`, taskId: `task_${stepId}`, terminal: `term_${stepId}`, window: 'retained', lockHeld: true } },
+    });
+    store.keepWindowOpen(id, `term_${stepId}`);
+  }
+  locks.acquire({ workflowId: holderA, stepId: 'holdA', attempt: 1, dispatchId: 'ctx_holdA', workspaceRoot: workspace, paths: ['src/a.js'], owner: 'owner-a' });
+  const { workflowId: waiterWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'wait' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_wait_pause' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_wait_pause' } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_wait_pause' } });
+
+  try {
+    const running = runCoordinator({ workflowId: waiterWf, home: temp.home, env: fake.env, lockWaitTimeoutMs: 400 });
+    await waitForStepStatus(store, waiterWf, 'wait', 'pending');
+    await sleep(100);
+    await submitControl({ store, workflowId: waiterWf, action: 'pause' });
+    await sleep(500);
+    assert.equal(store.readSnapshot(waiterWf).status, 'paused');
+    await submitControl({ store, workflowId: waiterWf, action: 'resume' });
+    await sleep(120);
+    assert.equal(store.readSnapshot(waiterWf).steps.wait.status, 'pending');
+    locks.release({ workflowId: holderA, stepId: 'holdA', workspaceRoot: workspace });
+    locks.acquire({ workflowId: holderB, stepId: 'holdB', attempt: 1, dispatchId: 'ctx_holdB', workspaceRoot: workspace, paths: ['src/a.js'], owner: 'owner-b' });
+    await sleep(250);
+    assert.equal(store.readSnapshot(waiterWf).steps.wait.status, 'pending');
+    const out = await running;
+    assert.equal(out.status, 'failed');
+    assert.ok(out.result.steps.wait.reasons.join(' ').includes(holderB));
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('Orca restart check errors longer than three checks recover with first and recovered journal events', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const restartStderr = 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_rst_ok' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rst_ok' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_rst_ok', dispatchId: 'ctx_rst_ok' }), exitCode: 0 },
+    { match: ['orchestration', 'check'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'check'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'check'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'check'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [doneMessage({ dispatchId: 'ctx_rst_ok' })] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_rst_ok' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, orcaOutageTimeoutMs: 5000, orcaOutageInitialDelayMs: 50 });
+    assert.equal(out.status, 'succeeded');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'check').length, 5);
+    const events = store.readEvents(workflowId).events;
+    assert.equal(events.filter((e) => e.type === 'check_error').length, 1);
+    assert.equal(events.filter((e) => e.type === 'check_recovered').length, 1);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('Orca restart outage beyond limit settles unknown and records start and timeout events only', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const restartStderr = 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_rst_to' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rst_to' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_rst_to', dispatchId: 'ctx_rst_to' }), exitCode: 0 },
+    { match: ['orchestration', 'check'], stderr: restartStderr, exitCode: 1 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_rst_to' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, orcaOutageTimeoutMs: 300, orcaOutageInitialDelayMs: 50 });
+    assert.equal(out.status, 'unknown');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
+    assert.ok(fake.readCalls().filter((c) => c.argv[1] === 'check').length >= 2);
+    const checkErrors = store.readEvents(workflowId).events.filter((e) => e.type === 'check_error');
+    assert.equal(checkErrors.length, 2);
+    assert.equal(checkErrors[0].payload.phase, 'started');
+    assert.equal(checkErrors[1].payload.phase, 'timeout');
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('Orca restart outage does not dispatch a step that becomes ready before Orca recovers', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const locks = createWriteLockManager(temp.home);
+  const { store, workflowId: holderWf } = initWriteWorkflow(temp.home, workspace, { stepId: 'hold' });
+  store.writeSnapshot(holderWf, {
+    status: 'running',
+    runId: 'run_hold',
+    coordinatorTerminal: 'term_hold_coord',
+    paused: false,
+    steps: { hold: { status: 'running', attempt: 1, dispatchId: 'ctx_hold', taskId: 'task_hold', terminal: 'term_hold', window: 'open', lockHeld: true } },
+  });
+  const holderToken = store.acquireOwnership(holderWf, { owner: 'hold-owner', pid: process.pid, terminal: 'term_hold_coord' });
+  const holderLock = { workflowId: holderWf, stepId: 'hold', attempt: 1, dispatchId: 'ctx_hold', workspaceRoot: workspace, owner: 'hold-owner' };
+  locks.acquire({ ...holderLock, paths: ['src/a.js'] });
+
+  const validated = validatePlan({
+    version: 1,
+    title: 'Outage workflow',
+    maxParallel: 2,
+    steps: [
+      { id: 'scan', title: 'Scan', agent: 'antigravity', task: 'Scan.', access: 'read', accept: 'report' },
+      { id: 'edit', title: 'Edit', agent: 'antigravity', task: 'Edit.', access: 'write', paths: ['src/a.js'], accept: 'review' },
+    ],
+  });
+  assert.equal(validated.ok, true);
+  const workflowId = newWorkflowId();
+  store.initWorkflow(workflowId, {
+    plan: validated.plan,
+    source: { submittedAt: new Date().toISOString(), workspaceRoot: workspace, submitterTerminal: 'term_sub', host: 'cli' },
+  });
+  store.appendEvent(workflowId, { type: 'submitted', payload: { host: 'cli', workspaceRoot: workspace } });
+  const restartStderr = 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_rst_ready' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rst_ready' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], once: true, stdout: workerStartFixture({ runId: 'run_rst_ready', dispatchId: 'ctx_rst_ready' }), exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'check'], stderr: restartStderr, exitCode: 1 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_rst_ready' } });
+
+  try {
+    const running = runCoordinator({ workflowId, home: temp.home, env: fake.env, orcaOutageTimeoutMs: 3000, orcaOutageInitialDelayMs: 50 });
+    const deadline = Date.now() + 10000;
+    while (!store.readEvents(workflowId).events.some((e) => e.type === 'check_error')) {
+      assert.ok(Date.now() < deadline);
+      await sleep(20);
+    }
+    assert.equal(locks.release(holderLock).released, true);
+    const out = await running;
+    assert.equal(out.status, 'unknown');
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 1);
+    assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'check_error').at(-1).payload.phase, 'timeout');
+    assert.equal(out.result.steps.edit.attempt, 0);
+  } finally {
+    store.releaseOwnership(holderWf, holderToken);
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('stop request is handled during Orca restart outage wait', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initReadWorkflow(temp.home, workspace);
+  const restartStderr = 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_rst_stop' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_rst_stop' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: workerStartFixture({ runId: 'run_rst_stop', dispatchId: 'ctx_rst_stop' }), exitCode: 0 },
+    { match: ['orchestration', 'check'], stderr: restartStderr, exitCode: 1 },
+    { match: ['orchestration', 'worker-show'], stderr: restartStderr, exitCode: 1 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_rst_stop' } });
+
+  try {
+    const startedAt = Date.now();
+    const running = runCoordinator({ workflowId, home: temp.home, env: fake.env, orcaOutageTimeoutMs: 60000 });
+    await waitForStepStatus(store, workflowId, 'scan', 'running');
+    await sleep(100);
+    await submitControl({ store, workflowId, action: 'stop' });
+    const out = await running;
+    assert.ok(Date.now() - startedAt < 5000);
+    assert.equal(out.status, 'unknown');
+    assert.ok(store.readControlReceipts(workflowId).receipts.some((r) => r.action === 'stop'));
+  } finally {
     fake.cleanup();
     temp.cleanup();
   }

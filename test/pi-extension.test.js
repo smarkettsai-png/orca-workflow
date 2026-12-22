@@ -248,7 +248,7 @@ function trackIntervals() {
 function seedSettledWorkflow(store, { sessionId, status = 'succeeded' }) {
   const workflowId = newWorkflowId();
   store.initWorkflow(workflowId, {
-    plan: buildAgentPlan({ agent: 'antigravity', task: 'Read docs.' }),
+    plan: buildAgentPlan({ agent: 'antigravity', title: 'Read docs', task: 'Read docs.' }),
     source: {
       submittedAt: new Date().toISOString(),
       workspaceRoot: process.cwd(),
@@ -339,7 +339,7 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     const tool = pi1.tools.get('OrcaAgent');
     const response = await tool.execute(
       'call_1',
-      { agent: 'antigravity', task: 'Read README and summarize.' },
+      { agent: 'antigravity', title: 'Summarize README', task: 'Read README and summarize.' },
       undefined,
       undefined,
       ctx1,
@@ -348,6 +348,8 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     const workflowId = response.details.workflowId;
     assert.equal(typeof workflowId, 'string');
     assert.ok(workflowId.length > 0);
+    assert.equal(response.details.title, 'Summarize README');
+    assert.match(response.content[0].text, /Summarize README/);
     assert.match(response.content[0].text, new RegExp(workflowId));
     assert.ok(response.content[0].text.includes(`Manual check: ${CLI} status ${workflowId} --json`));
 
@@ -383,9 +385,15 @@ test('OrcaAgent happy path tracks progress, delivers once, records receipts, cle
     assert.equal(delivered.options.triggerTurn, true);
     assert.equal(delivered.message.customType, 'orca-workflow-result');
     assert.equal(delivered.message.display, true);
-    assert.deepEqual(delivered.message.details, { workflowId, version: 1 });
-    assert.match(delivered.message.content, new RegExp(workflowId));
-    assert.match(delivered.message.content, /succeeded/);
+    assert.deepEqual(delivered.message.details, {
+      workflowId,
+      version: 1,
+      title: 'Summarize README',
+      status: 'succeeded',
+      steps: [{ title: 'Summarize README', verdict: 'passed', summary: 'Everything looks good.' }],
+    });
+    assert.match(delivered.message.content, /^orca-workflow Summarize README \(.*, v1\): succeeded/);
+    assert.match(delivered.message.content, /step task \(Summarize README\): passed/);
     assert.match(
       delivered.message.content,
       new RegExp(`Full result: ${CLI.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')} result ${workflowId} --json$`),
@@ -454,7 +462,11 @@ test('intent receipt without delivered does not send and notifies once with retr
 
     assert.equal(pi.messages.length, 0);
     assert.equal(ctx.notices.length, 1);
-    assert.ok(ctx.notices[0].text.includes(`${CLI} result ${workflowId} --json`));
+    assert.equal(
+      ctx.notices[0].text,
+      'orca-workflow Read docs settled (succeeded). Open /orca-workflow to view the result.',
+    );
+    assert.equal(ctx.notices[0].text.includes(workflowId), false);
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
       ['intent'],
@@ -490,8 +502,9 @@ test('workflow already settled at session_start and never delivered does not sen
     assert.equal(ctx.notices.length, 1);
     assert.equal(
       ctx.notices[0].text,
-      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
+      'orca-workflow Read docs settled (failed). Open /orca-workflow to view the result.',
     );
+    assert.equal(ctx.notices[0].text.includes(workflowId), false);
     assert.equal(ctx.statuses.length, 0);
     assert.deepEqual(store.readDeliveryReceipts(workflowId).receipts, []);
   } finally {
@@ -515,7 +528,7 @@ test('workflow from another session produces no setStatus and no send', async ()
   try {
     const workflowId = newWorkflowId();
     store.initWorkflow(workflowId, {
-      plan: buildAgentPlan({ agent: 'antigravity', task: 'Read files.' }),
+      plan: buildAgentPlan({ agent: 'antigravity', title: 'Read files', task: 'Read files.' }),
       source: {
         submittedAt: new Date().toISOString(),
         workspaceRoot: temp.home,
@@ -584,7 +597,7 @@ test('execute throws INVALID_ARGUMENT before Orca calls and surfaces AGENT_NOT_I
       () =>
         tool.execute(
           'call_missing_agent',
-          { agent: 'antigravity', task: 'Inspect code.' },
+          { agent: 'antigravity', title: 'Inspect code', task: 'Inspect code.' },
           undefined,
           undefined,
           ctx,
@@ -604,7 +617,7 @@ test('execute throws INVALID_ARGUMENT before Orca calls and surfaces AGENT_NOT_I
 function seedRunningWorkflow(store, { sessionId }) {
   const workflowId = newWorkflowId();
   store.initWorkflow(workflowId, {
-    plan: buildAgentPlan({ agent: 'antigravity', task: 'Check files.' }),
+    plan: buildAgentPlan({ agent: 'antigravity', title: 'Check files', task: 'Check files.' }),
     source: {
       submittedAt: new Date().toISOString(),
       workspaceRoot: process.cwd(),
@@ -762,7 +775,7 @@ test('Esc drop gives one warning with no delivered receipt or resend, and reload
     assert.equal(ctx1.notices[0].level, 'warning');
     assert.equal(
       ctx1.notices[0].text,
-      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
+      'orca-workflow Check files settled (failed). Open /orca-workflow to view the result.',
     );
 
     const ticksAfterDrop = intervals.currentCount(0);
@@ -786,7 +799,7 @@ test('Esc drop gives one warning with no delivered receipt or resend, and reload
     assert.equal(ctx2.notices.length, 1);
     assert.equal(
       ctx2.notices[0].text,
-      `orca-workflow ${workflowId} settled (failed); retrieve with: ${CLI} result ${workflowId} --json`,
+      'orca-workflow Check files settled (failed). Open /orca-workflow to view the result.',
     );
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((r) => r.state),
@@ -1062,9 +1075,11 @@ test('OrcaWorkflow delivers failure result as followUp when gated step fails fas
       {
         plan: {
           version: 1,
+          title: 'Run gate check',
           steps: [
             {
               id: 'gated',
+              title: 'Run gate',
               agent: 'antigravity',
               task: 'Run gate.',
               access: 'read',
@@ -1136,7 +1151,7 @@ test('OrcaAgent does not warn as running on definite terminal create rejection',
     const tool = pi.tools.get('OrcaAgent');
 
     await assert.rejects(
-      () => tool.execute('call_reject', { agent: 'antigravity', task: 'Read.' }, undefined, undefined, ctx),
+      () => tool.execute('call_reject', { agent: 'antigravity', title: 'Read files', task: 'Read.' }, undefined, undefined, ctx),
       (error) => {
         assert.match(error.message, /^COORDINATOR_START_FAILED:/);
         assert.match(error.message, /Worktree does not exist\./);
@@ -1188,7 +1203,7 @@ test('OrcaAgent watches workflow and warns not to resubmit when terminal create 
 
     let thrown = null;
     await assert.rejects(
-      () => tool.execute('call_ambig', { agent: 'antigravity', task: 'Read.' }, undefined, undefined, ctx),
+      () => tool.execute('call_ambig', { agent: 'antigravity', title: 'Read files', task: 'Read.' }, undefined, undefined, ctx),
       (error) => {
         thrown = error;
         assert.match(error.message, /^COORDINATOR_START_FAILED:/);
@@ -1329,7 +1344,7 @@ test('OrcaAgent watches workflow on COORDINATOR_NOT_READY and delivers result wh
 
     let thrown = null;
     await assert.rejects(
-      () => tool.execute('call_late', { agent: 'antigravity', task: 'Read late.' }, undefined, undefined, ctx),
+      () => tool.execute('call_late', { agent: 'antigravity', title: 'Read late', task: 'Read late.' }, undefined, undefined, ctx),
       (error) => {
         thrown = error;
         assert.match(error.message, /^COORDINATOR_NOT_READY:/);
@@ -1402,7 +1417,13 @@ test('reload-settled workflow notifies once for v1 and delivers CLI retry v2 onc
     });
 
     await waitFor(() => pi.messages.length === 1, 2000, 'v2 queued after reload CLI retry');
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.deepEqual(pi.messages[0].message.details, {
+      workflowId,
+      version: 2,
+      title: 'Read docs',
+      status: 'succeeded',
+      steps: [{ title: 'Read docs', verdict: 'passed', summary: 'Retried after reload.' }],
+    });
     assert.match(pi.messages[0].message.content, /Retried after reload\./);
     assert.equal(ctx.statuses.length, 0);
     assert.deepEqual(
@@ -1423,6 +1444,45 @@ test('reload-settled workflow notifies once for v1 and delivers CLI retry v2 onc
       ],
     );
   } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('polling ticks cache workflow title and do not re-read plan.json on every tick', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi();
+  const ctx = createFakeCtx({
+    sessionId: 'sess_no_reread_plan',
+    sessionFile: null,
+    cwd: temp.home,
+  });
+  const realReadFileSync = fs.readFileSync;
+  let planReadCount = 0;
+  const intervals = trackIntervals();
+  try {
+    const workflowId = seedRunningWorkflow(store, { sessionId: 'sess_no_reread_plan' });
+    const planSuffix = path.join(workflowId, 'plan.json');
+    fs.readFileSync = (filePath, ...args) => {
+      if (typeof filePath === 'string' && filePath.endsWith(planSuffix)) {
+        planReadCount += 1;
+      }
+      return realReadFileSync(filePath, ...args);
+    };
+
+    createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 25 })(pi);
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    const readsAtStart = planReadCount;
+    assert.equal(readsAtStart, 1);
+
+    await intervals.waitTicks(0, 5);
+    assert.equal(planReadCount, readsAtStart);
+    assert.ok(ctx.statuses.some((entry) => typeof entry.text === 'string' && entry.text.includes('Check files')));
+    assert.equal(ctx.statuses.some((entry) => typeof entry.text === 'string' && entry.text.includes(workflowId)), false);
+  } finally {
+    fs.readFileSync = realReadFileSync;
     pi.handlers.get('session_shutdown')?.({}, ctx);
     intervals.restore();
     temp.cleanup();

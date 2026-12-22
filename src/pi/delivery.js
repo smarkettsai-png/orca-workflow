@@ -58,7 +58,7 @@ export function confirmDelivery({ store, workflowId, version, sessionId }) {
   return 'delivered';
 }
 
-export function deliverResult({ store, workflowId, sessionId, send }) {
+export function deliverResult({ store, workflowId, sessionId, send, plan = undefined }) {
   const result = store.readLatestResult(workflowId);
   if (result === null) {
     return 'none';
@@ -72,6 +72,15 @@ export function deliverResult({ store, workflowId, sessionId, send }) {
     return 'unconfirmed';
   }
 
+  let resolvedPlan = plan;
+  if (resolvedPlan === undefined) {
+    try {
+      resolvedPlan = store.readPlan(workflowId);
+    } catch {
+      resolvedPlan = null;
+    }
+  }
+
   store.appendDeliveryReceipt(workflowId, {
     workflowId,
     version: result.version,
@@ -80,9 +89,9 @@ export function deliverResult({ store, workflowId, sessionId, send }) {
     state: 'intent',
   });
 
-  const message = formatResultMessage(workflowId, result);
+  const message = formatResultMessage(workflowId, result, resolvedPlan);
   try {
-    send(message);
+    send(message, { result, plan: resolvedPlan });
   } catch {
     return 'unconfirmed';
   }

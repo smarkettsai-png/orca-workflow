@@ -1,6 +1,7 @@
-const ROOT_FIELDS = new Set(['version', 'steps', 'maxParallel']);
+const ROOT_FIELDS = new Set(['version', 'title', 'steps', 'maxParallel']);
 const STEP_FIELDS = new Set([
   'id',
+  'title',
   'agent',
   'task',
   'access',
@@ -16,6 +17,9 @@ const ALLOWED_ACCEPT = new Set(['report', 'review']);
 const INVALID_ID_CHARS = /[\\/<>:"|?*\x00-\x1f\x7f]/;
 const INVALID_ID_TRAILING = /[. ]$/;
 const WINDOWS_RESERVED_ID = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const TITLE_MIN_LENGTH = 1;
+const TITLE_MAX_LENGTH = 60;
+const INVALID_TITLE_CHARS = /[\p{Cc}\u2028\u2029]/u;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -27,6 +31,18 @@ function hasOwn(object, key) {
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+function normalizeTitle(value) {
+  if (typeof value !== 'string' || INVALID_TITLE_CHARS.test(value)) {
+    return null;
+  }
+  const trimmed = value.trim();
+  const length = [...trimmed].length;
+  if (length < TITLE_MIN_LENGTH || length > TITLE_MAX_LENGTH) {
+    return null;
+  }
+  return trimmed;
 }
 
 const GATE_COMMAND_PLATFORMS = new Set(['windows', 'unix']);
@@ -252,6 +268,22 @@ export function validatePlan(input, options = {}) {
     );
   }
 
+  let planTitle = null;
+  if (!hasOwn(input, 'title')) {
+    addDiagnostic(diagnostics, 'MISSING_FIELD', null, 'title', 'Field "title" is required.');
+  } else {
+    planTitle = normalizeTitle(input.title);
+    if (planTitle === null) {
+      addDiagnostic(
+        diagnostics,
+        'INVALID_TITLE',
+        null,
+        'title',
+        'Field "title" must be a single-line string of 1 to 60 characters without control characters.',
+      );
+    }
+  }
+
   let planMaxParallel = 1;
   if (hasOwn(input, 'maxParallel') && input.maxParallel !== undefined) {
     if (!isPositiveInteger(input.maxParallel)) {
@@ -390,6 +422,28 @@ export function validatePlan(input, options = {}) {
         } else {
           seenIds.add(rawStep.id);
           seenIdsLower.set(normalizedId, rawStep.id);
+        }
+      }
+
+      let stepTitle = null;
+      if (!hasOwn(rawStep, 'title')) {
+        addDiagnostic(
+          diagnostics,
+          'MISSING_FIELD',
+          candidateId,
+          `${fieldPrefix}title`,
+          `Field "title" is required in step ${stepLabel}.`,
+        );
+      } else {
+        stepTitle = normalizeTitle(rawStep.title);
+        if (stepTitle === null) {
+          addDiagnostic(
+            diagnostics,
+            'INVALID_TITLE',
+            candidateId,
+            `${fieldPrefix}title`,
+            `Field "title" in step ${stepLabel} must be a single-line string of 1 to 60 characters without control characters.`,
+          );
         }
       }
 
@@ -659,6 +713,7 @@ export function validatePlan(input, options = {}) {
       if (idValid && !isDuplicateId) {
         const normalized = {
           id: rawStep.id,
+          title: stepTitle,
           agent: rawStep.agent,
           task: rawStep.task,
           access: rawStep.access,
@@ -719,6 +774,7 @@ export function validatePlan(input, options = {}) {
   const order = topologicalSort(uniqueNodes, depsById);
   const plan = deepFreeze({
     version: 1,
+    title: planTitle,
     maxParallel: effectiveMaxParallel,
     order,
     steps: normalizedSteps,

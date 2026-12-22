@@ -12,6 +12,55 @@ export const ORCA_ERROR_CODES = Object.freeze({
   INVALID_OUTPUT: 'ORCA_INVALID_OUTPUT',
 });
 
+const TRANSIENT_ORCA_CODES = new Set([
+  'runtime_unavailable',
+  'orca_restarting',
+  'restarting',
+  'relaunching',
+  'not_ready',
+  'service_unavailable',
+  'econnrefused',
+  'econnreset',
+  'connection_refused',
+]);
+const TRANSIENT_SYSTEM_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'EAGAIN',
+]);
+const TRANSIENT_RESTART_MESSAGE_PATTERN =
+  /\b(?:orca is (?:restarting|relaunching|not ready)|update or relaunch is in progress|(?:runtime|server) is restarting|connection refused|econnrefused)\b/i;
+
+export function isTransientOrcaError(error) {
+  if (!(error instanceof OrcaError)) {
+    return false;
+  }
+  if (
+    error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT ||
+    error.code === ORCA_ERROR_CODES.INVALID_OUTPUT ||
+    error.code === ORCA_ERROR_CODES.TIMEOUT
+  ) {
+    return false;
+  }
+  if (error.code === ORCA_ERROR_CODES.UNAVAILABLE) {
+    return true;
+  }
+  const orcaCode =
+    typeof error.orcaCode === 'string' && error.orcaCode.trim().length > 0
+      ? error.orcaCode.trim().toLowerCase()
+      : null;
+  if (orcaCode !== null) {
+    return TRANSIENT_ORCA_CODES.has(orcaCode);
+  }
+  const causeCode =
+    typeof error.cause?.code === 'string' ? error.cause.code.trim().toUpperCase() : null;
+  if (causeCode !== null && TRANSIENT_SYSTEM_ERROR_CODES.has(causeCode)) {
+    return true;
+  }
+  return TRANSIENT_RESTART_MESSAGE_PATTERN.test(error.message ?? '');
+}
+
 const VALID_WORKTREES = new Set(['current', 'new-child']);
 const VALID_RELEASE_STATES = new Set(['released', 'already_released', 'retained', 'release_pending']);
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:.-]*$/;
@@ -50,6 +99,7 @@ const CHECK_MESSAGE_OPTIONAL_STRING_FIELDS = ['from', 'subject', 'body', 'follow
 const CHECK_PROCESS_TIMEOUT_GRACE_MS = 15000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 120000;
 const DEFAULT_WORKER_LAUNCH_TIMEOUT_MS = 600000;
+const DEFAULT_TERMINAL_RENAME_TIMEOUT_MS = 5000;
 
 export class OrcaError extends Error {
   constructor({ code, message, exitCode = null, stderr = '', orcaCode = null, orcaData = null, result, cause } = {}) {
@@ -1094,6 +1144,10 @@ export function createOrcaClient(options = {}) {
       const run = validateOptionalIdentifier(params.run, 'run');
       const retryOf = validateOptionalIdentifier(params.retryOf, 'retryOf');
       const task = validateOptionalIdentifier(params.task, 'task');
+      const taskTitle =
+        params.taskTitle !== undefined && params.taskTitle !== null
+          ? requireNonEmptyString(params.taskTitle, 'taskTitle')
+          : null;
       const hasSpecFile = params.specFile !== undefined && params.specFile !== null;
       if (retryOf !== null) {
         if (task === null) {
@@ -1126,6 +1180,9 @@ export function createOrcaClient(options = {}) {
         args.push('--task', task, '--retry-of', retryOf);
       } else {
         args.push('--spec-file', params.specFile);
+        if (taskTitle !== null) {
+          args.push('--task-title', taskTitle);
+        }
       }
       if (name !== null) {
         args.push('--name', name);
@@ -1323,6 +1380,28 @@ export function createOrcaClient(options = {}) {
       const res = await exec(args);
       const result = parseJsonResult(res, 'terminal create');
       return parseTerminalCreate(result, res);
+    },
+
+    async terminalRename(params = {}) {
+      if (!isPlainObject(params)) {
+        throw invalidArg('terminalRename params must be an object.');
+      }
+      const terminal = requireIdentifier(params.terminal, 'terminal');
+      const title = requireNonEmptyString(params.title, 'title');
+      const timeoutMs = validateOptionalTimeout(params.timeoutMs, 'timeoutMs') ?? DEFAULT_TERMINAL_RENAME_TIMEOUT_MS;
+      const res = await exec([
+        'terminal',
+        'rename',
+        '--environment',
+        'local',
+        '--terminal',
+        terminal,
+        '--title',
+        title,
+        '--json',
+      ], timeoutMs);
+      const result = parseJsonResult(res, 'terminal rename');
+      return { ...result };
     },
 
     async compact(params = {}) {

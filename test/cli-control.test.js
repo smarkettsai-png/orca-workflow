@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { executeResume } from '../src/control/index.js';
 import { quoteCliArg } from '../src/cli/commands/control-helpers.js';
-import { createStore } from '../src/store/index.js';
+import { createStore, createWriteLockManager } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
@@ -1224,4 +1224,232 @@ test('retry CLI reports ATTEMPT_NOT_PROVEN_ENDED with window, liveness and Orca 
   assert.equal(offlineBody.data.liveness, null);
   assert.match(offlineBody.data.error, /Orca offline/);
   assert.deepEqual(store.readControlRequests('wf-retry-unproven').requests, []);
+});
+
+function buildSettledLiveRetainedShow({
+  dispatchId,
+  taskId,
+  runId,
+  terminal,
+  workspace = 'ws-window',
+  followUpOf = null,
+  originDispatchId = null,
+  priorOwnerDispatchIds = null,
+}) {
+  const runtimeEpoch = 'epoch-1';
+  const ptyId = `${workspace}@@pty1`;
+  const incarnationId = 'inc-1';
+  const incarnation = `${ptyId}:${incarnationId}`;
+  const isFollowUp = followUpOf !== null;
+  return {
+    dispatch: {
+      id: dispatchId,
+      runId,
+      taskId,
+      task_id: taskId,
+      assigneeHandle: terminal,
+      processIncarnation: incarnation,
+      capabilityRevokedAt: '2026-12-21T15:00:41.026Z',
+      retryOfDispatchId: null,
+      creatorDispatchId: null,
+      ...(isFollowUp ? { followUpOf } : {}),
+      status: 'completed',
+      completedAt: '2026-12-21T15:00:41.026Z',
+    },
+    worker: {
+      dispatchId,
+      runtimeEpoch,
+      state: 'succeeded',
+      stage: 'settled',
+      worktreeId: workspace,
+      agentTerminalHandle: terminal,
+      ...(isFollowUp ? {
+        effects: [{ kind: 'terminal', role: 'agent', action: 'reused', id: terminal }],
+        residualResources: [],
+      } : {}),
+      startOptions: { resolvedWorktreeId: workspace, terminal },
+    },
+    projection: {
+      id: dispatchId,
+      dispatchId,
+      taskId,
+      runId,
+      stage: { worker: 'succeeded', dispatch: 'completed', detail: 'settled', activity: 'done' },
+      outcome: 'succeeded',
+      liveness: { verdict: 'live', observedAt: 1797865244882, source: 'agent_status' },
+      resource: { state: 'owned', id: 'wtr-1', ownerDispatchId: dispatchId, releaseState: 'retained', terminalState: 'retained' },
+      nextAction: { kind: 'none', argv: [] },
+      attention: { categories: ['root_completion'], requiresAction: false },
+    },
+    handedOnTo: null,
+    terminalResource: {
+      id: 'wtr-1',
+      ownershipState: 'owned',
+      releaseState: 'retained',
+      retainedReason: 'user_requested',
+      terminalHandle: terminal,
+      worktreeId: workspace,
+      endpointId: runtimeEpoch,
+      endpointIncarnation: incarnation,
+      originDispatchId: isFollowUp ? originDispatchId : dispatchId,
+      ownerDispatchId: dispatchId,
+      priorOwnerDispatchIds: isFollowUp ? priorOwnerDispatchIds : [],
+      releaseRequestedAt: null,
+      releaseCompletedAt: null,
+      releaseError: null,
+      autoReleaseAt: null,
+    },
+    terminal: {
+      handle: terminal,
+      ptyId,
+      incarnationId,
+      orphaned: false,
+      worktreeId: workspace,
+      connected: true,
+      writable: true,
+      agentWait: null,
+    },
+    observation: { status: 'live', exactWorker: true, agentWait: null },
+    autoReleaseAt: null,
+    coordinatedFrom: null,
+  };
+}
+
+function seedGatedRetainedWorkflow(store, workspace, workflowId, { runId, mode, cliKeep = false, eventKeep = false }) {
+  const terminal = `term-${workflowId}`;
+  const isFollowUp = mode === 'follow_up';
+  const attempt = isFollowUp ? 2 : 1;
+  const dispatchId = isFollowUp ? 'ctx-r2' : 'ctx-r1';
+  const taskId = isFollowUp ? 'task-r2' : 'task-r1';
+  store.initWorkflow(workflowId, {
+    plan: {
+      version: 1,
+      title: 'Gated edit',
+      steps: [{
+        id: 'edit',
+        title: 'Edit file',
+        agent: 'antigravity',
+        task: 'Edit.',
+        access: 'write',
+        paths: ['src/app.js'],
+        accept: 'report',
+        gate: { command: 'node -e "process.exit(0)"' },
+      }],
+    },
+    source: { submittedAt: new Date().toISOString(), workspaceRoot: workspace, submitterTerminal: 'term-sub', host: 'cli' },
+  });
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term-coord' } });
+  if (isFollowUp) {
+    store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'edit', attempt: 1, taskId: 'task-r1', dispatchId: 'ctx-r1', agent: 'antigravity', payload: { dispatchId: 'ctx-r1', taskId: 'task-r1', terminal, keptOpen: true } });
+    store.appendEvent(workflowId, { type: 'gate_fix_dispatched', runId, stepId: 'edit', attempt: 2, taskId, dispatchId, payload: { mode: 'follow_up', previousDispatchId: 'ctx-r1', previousTaskId: 'task-r1', terminal, keptOpen: false } });
+  } else {
+    store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'edit', attempt: 1, taskId, dispatchId, agent: 'antigravity', payload: { dispatchId, taskId, terminal, keptOpen: true } });
+  }
+  if (cliKeep) store.keepWindowOpen(workflowId, terminal);
+  if (eventKeep) {
+    store.appendEvent(workflowId, { type: 'window_kept_open', runId, stepId: 'edit', attempt: 1, taskId: 'task-r1', dispatchId: 'ctx-r1', payload: { window: 'retained', terminal } });
+  }
+  store.appendEvent(workflowId, { type: 'step_failed', runId, stepId: 'edit', attempt, taskId, dispatchId, payload: { verdict: 'failed', reasons: ['invalid report'] } });
+  store.writeSnapshot(workflowId, {
+    status: 'failed',
+    runId,
+    coordinatorTerminal: 'term-coord',
+    paused: false,
+    steps: {
+      edit: { status: 'failed', attempt, dispatchId, taskId, terminal, window: 'retained', lockHeld: true, attempts: [] },
+    },
+  });
+  return { terminal, attempt, dispatchId, taskId };
+}
+
+test('inspect --release releases workflow-kept retained worker and matching write lock, leaving mismatched locks alone', async (t) => {
+  for (const mode of ['follow_up', 'non_follow_up']) {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const store = createStore(temp.home);
+    const locks = createWriteLockManager(temp.home);
+    const workflowId = `wf-rel-${mode.replaceAll('_', '-')}`;
+    const runId = `run-rel-${mode.replaceAll('_', '-')}`;
+    const { terminal, attempt, dispatchId, taskId } = seedGatedRetainedWorkflow(store, workspace, workflowId, { runId, mode });
+    locks.acquire({ workflowId, stepId: 'edit', attempt, dispatchId, workspaceRoot: workspace, paths: ['src/app.js'], owner: 'coord' });
+    locks.updateDispatch({ workflowId, stepId: 'edit', attempt, workspaceRoot: workspace, dispatchId, owner: 'coord' });
+
+    const showPayload = buildSettledLiveRetainedShow({
+      dispatchId,
+      taskId,
+      runId,
+      terminal,
+      followUpOf: mode === 'follow_up' ? 'ctx-r1' : null,
+      originDispatchId: mode === 'follow_up' ? 'ctx-r1' : null,
+      priorOwnerDispatchIds: mode === 'follow_up' ? ['ctx-r1'] : null,
+    });
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: showPayload } },
+      { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } } },
+    ], { env: temp.env });
+    t.after(fake.cleanup);
+
+    const res = await runCli(['inspect', workflowId, 'edit', '--release', '--attempt', String(attempt), '--yes'], { cwd: temp.home, env: fake.env });
+    assert.equal(res.exitCode, 0, mode);
+    assert.equal(parseEnvelope(res).data.window, 'released', mode);
+    assert.equal(locks.list({ workspaceRoot: workspace }).length, 0, mode);
+  }
+
+  const tempMismatch = makeTempHome();
+  t.after(tempMismatch.cleanup);
+  const wsMismatch = fs.mkdtempSync(path.join(tempMismatch.home, 'ws-'));
+  const storeMismatch = createStore(tempMismatch.home);
+  const locksMismatch = createWriteLockManager(tempMismatch.home);
+  const { terminal, attempt, dispatchId, taskId } = seedGatedRetainedWorkflow(storeMismatch, wsMismatch, 'wf-rel-mismatch', { runId: 'run-rel-mismatch', mode: 'non_follow_up' });
+  locksMismatch.acquire({ workflowId: 'wf-rel-mismatch', stepId: 'edit', attempt: attempt + 1, dispatchId: 'ctx-other', workspaceRoot: wsMismatch, paths: ['src/app.js'], owner: 'coord' });
+  const fakeMismatch = makeFakeOrca([
+    { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: buildSettledLiveRetainedShow({ dispatchId, taskId, runId: 'run-rel-mismatch', terminal }) } },
+    { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } } },
+  ], { env: tempMismatch.env });
+  t.after(fakeMismatch.cleanup);
+  const mismatchRes = await runCli(['inspect', 'wf-rel-mismatch', 'edit', '--release', '--attempt', String(attempt), '--yes'], { cwd: tempMismatch.home, env: fakeMismatch.env });
+  assert.equal(mismatchRes.exitCode, 0);
+  assert.equal(locksMismatch.list({ workspaceRoot: wsMismatch }).length, 1);
+});
+
+test('inspect --release refuses user-kept, working, human-waiting, unverifiable, and mismatched-chain retained workers', async (t) => {
+  const cases = [
+    { name: 'user-kept file', cliKeep: true },
+    { name: 'user-kept event', eventKeep: true },
+    { name: 'still working', mutate: (s) => { s.projection.stage.activity = 'working'; } },
+    { name: 'human waiting', mutate: (s) => { s.observation.agentWait = 'approval'; s.terminal.agentWait = 'approval'; } },
+    { name: 'unverifiable', mutate: (s) => { s.projection.liveness.verdict = 'unverifiable'; s.observation.status = 'unverifiable'; } },
+    { name: 'mismatched chain', mutate: (s) => { s.dispatch.followUpOf = 'ctx-wrong'; s.terminalResource.originDispatchId = 'ctx-wrong'; s.terminalResource.priorOwnerDispatchIds = ['ctx-wrong']; } },
+  ];
+  for (const tc of cases) {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const store = createStore(temp.home);
+    const locks = createWriteLockManager(temp.home);
+    const workflowId = 'wf-rel-refuse';
+    const runId = 'run-rel-refuse';
+    const { terminal, attempt, dispatchId, taskId } = seedGatedRetainedWorkflow(store, workspace, workflowId, { runId, mode: 'follow_up', cliKeep: tc.cliKeep, eventKeep: tc.eventKeep });
+    locks.acquire({ workflowId, stepId: 'edit', attempt, dispatchId, workspaceRoot: workspace, paths: ['src/app.js'], owner: 'coord' });
+    const showPayload = buildSettledLiveRetainedShow({
+      dispatchId,
+      taskId,
+      runId,
+      terminal,
+      followUpOf: 'ctx-r1',
+      originDispatchId: 'ctx-r1',
+      priorOwnerDispatchIds: ['ctx-r1'],
+    });
+    if (tc.mutate) tc.mutate(showPayload);
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: showPayload } },
+    ], { env: temp.env });
+    t.after(fake.cleanup);
+    const res = await runCli(['inspect', workflowId, 'edit', '--release', '--attempt', String(attempt), '--yes'], { cwd: temp.home, env: fake.env });
+    assert.equal(res.exitCode, 4, tc.name);
+    assert.equal(parseEnvelope(res).error.code, 'WINDOW_PROTECTED', tc.name);
+    assert.equal(fake.readCalls().some((c) => c.argv[1] === 'worker-release'), false, tc.name);
+    assert.equal(locks.list({ workspaceRoot: workspace }).length, 1, tc.name);
+  }
 });

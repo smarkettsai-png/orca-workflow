@@ -7,7 +7,7 @@ import {
   EXIT_EXECUTION_FAILURE,
   EXIT_INPUT_ERROR,
 } from '../cli/output.js';
-import { ORCA_ERROR_CODES, OrcaError, createOrcaClient } from '../orca/client.js';
+import { ORCA_ERROR_CODES, OrcaError, createOrcaClient, isTransientOrcaError } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, validatePlan } from '../plan/index.js';
 import { resolveHome } from '../state/home.js';
@@ -19,11 +19,36 @@ const COORDINATOR_SCRIPT_PATH = fileURLToPath(
   new URL('../../bin/orca-workflow-coordinator.js', import.meta.url),
 );
 const READY_POLL_INTERVAL_MS = 200;
+const AGENTS_RETRY_TIMEOUT_MS = 60000;
+const AGENTS_RETRY_INITIAL_DELAY_MS = 1000;
+const AGENTS_RETRY_MAX_DELAY_MS = 5000;
 
 function sleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+async function queryInstalledAgents(orca, timeoutMs) {
+  const startedAt = Date.now();
+  const limit = Math.max(0, timeoutMs);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await orca.installedAgents();
+    } catch (cause) {
+      if (!isTransientOrcaError(cause)) {
+        throw cause;
+      }
+      const remainingMs = limit - (Date.now() - startedAt);
+      if (remainingMs <= 0) {
+        throw cause;
+      }
+      const baseDelay = Math.min(AGENTS_RETRY_INITIAL_DELAY_MS, Math.max(50, Math.floor(limit / 4)));
+      const maxDelay = Math.min(AGENTS_RETRY_MAX_DELAY_MS, Math.max(baseDelay, limit));
+      const delay = Math.min(maxDelay, baseDelay * (2 ** Math.min(attempt - 1, 3)));
+      await sleep(Math.min(delay, remainingMs));
+    }
+  }
 }
 
 function resolveWorkspaceRoot(workspaceRoot) {
@@ -172,6 +197,7 @@ export async function submitWorkflow({
   env = process.env,
   home,
   readyTimeoutMs = 60000,
+  agentsRetryTimeoutMs = AGENTS_RETRY_TIMEOUT_MS,
   origin = null,
 } = {}) {
   const realWorkspaceRoot = resolveWorkspaceRoot(workspaceRoot);
@@ -194,7 +220,7 @@ export async function submitWorkflow({
 
   let agents;
   try {
-    agents = await orca.installedAgents();
+    agents = await queryInstalledAgents(orca, agentsRetryTimeoutMs);
   } catch (cause) {
     throw createCoordinatorError(
       'ORCA_UNAVAILABLE',
@@ -291,7 +317,7 @@ export async function submitWorkflow({
   try {
     const createParams = {
       worktree: `path:${realWorkspaceRoot}`,
-      title: `orca-workflow ${id}`,
+      title: typeof plan.title === 'string' && plan.title.trim().length > 0 ? plan.title.trim() : 'Untitled',
       command,
     };
     if (process.platform === 'win32') {

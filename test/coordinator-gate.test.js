@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { register } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { submitControl } from '../src/control/index.js';
+import { computeStopScope, submitControl } from '../src/control/index.js';
 import { runCoordinator } from '../src/coordinator/index.js';
 import { waitForRetainedWorkerProof } from '../src/coordinator/run.js';
 import { canReleaseAcceptedSettledRetainedWorker, proveWorkerEnded } from '../src/coordinator/window.js';
@@ -43,8 +44,10 @@ function initGatedWorkflow(home, workspace) {
   const marker = path.join(workspace, 'gate.marker');
   const validated = validatePlan({
     version: 1,
+    title: 'Run gated workflow',
     steps: [{
       id: 'scan',
+      title: 'Run gated task',
       agent: 'antigravity',
       task: 'Run the gated task.',
       access: 'read',
@@ -193,7 +196,12 @@ test('coordinator falls back to one new AGY dispatch when follow-up is unavailab
 });
 
 function initWorkflow(home, workspace, steps, planExtras = {}) {
-  const validated = validatePlan({ version: 1, ...planExtras, steps });
+  const validated = validatePlan({
+    version: 1,
+    title: 'Coordinator gate test',
+    ...planExtras,
+    steps: steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  });
   assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
   const store = createStore(home);
   const workflowId = newWorkflowId();
@@ -2871,5 +2879,759 @@ test('proveWorkerEnded sets waitingForTurnEnd only when unfinished activity is t
     const result = await proveWorkerEnded(makeOrca(show), step, 'run_2', options);
     assert.equal(result.waitingForTurnEnd, undefined, label);
     assert.equal(result.releasableRetained, false, label);
+  }
+});
+
+test('gate-fix new dispatch passes step title and renames terminal after gate_fix_dispatched even when rename fails', async () => {
+  const temp = makeTempHome();
+  const workspace = makeWorkspace();
+  const { store, workflowId } = initGatedWorkflow(temp.home, workspace);
+  const eventsPath = path.join(temp.home, 'workflows', workflowId, 'events.jsonl');
+  const observedPath = path.join(temp.home, 'rename-observed.jsonl');
+  const logPath = path.join(temp.home, 'calls.jsonl');
+  const countPath = path.join(temp.home, 'count.json');
+  const initial = doneMessage({ id: 'msg_initial', dispatchId: 'ctx_worker_1', taskId: 'task_worker_1' });
+  const fixed = doneMessage({ id: 'msg_fixed', dispatchId: 'ctx_fix_2', taskId: 'task_fix_2' });
+  const script = `
+const fs = require('node:fs');
+const args = process.argv.slice(1);
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n', 'utf8');
+const key = args.slice(0, 2).join(' ');
+const bumpCount = (name) => {
+  let obj = {};
+  try { obj = JSON.parse(fs.readFileSync(${JSON.stringify(countPath)}, 'utf8')); } catch {}
+  obj[name] = (obj[name] ?? 0) + 1;
+  fs.writeFileSync(${JSON.stringify(countPath)}, JSON.stringify(obj), 'utf8');
+  return obj[name];
+};
+if (key === 'orchestration run-create' || key === 'orchestration run-current') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { runId: 'run_gate_rename' } }));
+} else if (key === 'orchestration worker-start') {
+  const n = bumpCount('start');
+  const dispatchId = n === 1 ? 'ctx_worker_1' : 'ctx_fix_2';
+  const taskId = n === 1 ? 'task_worker_1' : 'task_fix_2';
+  const terminal = n === 1 ? 'term_worker_1' : 'term_worker_2';
+  process.stdout.write(JSON.stringify({ ok: true, result: { dispatchId, taskId, runId: 'run_gate_rename', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal, workspace: 'ws::current', keptOpen: true } }));
+} else if (key === 'orchestration check') {
+  const n = bumpCount('check');
+  const msg = n === 1 ? ${JSON.stringify(initial)} : ${JSON.stringify(fixed)};
+  process.stdout.write(JSON.stringify({ ok: true, result: { messages: [msg] } }));
+} else if (key === 'terminal send') {
+  process.stdout.write(JSON.stringify({ ok: true, result: { accepted: true } }));
+} else if (key === 'orchestration send') {
+  process.stdout.write(JSON.stringify({ ok: false, error: { code: 'dispatch_gone', message: 'Dispatch gone.' } }));
+  process.exit(1);
+} else if (key === 'terminal rename') {
+  const eventTypes = fs.readFileSync(${JSON.stringify(eventsPath)}, 'utf8').trim().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line).type);
+  const term = args[args.indexOf('--terminal') + 1];
+  const title = args[args.indexOf('--title') + 1];
+  fs.appendFileSync(${JSON.stringify(observedPath)}, JSON.stringify({ term, title, eventTypes }) + '\\n', 'utf8');
+  process.stderr.write('rename unavailable');
+  process.exit(1);
+} else {
+  process.exit(64);
+}
+`;
+  const env = {
+    ...temp.env,
+    ORCA_TERMINAL_HANDLE: 'term_coord_gate_rename',
+    ORCA_WORKFLOW_ORCA_ARGV: JSON.stringify([process.execPath, '-e', script]),
+  };
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env });
+    assert.equal(out.status, 'succeeded');
+    const snap = store.readSnapshot(workflowId);
+    assert.equal(snap.steps.scan.status, 'accepted');
+    assert.equal(snap.steps.scan.gateFixes, 1);
+
+    const calls = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    const startTitles = calls
+      .filter((argv) => argv[0] === 'orchestration' && argv[1] === 'worker-start')
+      .map((argv) => argv[argv.indexOf('--task-title') + 1]);
+    assert.deepEqual(startTitles, ['Run gated task', 'Run gated task']);
+
+    const observed = fs.readFileSync(observedPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(observed.length, 2);
+    assert.equal(observed[0].term, 'term_worker_1');
+    assert.equal(observed[0].title, 'Run gated task');
+    assert.equal(observed[0].eventTypes.includes('dispatched'), true);
+    assert.equal(observed[1].term, 'term_worker_2');
+    assert.equal(observed[1].title, 'Run gated task');
+    assert.equal(observed[1].eventTypes.includes('gate_fix_dispatched'), true);
+  } finally {
+    cleanupWorkspace(workspace);
+    temp.cleanup();
+  }
+});
+
+async function waitForFile(filePath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(filePath) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(fs.existsSync(filePath), true, `expected ${filePath} to exist`);
+}
+
+async function safeFakeCleanup(fake) {
+  for (let i = 0; i < 10; i += 1) {
+    try {
+      fake.cleanup();
+      return;
+    } catch (error) {
+      if (i === 9 || !['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error?.code)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
+let customGateCoordinatorSeq = 0;
+
+function coordinatorWithCustomGateRunner(runnerSource) {
+  customGateCoordinatorSeq += 1;
+  const suffix = `?custom-gate-${customGateCoordinatorSeq}`;
+  const runner = `data:text/javascript,${encodeURIComponent(runnerSource)}`;
+  const loader = `data:text/javascript,${encodeURIComponent(`
+    let fixture;
+    export function initialize(data) { fixture = data; }
+    export function resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.endsWith(fixture.suffix)) {
+        if (specifier === './run.js') return nextResolve(specifier + fixture.suffix, context);
+        if (specifier === '../gate/runner.js') return { url: fixture.runner, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+  `)}`;
+  register(loader, { data: { runner, suffix } });
+  return import(`../src/coordinator/index.js${suffix}`).then((module) => module.runCoordinator);
+}
+
+test('stop during a long gate settles cancelled within seconds without gate_failed or gate_passed and applies receipt', async () => {
+  const temp = makeTempHome();
+  const workspace = makeWorkspace();
+  const startedFile = path.join(workspace, 'gate-started.marker');
+  const childPidFile = path.join(workspace, 'gate-child.pid');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'edit',
+    agent: 'antigravity',
+    task: 'Edit file with long gate.',
+    access: 'write',
+    paths: ['src/app.js'],
+    accept: 'report',
+    gate: {
+      command: nodeCommand(
+        `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid)); fs.writeFileSync(${JSON.stringify(startedFile)}, 'started'); setTimeout(() => {}, 30000);`,
+      ),
+    },
+  }]);
+  const writeLocks = createWriteLockManager(temp.home);
+  const done = doneMessage({ id: 'msg_long_gate', dispatchId: 'ctx_long_1', taskId: 'task_long_1' });
+  const endedShow = realWorkerShow({ dispatchId: 'ctx_long_1', runId: 'run_long_gate', taskId: 'task_long_1', terminal: 'term_long_1', ended: true });
+  endedShow.owned = true;
+  endedShow.liveness = 'exited';
+  endedShow.projection.liveness.verdict = 'exited';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_long_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_long_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_long_1', taskId: 'task_long_1', runId: 'run_long_gate', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_long_1', workspace: 'ws::current', keptOpen: true } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [done] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShow }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_long_gate' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForFile(startedFile);
+    const gatePid = Number(fs.readFileSync(childPidFile, 'utf8').trim());
+    const stopScope = computeStopScope(store.readSnapshot(workflowId));
+    const stopStartedAt = Date.now();
+    const stopReq = await submitControl({ store, workflowId, action: 'stop', params: { stopScope } });
+
+    const out = await runPromise;
+    const elapsedMs = Date.now() - stopStartedAt;
+    assert.ok(elapsedMs < 5000, `expected stop to settle within 5s, took ${elapsedMs}ms`);
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.edit.status, 'cancelled');
+    assert.equal(out.result.steps.edit.gateFixes, 0);
+    assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0);
+    assert.throws(() => process.kill(gatePid, 0));
+
+    const stopReceipt = store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === stopReq.requestId);
+    assert.equal(stopReceipt?.outcome, 'applied');
+
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'gate_passed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'gate_fix_dispatched').length, 0);
+    assert.equal(events.filter((e) => e.type === 'step_accepted').length, 0);
+    assert.ok(fake.readCalls().some((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-show'));
+  } finally {
+    fake.cleanup();
+    cleanupWorkspace(workspace);
+    temp.cleanup();
+  }
+});
+
+test('pause during a long gate does not abort the gate', async () => {
+  const temp = makeTempHome();
+  const workspace = makeWorkspace();
+  const startedFile = path.join(workspace, 'gate-started.marker');
+  const finishedFile = path.join(workspace, 'gate-finished.marker');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [
+    {
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file before pause.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: 'report',
+      gate: {
+        command: nodeCommand(
+          `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(startedFile)}, 'started'); setTimeout(() => { fs.writeFileSync(${JSON.stringify(finishedFile)}, 'finished'); process.exit(0); }, 1500);`,
+        ),
+      },
+    },
+    {
+      id: 'next',
+      agent: 'antigravity',
+      task: 'Should wait while paused.',
+      access: 'read',
+      accept: 'report',
+      dependsOn: ['edit'],
+    },
+  ]);
+  const done = doneMessage({ id: 'msg_pause_gate', dispatchId: 'ctx_pause_1', taskId: 'task_pause_1' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_pause_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_pause_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_pause_1', taskId: 'task_pause_1', runId: 'run_pause_gate', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_pause_1', workspace: 'ws::current' } }, exitCode: 0, once: true },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [done] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_pause_gate' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForFile(startedFile);
+    const pauseReq = await submitControl({ store, workflowId, action: 'pause' });
+
+    const deadline = Date.now() + 8000;
+    while (store.readSnapshot(workflowId)?.status !== 'paused' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(store.readSnapshot(workflowId)?.status, 'paused');
+    assert.equal(fs.existsSync(finishedFile), true);
+
+    await submitControl({ store, workflowId, action: 'stop' });
+    const out = await runPromise;
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.edit.status, 'accepted');
+    assert.equal(out.result.steps.next.status, 'cancelled');
+    assert.equal(store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === pauseReq.requestId)?.outcome, 'applied');
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter((e) => e.type === 'gate_passed').length, 1);
+    assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0);
+    assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-start').length, 1);
+  } finally {
+    fake.cleanup();
+    cleanupWorkspace(workspace);
+    temp.cleanup();
+  }
+});
+
+test('stop with stale stopScope during a gate does not abort or lose the step', async () => {
+  const temp = makeTempHome();
+  const workspace = makeWorkspace();
+  const startedFile = path.join(workspace, 'gate-started.marker');
+  const finishedFile = path.join(workspace, 'gate-finished.marker');
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'edit',
+    agent: 'antigravity',
+    task: 'Edit file with stale stop during gate.',
+    access: 'write',
+    paths: ['src/app.js'],
+    accept: 'report',
+    gate: {
+      command: nodeCommand(
+        `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(startedFile)}, 'started'); setTimeout(() => { fs.writeFileSync(${JSON.stringify(finishedFile)}, 'finished'); process.exit(0); }, 1400);`,
+      ),
+    },
+  }]);
+  const done = doneMessage({ id: 'msg_stale_gate', dispatchId: 'ctx_stale_1', taskId: 'task_stale_1' });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_stale_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_stale_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_stale_1', taskId: 'task_stale_1', runId: 'run_stale_gate', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_stale_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [done] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_stale_gate' } });
+
+  try {
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    await waitForFile(startedFile);
+    store.appendControlRequest(workflowId, {
+      requestId: 'req_stale_stop',
+      action: 'stop',
+      stepId: null,
+      params: {
+        stopScope: {
+          lastSeq: 1,
+          active: [{ stepId: 'edit', attempt: 1, dispatchId: 'ctx_other' }],
+        },
+      },
+      submittedAt: new Date().toISOString(),
+    });
+
+    const out = await runPromise;
+    assert.equal(out.status, 'succeeded');
+    assert.equal(out.result.steps.edit.status, 'accepted');
+    assert.equal(fs.existsSync(finishedFile), true);
+    const stopReceipt = store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === 'req_stale_stop');
+    assert.equal(stopReceipt?.outcome, 'rejected');
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter((e) => e.type === 'gate_passed').length, 1);
+    assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0);
+  } finally {
+    fake.cleanup();
+    cleanupWorkspace(workspace);
+    temp.cleanup();
+  }
+});
+
+test('stop requested just before a fast gate finishes wins over settling as succeeded', async () => {
+  const temp = makeTempHome();
+  const workspace = makeWorkspace();
+  const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+    id: 'edit',
+    agent: 'antigravity',
+    task: 'Edit file with fast gate.',
+    access: 'write',
+    paths: ['src/app.js'],
+    accept: 'report',
+    gate: { command: 'placeholder' },
+  }]);
+  const requestsFile = path.join(temp.home, 'workflows', workflowId, 'control-requests.jsonl');
+  const gateFile = path.join(workspace, 'fast-gate.mjs');
+  fs.writeFileSync(
+    gateFile,
+    [
+      "import fs from 'node:fs';",
+      `fs.appendFileSync(${JSON.stringify(requestsFile)}, JSON.stringify({ requestId: 'req_late_stop', action: 'stop', stepId: null, params: {}, submittedAt: new Date().toISOString() }) + '\\n');`,
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  const plan = store.readPlan(workflowId);
+  plan.steps[0].gate.command = `"${process.execPath}" "${gateFile}"`;
+  fs.writeFileSync(path.join(temp.home, 'workflows', workflowId, 'plan.json'), JSON.stringify(plan, null, 2));
+
+  const done = doneMessage({ id: 'msg_fast_gate', dispatchId: 'ctx_fast_1', taskId: 'task_fast_1' });
+  const endedShow = realWorkerShow({ dispatchId: 'ctx_fast_1', runId: 'run_fast_gate', taskId: 'task_fast_1', terminal: 'term_fast_1', ended: true });
+  endedShow.owned = true;
+  endedShow.liveness = 'exited';
+  endedShow.projection.liveness.verdict = 'exited';
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_fast_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_fast_gate' } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_fast_1', taskId: 'task_fast_1', runId: 'run_fast_gate', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_fast_1', workspace: 'ws::current', keptOpen: true } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [done] } }, exitCode: 0, once: true },
+    { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedShow }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_fast_gate' } });
+
+  try {
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    assert.equal(out.status, 'cancelled');
+    assert.equal(out.result.steps.edit.status, 'cancelled');
+    assert.equal(store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === 'req_late_stop')?.outcome, 'applied');
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter((e) => e.type === 'gate_passed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0);
+    assert.equal(events.filter((e) => e.type === 'step_accepted').length, 0);
+  } finally {
+    fake.cleanup();
+    cleanupWorkspace(workspace);
+    temp.cleanup();
+  }
+});
+
+test('stop turning stale after gate abort does not lose the step and reruns the gate', async () => {
+  const runWithAbortOnce = await coordinatorWithCustomGateRunner(`
+    import fs from 'node:fs';
+    export const resolveGateCommand = (command) => command;
+    export const runGate = async (gate, ws) => {
+      const countFile = ws + '/gate-calls.txt';
+      const n = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) + 1 : 1;
+      fs.writeFileSync(countFile, String(n));
+      if (n === 1) {
+        fs.appendFileSync(gate.command, JSON.stringify({
+          requestId: 'req_stale_after_abort',
+          action: 'stop',
+          stepId: null,
+          params: { stopScope: { lastSeq: 1, active: [{ stepId: 'edit', attempt: 1, dispatchId: 'ctx_stale' }] } },
+          submittedAt: new Date().toISOString(),
+        }) + '\\n');
+        return {
+          passed: false, exitCode: null, stdout: '', stderr: '', aborted: true,
+          error: Object.assign(new Error('Gate command aborted.'), { name: 'AbortError', code: 'ABORT_ERR' }),
+        };
+      }
+      return { passed: true, exitCode: 0, stdout: 'rerun-ok', stderr: '' };
+    };
+  `);
+
+  for (const mode of ['report', 'review', 'manual accept']) {
+    const modeTemp = makeTempHome();
+    const modeWorkspace = makeWorkspace();
+    const { store, workflowId } = initWorkflow(modeTemp.home, modeWorkspace, [{
+      id: 'edit',
+      agent: mode === 'report' ? 'antigravity' : 'copilot',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: mode === 'report' ? 'report' : 'review',
+      gate: { command: 'placeholder' },
+    }]);
+    const actualReqFile = path.join(modeTemp.home, 'workflows', workflowId, 'control-requests.jsonl');
+    const plan = store.readPlan(workflowId);
+    plan.steps[0].gate.command = actualReqFile;
+    fs.writeFileSync(path.join(modeTemp.home, 'workflows', workflowId, 'plan.json'), JSON.stringify(plan, null, 2));
+
+    const runId = `run_stale_abort_${mode.replace(/\s+/g, '_')}`;
+    const dispatchId = 'ctx_sa_1';
+    const taskId = 'task_sa_1';
+    const terminal = 'term_sa_1';
+    const locks = createWriteLockManager(modeTemp.home);
+    let acceptReq;
+    if (mode === 'manual accept') {
+      locks.acquire({ workflowId, stepId: 'edit', attempt: 1, workspaceRoot: modeWorkspace, paths: ['src/app.js'], owner: 'old-coordinator' });
+      locks.updateDispatch({ workflowId, stepId: 'edit', attempt: 1, workspaceRoot: modeWorkspace, dispatchId });
+      const current = { runId, stepId: 'edit', attempt: 1, dispatchId, taskId };
+      store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+      store.appendEvent(workflowId, { type: 'dispatched', ...current, payload: { terminal } });
+      store.appendEvent(workflowId, { type: 'step_awaiting_acceptance', ...current, payload: { verdict: 'needs_review' } });
+      store.writeSnapshot(workflowId, {
+        status: 'waiting', runId, coordinatorTerminal: 'term_old',
+        steps: { edit: { status: 'awaiting_acceptance', ...current, terminal, window: 'open', verdict: 'needs_review' } },
+      });
+      acceptReq = await submitControl({ store, workflowId, action: 'accept', stepId: 'edit' });
+    }
+    const fake = makeFakeOrca([
+      ...(mode === 'manual accept' ? [
+        { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+      ] : [
+        { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId, taskId, runId, state: 'ready', agent: mode === 'report' ? 'antigravity' : 'copilot', mode: 'terminal', terminal, workspace: 'ws::current' } }, exitCode: 0 },
+        { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [doneMessage({ id: 'msg_sa_1', dispatchId, taskId })] } }, exitCode: 0, once: true },
+      ]),
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    ], { env: { ...modeTemp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+
+    try {
+      const runPromise = runWithAbortOnce({ workflowId, home: modeTemp.home, env: fake.env, takeover: mode === 'manual accept' });
+      if (mode === 'review') {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const snap = store.readSnapshot(workflowId);
+          if (snap?.steps?.edit?.status === 'awaiting_acceptance' || ['succeeded', 'failed', 'cancelled', 'unknown'].includes(snap?.status)) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        if (store.readSnapshot(workflowId)?.steps?.edit?.status === 'awaiting_acceptance') {
+          await submitControl({ store, workflowId, action: 'accept', stepId: 'edit' });
+        }
+      }
+      const out = await runPromise;
+      assert.equal(out.status, 'succeeded', mode);
+      assert.equal(out.result.steps.edit.status, 'accepted', mode);
+      assert.equal(fs.readFileSync(path.join(modeWorkspace, 'gate-calls.txt'), 'utf8'), '2', mode);
+      const { events } = store.readEvents(workflowId);
+      assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0, mode);
+      assert.equal(events.filter((e) => e.type === 'gate_passed').length, 1, mode);
+      assert.equal(events.filter((e) => e.type === 'gate_fix_dispatched').length, 0, mode);
+      const staleReceipt = store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === 'req_stale_after_abort');
+      assert.equal(staleReceipt?.outcome, 'rejected', mode);
+      if (acceptReq) {
+        assert.equal(store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === acceptReq.requestId)?.outcome, 'applied', mode);
+      }
+    } finally {
+      await safeFakeCleanup(fake);
+      cleanupWorkspace(modeWorkspace);
+      modeTemp.cleanup();
+    }
+  }
+});
+
+test('unconfirmed termination on abort for stop settles unknown and keeps the write lock', async () => {
+  const runWithUnconfirmedAbort = await coordinatorWithCustomGateRunner(`
+    export const resolveGateCommand = (command) => command;
+    export const runGate = async () => ({
+      passed: false, exitCode: null, stdout: '', stderr: '', aborted: true,
+      terminationUnconfirmed: true,
+      error: Object.assign(new Error('Gate command aborted.'), { name: 'AbortError', code: 'ABORT_ERR' }),
+    });
+  `);
+
+  for (const mode of ['report', 'review', 'manual accept']) {
+    const temp = makeTempHome();
+    const workspace = makeWorkspace();
+    const runId = `run_abort_unknown_${mode.replace(/\s+/g, '_')}`;
+    const dispatchId = 'ctx_au_1';
+    const taskId = 'task_au_1';
+    const terminal = 'term_au_1';
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+      id: 'edit',
+      agent: mode === 'report' ? 'antigravity' : 'copilot',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/app.js'],
+      accept: mode === 'report' ? 'report' : 'review',
+      gate: { command: 'long-gate' },
+    }]);
+    const locks = createWriteLockManager(temp.home);
+    let acceptReq;
+    if (mode === 'manual accept') {
+      locks.acquire({ workflowId, stepId: 'edit', attempt: 1, workspaceRoot: workspace, paths: ['src/app.js'], owner: 'old-coordinator' });
+      locks.updateDispatch({ workflowId, stepId: 'edit', attempt: 1, workspaceRoot: workspace, dispatchId });
+      const current = { runId, stepId: 'edit', attempt: 1, dispatchId, taskId };
+      store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+      store.appendEvent(workflowId, { type: 'dispatched', ...current, payload: { terminal } });
+      store.appendEvent(workflowId, { type: 'step_awaiting_acceptance', ...current, payload: { verdict: 'needs_review' } });
+      store.writeSnapshot(workflowId, {
+        status: 'waiting', runId, coordinatorTerminal: 'term_old',
+        steps: { edit: { status: 'awaiting_acceptance', ...current, terminal, window: 'open', verdict: 'needs_review' } },
+      });
+      acceptReq = await submitControl({ store, workflowId, action: 'accept', stepId: 'edit' });
+    }
+    const fake = makeFakeOrca([
+      ...(mode === 'manual accept' ? [
+        { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+      ] : [
+        { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+        { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId, taskId, runId, state: 'ready', agent: mode === 'report' ? 'antigravity' : 'copilot', mode: 'terminal', terminal, workspace: 'ws::current' } }, exitCode: 0 },
+        { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [doneMessage({ id: 'msg_au_1', dispatchId, taskId })] } }, exitCode: 0, once: true },
+      ]),
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+
+    try {
+      const out = await runWithUnconfirmedAbort({ workflowId, home: temp.home, env: fake.env, takeover: mode === 'manual accept' });
+      assert.equal(out.status, 'unknown', mode);
+      assert.equal(out.result.steps.edit.status, 'unknown', mode);
+      assert.equal(out.result.steps.edit.gate.terminationUnconfirmed, true, mode);
+      assert.equal(locks.list({ workspaceRoot: workspace }).length, 1, mode);
+      assert.ok(out.result.pendingCleanup.some(({ hint }) => /gate process tree for long-gate/.test(hint)), mode);
+      const { events } = store.readEvents(workflowId);
+      assert.equal(events.filter((e) => e.type === 'gate_failed').length, 0, mode);
+      assert.equal(events.filter((e) => e.type === 'gate_passed').length, 0, mode);
+      assert.equal(events.filter((e) => e.type === 'gate_fix_dispatched').length, 0, mode);
+      const calls = fake.readCalls().map(({ argv }) => argv.slice(0, 2).join(' '));
+      assert.equal(calls.includes('orchestration send'), false, mode);
+      assert.equal(calls.includes('orchestration worker-show'), false, mode);
+      if (acceptReq) {
+        assert.equal(store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === acceptReq.requestId)?.outcome, 'rejected', mode);
+      }
+    } finally {
+      await safeFakeCleanup(fake);
+      cleanupWorkspace(workspace);
+      temp.cleanup();
+    }
+  }
+});
+
+test('reclaimStoppedWriter reclaims settled live retained follow-up and non-follow-up holders and dispatches waiting step', async () => {
+  for (const mode of ['follow_up', 'non_follow_up']) {
+    const temp = makeTempHome();
+    const workspace = makeWorkspace();
+    const locks = createWriteLockManager(temp.home);
+    const holderRunId = `run_holder_${mode}`;
+    const waiterRunId = `run_waiter_${mode}`;
+    const terminal = `term_holder_${mode}`;
+    const dispatchId = mode === 'follow_up' ? 'ctx_h2' : 'ctx_h1';
+    const taskId = mode === 'follow_up' ? 'task_h2' : 'task_h1';
+    const { store, workflowId: holderWf } = initWorkflow(temp.home, workspace, [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/shared.js'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    }]);
+    store.appendEvent(holderWf, { type: 'run_bound', runId: holderRunId, payload: { runId: holderRunId, coordinatorTerminal: 'term_h_coord' } });
+    if (mode === 'follow_up') {
+      store.appendEvent(holderWf, { type: 'dispatched', runId: holderRunId, stepId: 'edit', attempt: 1, taskId: 'task_h1', dispatchId: 'ctx_h1', agent: 'antigravity', payload: { dispatchId: 'ctx_h1', taskId: 'task_h1', terminal, keptOpen: true } });
+      store.appendEvent(holderWf, { type: 'gate_fix_dispatched', runId: holderRunId, stepId: 'edit', attempt: 2, taskId, dispatchId, payload: { mode: 'follow_up', previousDispatchId: 'ctx_h1', previousTaskId: 'task_h1', terminal, keptOpen: false } });
+    } else {
+      store.appendEvent(holderWf, { type: 'dispatched', runId: holderRunId, stepId: 'edit', attempt: 1, taskId, dispatchId, agent: 'antigravity', payload: { dispatchId, taskId, terminal, keptOpen: true } });
+    }
+    store.appendEvent(holderWf, { type: 'step_failed', runId: holderRunId, stepId: 'edit', attempt: mode === 'follow_up' ? 2 : 1, taskId, dispatchId, payload: { verdict: 'failed', reasons: ['invalid repair report'] } });
+    store.appendEvent(holderWf, { type: 'settled', runId: holderRunId, payload: { status: 'failed', version: 1, reasons: ['invalid repair report'], pendingCleanup: [] } });
+    store.writeSnapshot(holderWf, {
+      status: 'failed',
+      runId: holderRunId,
+      coordinatorTerminal: 'term_h_coord',
+      lastSeq: store.readEvents(holderWf).events.at(-1).seq,
+      steps: {
+        edit: {
+          status: 'failed',
+          attempt: mode === 'follow_up' ? 2 : 1,
+          dispatchId,
+          taskId,
+          terminal,
+          window: 'retained',
+          lockHeld: true,
+          attempts: [],
+        },
+      },
+    });
+    locks.acquire({ workflowId: holderWf, stepId: 'edit', attempt: mode === 'follow_up' ? 2 : 1, dispatchId, workspaceRoot: workspace, paths: ['src/shared.js'], owner: 'holder-coord' });
+    locks.updateDispatch({ workflowId: holderWf, stepId: 'edit', attempt: mode === 'follow_up' ? 2 : 1, workspaceRoot: workspace, dispatchId, owner: 'holder-coord' });
+
+    const { workflowId: waiterWf } = initWorkflow(temp.home, workspace, [{
+      id: 'next',
+      agent: 'antigravity',
+      task: 'Next edit.',
+      access: 'write',
+      paths: ['src/shared.js'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    }]);
+
+    const showPayload = mode === 'follow_up'
+      ? realSettledLiveRetainedFollowUpShow({
+          dispatchId,
+          taskId,
+          runId: holderRunId,
+          terminal,
+          followUpOf: 'ctx_h1',
+          originDispatchId: 'ctx_h1',
+          priorOwnerDispatchIds: ['ctx_h1'],
+        })
+      : realSettledLiveRetainedShow({ dispatchId, taskId, runId: holderRunId, terminal });
+
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: waiterRunId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: waiterRunId } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: [dispatchId, '--full'], stdout: { ok: true, result: showPayload }, exitCode: 0 },
+      { match: ['orchestration', 'worker-release'], matchContains: [dispatchId], stdout: { ok: true, result: { dispatchId, state: 'released', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+      workerStartKeptOpenRule(waiterRunId, 'ctx_w1', 'task_w1', 'term_w1'),
+      { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [doneMessage({ id: 'm_w1', dispatchId: 'ctx_w1', taskId: 'task_w1' })] } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_w1', '--full'], stdout: { ok: true, result: realSettledLiveRetainedShow({ dispatchId: 'ctx_w1', taskId: 'task_w1', runId: waiterRunId, terminal: 'term_w1' }) }, exitCode: 0 },
+      { match: ['orchestration', 'worker-release'], matchContains: ['ctx_w1'], stdout: { ok: true, result: { dispatchId: 'ctx_w1', state: 'released', processAction: 'closed_agent_terminal' } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_w_coord' } });
+
+    try {
+      const out = await runCoordinator({ workflowId: waiterWf, home: temp.home, env: fake.env, lockWaitTimeoutMs: 500 });
+      assert.equal(out.status, 'succeeded', mode);
+      assert.equal(out.result.steps.next.status, 'accepted', mode);
+      assert.equal(locks.list({ workspaceRoot: workspace }).length, 0, mode);
+      assert.equal(store.readSnapshot(holderWf).steps.edit.window, 'released', mode);
+      assert.equal(store.readSnapshot(holderWf).steps.edit.lockHeld, false, mode);
+      assert.ok(store.readEvents(holderWf).events.some((e) => e.type === 'worker_released' && e.payload?.reason === 'reclaimed_stopped_writer'), mode);
+      assert.ok(fake.readCalls().some((c) => c.argv[1] === 'worker-release' && c.argv.includes(dispatchId)), mode);
+    } finally {
+      await safeFakeCleanup(fake);
+      cleanupWorkspace(workspace);
+      temp.cleanup();
+    }
+  }
+});
+
+test('reclaimStoppedWriter refuses user-kept, working, human-waiting, unverifiable, and mismatched-chain retained holders', async () => {
+  const cases = [
+    { name: 'user-kept file', cliKeep: true },
+    { name: 'user-kept event', eventKeep: true },
+    { name: 'still working', mutate: (s) => { s.projection.stage.activity = 'working'; } },
+    { name: 'human waiting', mutate: (s) => { s.observation.agentWait = 'approval'; s.terminal.agentWait = 'approval'; } },
+    { name: 'unverifiable', mutate: (s) => { s.projection.liveness.verdict = 'unverifiable'; s.observation.status = 'unverifiable'; } },
+    { name: 'mismatched follow-up chain', mutate: (s) => { s.dispatch.followUpOf = 'ctx_other'; s.terminalResource.originDispatchId = 'ctx_other'; s.terminalResource.priorOwnerDispatchIds = ['ctx_other']; } },
+  ];
+
+  for (const tc of cases) {
+    const temp = makeTempHome();
+    const workspace = makeWorkspace();
+    const locks = createWriteLockManager(temp.home);
+    const holderRunId = 'run_holder_refuse';
+    const waiterRunId = 'run_waiter_refuse';
+    const terminal = 'term_holder_refuse';
+    const { store, workflowId: holderWf } = initWorkflow(temp.home, workspace, [{
+      id: 'edit',
+      agent: 'antigravity',
+      task: 'Edit file.',
+      access: 'write',
+      paths: ['src/refuse.js'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    }]);
+    store.appendEvent(holderWf, { type: 'run_bound', runId: holderRunId, payload: { runId: holderRunId, coordinatorTerminal: 'term_h_coord' } });
+    store.appendEvent(holderWf, { type: 'dispatched', runId: holderRunId, stepId: 'edit', attempt: 1, taskId: 'task_h1', dispatchId: 'ctx_h1', agent: 'antigravity', payload: { dispatchId: 'ctx_h1', taskId: 'task_h1', terminal, keptOpen: true } });
+    store.appendEvent(holderWf, { type: 'gate_fix_dispatched', runId: holderRunId, stepId: 'edit', attempt: 2, taskId: 'task_h2', dispatchId: 'ctx_h2', payload: { mode: 'follow_up', previousDispatchId: 'ctx_h1', previousTaskId: 'task_h1', terminal, keptOpen: false } });
+    if (tc.cliKeep) {
+      store.keepWindowOpen(holderWf, terminal);
+    }
+    if (tc.eventKeep) {
+      store.appendEvent(holderWf, { type: 'window_kept_open', runId: holderRunId, stepId: 'edit', attempt: 1, taskId: 'task_h1', dispatchId: 'ctx_h1', payload: { window: 'retained', terminal } });
+    }
+    store.appendEvent(holderWf, { type: 'step_failed', runId: holderRunId, stepId: 'edit', attempt: 2, taskId: 'task_h2', dispatchId: 'ctx_h2', payload: { verdict: 'failed', reasons: ['invalid repair report'] } });
+    store.appendEvent(holderWf, { type: 'settled', runId: holderRunId, payload: { status: 'failed', version: 1, reasons: ['invalid repair report'], pendingCleanup: [] } });
+    store.writeSnapshot(holderWf, {
+      status: 'failed',
+      runId: holderRunId,
+      coordinatorTerminal: 'term_h_coord',
+      lastSeq: store.readEvents(holderWf).events.at(-1).seq,
+      steps: {
+        edit: { status: 'failed', attempt: 2, dispatchId: 'ctx_h2', taskId: 'task_h2', terminal, window: 'retained', lockHeld: true, attempts: [] },
+      },
+    });
+    locks.acquire({ workflowId: holderWf, stepId: 'edit', attempt: 2, dispatchId: 'ctx_h2', workspaceRoot: workspace, paths: ['src/refuse.js'], owner: 'holder-coord' });
+    locks.updateDispatch({ workflowId: holderWf, stepId: 'edit', attempt: 2, workspaceRoot: workspace, dispatchId: 'ctx_h2', owner: 'holder-coord' });
+
+    const { workflowId: waiterWf } = initWorkflow(temp.home, workspace, [{
+      id: 'next',
+      agent: 'antigravity',
+      task: 'Next edit.',
+      access: 'write',
+      paths: ['src/refuse.js'],
+      accept: 'report',
+      gate: { command: nodeCommand('process.exit(0)') },
+    }]);
+
+    const showPayload = realSettledLiveRetainedFollowUpShow({
+      dispatchId: 'ctx_h2',
+      taskId: 'task_h2',
+      runId: holderRunId,
+      terminal,
+      followUpOf: 'ctx_h1',
+      originDispatchId: 'ctx_h1',
+      priorOwnerDispatchIds: ['ctx_h1'],
+    });
+    if (tc.mutate) tc.mutate(showPayload);
+
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: waiterRunId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: waiterRunId } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_h2', '--full'], stdout: { ok: true, result: showPayload }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_w_coord' } });
+
+    try {
+      const out = await runCoordinator({ workflowId: waiterWf, home: temp.home, env: fake.env, lockWaitTimeoutMs: 120 });
+      assert.equal(out.status, 'failed', tc.name);
+      assert.equal(out.result.steps.next.status, 'failed', tc.name);
+      assert.equal(locks.list({ workspaceRoot: workspace }).length, 1, tc.name);
+      assert.equal(fake.readCalls().some((c) => c.argv[1] === 'worker-release'), false, tc.name);
+      assert.equal(fake.readCalls().some((c) => c.argv[1] === 'worker-start'), false, tc.name);
+    } finally {
+      await safeFakeCleanup(fake);
+      cleanupWorkspace(workspace);
+      temp.cleanup();
+    }
   }
 });

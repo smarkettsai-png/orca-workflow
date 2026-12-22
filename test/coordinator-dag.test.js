@@ -26,7 +26,12 @@ async function waitForCondition(predicate, description, timeoutMs = 8000) {
 }
 
 function initWorkflow(home, workspaceRoot, planInput, { submitterTerminal = 'term_sub' } = {}) {
-  const validated = validatePlan(planInput);
+  const withTitles = {
+    title: 'Coordinator DAG test',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = validatePlan(withTitles);
   assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
   const store = createStore(home);
   const workflowId = newWorkflowId();

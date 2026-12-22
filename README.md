@@ -74,6 +74,7 @@ node orca-workflow/bin/orca-workflow.js doctor --agent antigravity --json
 | 參數 | 必填 | 說明 |
 | --- | --- | --- |
 | `agent` | 是 | 代理 ID，例如 `antigravity` |
+| `title` | 是 | 簡短單行標題，去頭尾空白後 1 到 60 個字元（Unicode code points），不可含控制字元 |
 | `task` | 是 | 能獨立執行的任務說明，寫清目標、相關事實、可讀範圍與完成條件 |
 | `workspace` | 否 | 工作區的絕對路徑，預設為 Pi 的目前目錄 |
 
@@ -117,9 +118,11 @@ orca-workflow result <workflowId> --json
 ```json
 {
   "version": 1,
+  "title": "列出 P01–P11 驗收項目",
   "steps": [
     {
       "id": "task",
+      "title": "整理 P01–P11 標題與行號",
       "agent": "antigravity",
       "task": "讀 SPEC.md，列出 P01 到 P11 的標題與行號。不修改任何檔案。",
       "access": "read",
@@ -132,6 +135,7 @@ orca-workflow result <workflowId> --json
 | 欄位 | 規則 |
 | --- | --- |
 | `version` | 固定為 `1` |
+| `title` | 計畫根欄位與每個步驟皆必填；單行字串，去頭尾空白後 1 到 60 個 Unicode code points，不可含控制字元 |
 | `steps` | 非空陣列；Phase 3 前只接受 1 個步驟 |
 | `id` | 流程內唯一，不可包含路徑分隔字元 |
 | `agent` | `antigravity` 或 `copilot` |
@@ -160,6 +164,8 @@ orca-workflow result <workflowId> --json
 1. `run` 或 `OrcaAgent` 驗證計畫檔，然後在 Orca 開一個協調者分頁。
 2. 協調者建立 Orca Run，把任務派給工作者，並接收工作者的 `worker_done` 回報。
 3. 協調者驗收結果並寫入結果檔，然後關閉自己的分頁。協調者如果異常結束，分頁會留著，方便查看錯誤。
+
+流程保留的失敗工作者分頁不會在流程失敗當下立刻關閉，方便除錯；只在後續步驟需要同一個寫入鎖，或使用者執行 `inspect --release` 時才會以相同的已結束／已定案證明回收（使用者要求保留、借用、未持有或無法驗證的分頁仍會被保護）。若寫入鎖持有者已結束或擁有者已不在，連續等待滿 10 分鐘（暫停期間不計入，換持有者時歸零）仍無法回收時，等待中的步驟會直接標記失敗並保持可重試，原因會附上持有者流程、步驟與對應的 `inspect` 指令；仍在執行中的持有者不會逾時，鎖檔也不會被強制刪除。遇到 Orca 重啟、重新啟動、連線被拒或尚未就緒等暫時性錯誤時，協調者會持續重試 `check` 最長 10 分鐘（僅記錄開始與恢復／逾時事件，期間仍會處理停止請求，也不會重複派工），送出時的唯讀代理查詢最多重試 60 秒且不重試任何建立呼叫；其他 `check` 錯誤仍維持連續 3 次即以 `unknown` 結束。
 
 工作者不做 Git 寫入。流程資料存在本機：
 

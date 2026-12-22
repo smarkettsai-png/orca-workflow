@@ -139,10 +139,10 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function finishResult(result, command, stdout, stderr, timedOut, stdoutTruncated, stderrTruncated) {
+function finishResult(result, command, stdout, stderr, timedOut, aborted, stdoutTruncated, stderrTruncated) {
   const exitCode = result.exitCode ?? null;
   return {
-    passed: !timedOut && exitCode === 0,
+    passed: !timedOut && !aborted && exitCode === 0,
     command,
     exitCode,
     stdout,
@@ -150,9 +150,17 @@ function finishResult(result, command, stdout, stderr, timedOut, stdoutTruncated
     ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
     ...(stderrTruncated ? { stderrTruncated: true } : {}),
     ...(timedOut ? { timedOut: true } : {}),
+    ...(aborted ? { aborted: true } : {}),
     ...(result.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
     ...(result.error ? { error: result.error } : {}),
   };
+}
+
+function createAbortError() {
+  const error = new Error('Gate command aborted.');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
 }
 
 function appendOutput(state, chunk, maxBytes) {
@@ -205,6 +213,7 @@ export function runGate(gate, workspace, options = {}) {
   }
   const spawnImpl = options.spawn ?? spawn;
   const processKill = options.processKill ?? ((pid, signal) => process.kill(pid, signal));
+  const signal = options.signal;
 
   return new Promise((resolve) => {
     const stdoutState = { chunks: [], bytes: 0, truncated: false };
@@ -212,9 +221,18 @@ export function runGate(gate, workspace, options = {}) {
     let settled = false;
     let timer = null;
     let closeGraceTimer = null;
+    let abortListener = null;
     let exited = false;
     let exitedCode = null;
     let timedOut = false;
+    let aborted = false;
+
+    const removeAbortListener = () => {
+      if (signal && abortListener !== null) {
+        signal.removeEventListener('abort', abortListener);
+        abortListener = null;
+      }
+    };
 
     const clearTimers = () => {
       if (timer !== null) {
@@ -225,6 +243,7 @@ export function runGate(gate, workspace, options = {}) {
         clearTimeout(closeGraceTimer);
         closeGraceTimer = null;
       }
+      removeAbortListener();
     };
 
     const destroyPipes = () => {
@@ -247,11 +266,18 @@ export function runGate(gate, workspace, options = {}) {
           Buffer.concat(stdoutState.chunks).toString('utf8'),
           Buffer.concat(stderrState.chunks).toString('utf8'),
           timedOut,
+          aborted,
           stdoutState.truncated,
           stderrState.truncated,
         ),
       );
     };
+
+    if (signal?.aborted) {
+      aborted = true;
+      finish({ exitCode: null, error: createAbortError() });
+      return;
+    }
 
     let child;
     try {
@@ -268,11 +294,33 @@ export function runGate(gate, workspace, options = {}) {
       return;
     }
 
+    const onAbort = () => {
+      if (settled || exited || timedOut || aborted) {
+        return;
+      }
+      aborted = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      removeAbortListener();
+      destroyPipes();
+      killProcessTree(child, {
+        platform,
+        spawnImpl,
+        processKill,
+        killTimeoutMs,
+      }).then((treeEnded) => {
+        finish({ exitCode: null, error: createAbortError(), terminationUnconfirmed: !treeEnded });
+      });
+    };
+
     timer = setTimeout(() => {
-      if (settled || exited) {
+      if (settled || exited || aborted) {
         return;
       }
       timedOut = true;
+      removeAbortListener();
       destroyPipes();
       killProcessTree(child, {
         platform,
@@ -286,17 +334,25 @@ export function runGate(gate, workspace, options = {}) {
       });
     }, timeoutMs);
 
+    if (signal) {
+      abortListener = onAbort;
+      signal.addEventListener('abort', abortListener, { once: true });
+      if (signal.aborted) {
+        onAbort();
+      }
+    }
+
     child.stdout?.on('data', (chunk) => appendOutput(stdoutState, chunk, maxOutputBytes));
     child.stdout?.on('error', () => {});
     child.stderr?.on('data', (chunk) => appendOutput(stderrState, chunk, maxOutputBytes));
     child.stderr?.on('error', () => {});
     child.once('error', (error) => {
-      if (!timedOut) {
+      if (!timedOut && !aborted) {
         finish({ exitCode: null, error });
       }
     });
     child.once('exit', (exitCode) => {
-      if (settled || timedOut) {
+      if (settled || timedOut || aborted) {
         return;
       }
       exited = true;
@@ -305,13 +361,14 @@ export function runGate(gate, workspace, options = {}) {
         clearTimeout(timer);
         timer = null;
       }
+      removeAbortListener();
       closeGraceTimer = setTimeout(() => {
         destroyPipes();
         finish({ exitCode: exitedCode });
       }, EXIT_CLOSE_GRACE_MS);
     });
     child.once('close', (exitCode) => {
-      if (!timedOut) {
+      if (!timedOut && !aborted) {
         finish({ exitCode: exited ? exitedCode : exitCode });
       }
     });

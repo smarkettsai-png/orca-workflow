@@ -3,14 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  createOrcaWorkflowExtension,
+  createResultMessageRenderer,
   createScreenState,
   createWorkflowScreenController,
+  formatControlStatus,
+  formatTabName,
+  formatWorkflowStatusLine,
   handleScreenKey,
   loadListRows,
   openWorkflowScreen,
   orderSteps,
   parseTerminalKey,
   renderScreenLines,
+  stripAnsi,
   truncateLine,
   visibleWidth,
   wrapLine,
@@ -57,12 +63,13 @@ function seedWorkflow(store, {
 function makeSamplePlan() {
   return {
     version: 1,
+    title: 'Sample Feature Workflow',
     maxParallel: 2,
     order: ['prep', 'impl', 'review_step'],
     steps: [
-      { id: 'review_step', agent: 'antigravity', task: 'Review changes.', access: 'read', accept: 'review', dependsOn: ['impl'], paths: [], requiredChecks: [] },
-      { id: 'prep', agent: 'antigravity', task: 'Prepare context.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
-      { id: 'impl', agent: 'antigravity', task: 'Edit target file.', access: 'write', accept: 'review', dependsOn: ['prep'], paths: ['src/app.js'], requiredChecks: ['tests'] },
+      { id: 'review_step', title: 'Review changes', agent: 'antigravity', task: 'Review changes.', access: 'read', accept: 'review', dependsOn: ['impl'], paths: [], requiredChecks: [] },
+      { id: 'prep', title: 'Prepare context', agent: 'antigravity', task: 'Prepare context.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+      { id: 'impl', title: 'Edit target file', agent: 'antigravity', task: 'Edit target file.', access: 'write', accept: 'review', dependsOn: ['prep'], paths: ['src/app.js'], requiredChecks: ['tests'] },
     ],
   };
 }
@@ -107,14 +114,16 @@ test('list rows show progress, pending human count, session marker, and persist 
 
     const state = createScreenState({ sessionId: 'sess_current', workflows: rows });
     const lines = renderScreenLines(state, { width: 120, height: 20 });
-    assert.ok(lines.some((line) => line.includes(`[*] ${mine} | waiting | 1/3 | pending:2`)));
-    assert.ok(lines.some((line) => line.includes(`[ ] ${other} | running | 0/3 | pending:0`)));
+    assert.ok(lines.some((line) => line.includes('[*] Sample Feature Workflow | waiting | 1/3 | pending:2')));
+    assert.ok(lines.some((line) => line.includes('[ ] Sample Feature Workflow | running | 0/3 | pending:0')));
+    assert.equal(lines.join('\n').includes(mine), false);
+    assert.equal(lines.join('\n').includes(other), false);
   } finally {
     temp.cleanup();
   }
 });
 
-test('workflow view orders steps by dependency order and renders missing W5 fields as "-"', () => {
+test('workflow view orders steps by dependency order and omits empty optional fields and placeholder dashes', () => {
   const plan = makeSamplePlan();
   const snapshot = {
     status: 'running',
@@ -140,15 +149,20 @@ test('workflow view orders steps by dependency order and renders missing W5 fiel
     steps: ordered,
   };
   const lines = renderScreenLines(state, { width: 180, height: 20 });
-  const prepIndex = lines.findIndex((line) => line.includes('prep | accepted'));
-  const implIndex = lines.findIndex((line) => line.includes('impl | running'));
-  const revIndex = lines.findIndex((line) => line.includes('review_step | pending'));
+  const prepIndex = lines.findIndex((line) => line.includes('Prepare context | accepted'));
+  const implIndex = lines.findIndex((line) => line.includes('Edit target file | running'));
+  const revIndex = lines.findIndex((line) => line.includes('Review changes | pending'));
   assert.ok(prepIndex > 0 && prepIndex < implIndex && implIndex < revIndex);
-  assert.ok(lines[implIndex].includes('elapsed:-'));
-  assert.ok(lines[implIndex].includes('act:-'));
-  assert.ok(lines[implIndex].includes('stalled:-'));
-  assert.ok(lines[0].includes('orca-workflow - wf-order'));
-  assert.ok(lines.some((line) => line.includes('Started: -')));
+  assert.equal(lines[prepIndex].includes('att:'), false);
+  assert.ok(lines[implIndex].includes('att:2'));
+  assert.equal(lines[implIndex].includes('elapsed:-'), false);
+  assert.equal(lines[implIndex].includes('act:'), false);
+  assert.equal(lines[implIndex].includes('stalled:-'), false);
+  assert.equal(lines[implIndex].includes('agent:'), false);
+  assert.equal(lines[revIndex].includes('waiting on Edit target file'), true);
+  assert.ok(lines[0].includes('orca-workflow - Sample Feature Workflow'));
+  assert.equal(lines[0].includes('wf-order'), false);
+  assert.equal(lines.some((line) => line.includes('Started: -')), false);
 });
 
 test('only availableActions keys are offered and non-available keys emit no control effects', () => {
@@ -220,8 +234,9 @@ test('retry confirm renders old failure, affected downstream, and write paths, a
   };
 
   const lines = renderScreenLines(state, { width: 120, height: 20 });
+  assert.ok(lines.some((line) => line.includes('Edit target file')));
   assert.ok(lines.some((line) => line.includes('unit tests failed')));
-  assert.ok(lines.some((line) => line.includes('review_step')));
+  assert.ok(lines.some((line) => line.includes('Review changes')));
   assert.ok(lines.some((line) => line.includes('src/app.js')));
 
   const confirmed = handleScreenKey(state, 'char:y');
@@ -337,7 +352,7 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
     await controller.handleKey('escape');
     await controller.handleKey('char:s');
     assert.equal(controller.getState().view, 'confirm');
-    assert.ok(controller.render(120, 20).some((line) => line.includes('review_step')));
+    assert.ok(controller.render(120, 20).some((line) => line.includes('Review changes')));
     await controller.handleKey('char:y');
     reqs = store.readControlRequests(workflowId).requests;
     assert.equal(reqs.length, 4);
@@ -354,7 +369,8 @@ test('accept, reject, reply, skip, pause/resume, and stop call submitControl wit
     assert.equal(controller.getState().confirm.kind, 'stop-1');
     await controller.handleKey('char:y');
     assert.equal(controller.getState().confirm.kind, 'stop-2');
-    assert.ok(controller.render(120, 20).some((line) => line.includes(workflowId)));
+    assert.ok(controller.render(120, 20).some((line) => line.includes('Sample Feature Workflow')));
+    assert.equal(controller.render(120, 20).join('\n').includes(workflowId), false);
     assert.equal(store.readControlRequests(workflowId).requests.length, 5);
     await controller.handleKey('char:y');
     reqs = store.readControlRequests(workflowId).requests;
@@ -513,12 +529,17 @@ test('c shows workerRead text and o falls back when terminalSwitch is missing, t
     });
     await ctrlMissing.handleKey('enter');
     await ctrlMissing.handleKey('char:c');
-    assert.ok(ctrlMissing.render(120, 20).some((line) => line.includes('term_worker_open')));
+    const missingOutput = ctrlMissing.render(120, 20).join('\n');
+    assert.match(missingOutput, /Prepare context/);
+    assert.equal(missingOutput.includes('term_worker_open'), false);
+    assert.equal(missingOutput.includes('ctx_open'), false);
+    assert.equal(missingOutput.includes('CLI:'), false);
     await ctrlMissing.handleKey('escape');
     await ctrlMissing.handleKey('char:o');
     const missingFocus = ctrlMissing.render(120, 20).join('\n');
-    assert.match(missingFocus, /term_worker_open/);
-    assert.match(missingFocus, /orca terminal switch --terminal term_worker_open/);
+    assert.match(missingFocus, /Prepare context/);
+    assert.equal(missingFocus.includes('term_worker_open'), false);
+    assert.equal(missingFocus.includes('orca terminal switch'), false);
 
     const workingOrca = {
       async workerRead({ dispatchId }) {
@@ -543,8 +564,9 @@ test('c shows workerRead text and o falls back when terminalSwitch is missing, t
     await ctrlWorking.handleKey('char:o');
     const throwFocus = ctrlWorking.render(120, 20).join('\n');
     assert.match(throwFocus, /tab not found/);
-    assert.match(throwFocus, /term_worker_open/);
-    assert.match(throwFocus, /orca terminal switch --terminal term_worker_open/);
+    assert.match(throwFocus, /Prepare context/);
+    assert.equal(throwFocus.includes('term_worker_open'), false);
+    assert.equal(throwFocus.includes('orca terminal switch'), false);
 
     await ctrlWorking.handleKey('escape');
     await ctrlWorking.handleKey('down');
@@ -552,13 +574,16 @@ test('c shows workerRead text and o falls back when terminalSwitch is missing, t
     const recycledFocus = ctrlWorking.render(200, 20).join('\n');
     assert.match(recycledFocus, /recycled/i);
     assert.match(recycledFocus, /Saved output summary\./);
-    assert.match(recycledFocus, new RegExp(workflowId));
+    assert.match(recycledFocus, /Edit target file: passed/);
+    assert.equal(recycledFocus.includes(workflowId), false);
+    assert.equal(recycledFocus.includes('Full result:'), false);
 
     await ctrlWorking.handleKey('escape');
     await ctrlWorking.handleKey('down');
     await ctrlWorking.handleKey('char:o');
     const noTermFocus = ctrlWorking.render(200, 20).join('\n');
-    assert.match(noTermFocus, /ctx_no_term \(step review_step\)/);
+    assert.match(noTermFocus, /Review changes/);
+    assert.equal(noTermFocus.includes('ctx_no_term'), false);
   } finally {
     temp.cleanup();
   }
@@ -832,7 +857,7 @@ test('details view shows only current attempt evidence, checks, attachments, tas
     assert.match(detailsText, /new-ev\.js:10/);
     assert.match(detailsText, /lint: passed/);
     assert.match(detailsText, /artifact\.txt/);
-    assert.match(detailsText, /WAITING.*permission/i);
+    assert.match(detailsText, /Agent wait: WAITING.*permission/i);
     await controller.handleKey('char:o');
     assert.doesNotMatch(controller.render(180, 40).join('\n'), /STALE ATTEMPT 1 SUMMARY/);
     await controller.handleKey('escape');
@@ -841,13 +866,15 @@ test('details view shows only current attempt evidence, checks, attachments, tas
     await controller.handleKey('down');
     await controller.handleKey('enter');
     const implText = controller.render(160, 40).join('\n');
-    assert.match(implText, /none \(observed\)/i);
+    assert.equal(implText.includes('Agent wait:'), false);
+    assert.equal(implText.includes('none (observed)'), false);
 
     await controller.handleKey('escape');
     await controller.handleKey('down');
     await controller.handleKey('enter');
     const revText = controller.render(160, 40).join('\n');
-    assert.match(revText, /unobserved/i);
+    assert.equal(revText.includes('Agent wait:'), false);
+    assert.equal(revText.includes('unobserved'), false);
   } finally {
     temp.cleanup();
   }
@@ -2216,4 +2243,331 @@ test('bug #73: scrollOffset is clamped in details, output, and focus views so Up
   await ctrl.handleKey('char:o');
   assert.equal(ctrl.getState().view, 'focus');
   await assertScrollClamped('focus');
+});
+
+test('no workflow, dispatch, task, message, terminal, or request ids leak to human-facing views, renderers, status line, or notices', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+
+  const dispatchId = 'ctx_7f3a91c2b8e4';
+  const taskId = 'task_9d4e21a6c0f8';
+  const messageId = 'msg_3b8c52e7d1a9';
+  const terminal = 'term_6a1f84d3e2b7';
+  const coordinatorTerminal = 'term_coord_5e2b91c4a8d0';
+  const requestId = 'req_4c7d82f1b5a3';
+  const dirtySummary = '\x1b[31mWorker summary\x1b[0m\x07 clean\x9b31m!';
+  const dirtyReason = '\x1b]52;c;ZXZpbA==\x07Check failed';
+
+  const plan = {
+    version: 1,
+    title: 'Ship login fix',
+    maxParallel: 1,
+    order: ['audit', 'patch'],
+    steps: [
+      { id: 'audit', title: 'Audit auth flow', agent: 'antigravity', task: 'Audit auth.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+      { id: 'patch', title: 'Patch auth guard', agent: 'antigravity', task: 'Patch auth.', access: 'write', accept: 'review', dependsOn: ['audit'], paths: ['src/auth.js'], requiredChecks: ['unit'] },
+    ],
+  };
+
+  const workflowId = newWorkflowId();
+  store.initWorkflow(workflowId, {
+    plan,
+    source: {
+      submittedAt: new Date().toISOString(),
+      workspaceRoot: process.cwd(),
+      submitterTerminal: null,
+      host: 'pi',
+      origin: { sessionId: 'sess_noleak', sessionFile: null },
+    },
+  });
+  store.appendEvent(workflowId, { type: 'dispatched', stepId: 'patch', attempt: 2, dispatchId, payload: {} });
+  store.writeResult(workflowId, {
+    status: 'failed',
+    steps: {
+      audit: { status: 'accepted', verdict: 'passed', summary: 'All clear.', evidence: ['src/auth.js:1'], reasons: [] },
+      patch: { status: 'failed', verdict: 'failed', summary: dirtySummary, evidence: ['src/auth.js:9'], reasons: [dirtyReason] },
+    },
+    reasons: [dirtyReason],
+    pendingCleanup: [],
+    deliveries: [],
+  });
+  const snapshot = {
+    status: 'waiting',
+    runId: 'run_noleak',
+    coordinatorTerminal,
+    paused: false,
+    lastSeq: 3,
+    steps: {
+      audit: { status: 'accepted', attempt: 1, dispatchId: 'ctx_audit_1111', taskId: 'task_audit_1111', terminal: 'term_audit_1111', window: 'recycled' },
+      patch: {
+        status: 'waiting_human',
+        attempt: 2,
+        dispatchId,
+        taskId,
+        terminal,
+        window: 'open',
+        stalled: true,
+        startedAt: '2026-12-22T00:00:00.000Z',
+        lastActivityAt: '2026-12-22T00:01:00.000Z',
+        specFile: 'C:\\secret\\spec.json',
+        reason: 'waiting on input',
+        question: { messageId, text: 'Apply patch?' },
+        attempts: [{ attempt: 1, status: 'failed', dispatchId, reason: 'timeout' }],
+        summary: dirtySummary,
+        evidence: ['src/auth.js:9'],
+        checks: [{ name: 'unit', status: 'failed', evidence: '1 failed' }],
+        attachments: ['report.txt'],
+        agentWait: { kind: 'permission', source: 'hook' },
+      },
+    },
+  };
+  store.writeSnapshot(workflowId, snapshot);
+
+  const forbidden = [
+    workflowId,
+    dispatchId,
+    taskId,
+    messageId,
+    terminal,
+    coordinatorTerminal,
+    requestId,
+    'ctx_audit_1111',
+    'task_audit_1111',
+    'term_audit_1111',
+    'Dispatch:',
+    'TaskId:',
+    'Spec file:',
+    'spec.json',
+    'orca terminal switch',
+    'orca orchestration worker-read',
+    'Full result:',
+  ];
+
+  const assertClean = (label, text) => {
+    const plain = stripAnsi(text);
+    for (const token of forbidden) {
+      assert.equal(plain.includes(token), false, `${label} leaked "${token}" in:\n${plain}`);
+    }
+    assert.equal(text.includes('\x1b]52'), false, `${label} leaked OSC sequence`);
+    assert.equal(text.includes('\x07'), false, `${label} leaked BEL`);
+    assert.equal(text.includes('\x9b'), false, `${label} leaked C1 CSI`);
+  };
+
+  assert.equal(formatTabName({ title: 'Patch auth guard', stepId: 'patch', step: snapshot.steps.patch, plan }), 'Patch auth guard');
+
+  const ctrl = createWorkflowScreenController({
+    store,
+    sessionId: 'sess_noleak',
+    getOrca: () => ({}),
+    now: () => Date.parse('2026-12-22T00:02:00.000Z'),
+  });
+  t.after(() => ctrl.dispose());
+  assertClean('list view', ctrl.render(160, 30).join('\n'));
+
+  await ctrl.handleKey('enter');
+  assertClean('workflow view', ctrl.render(160, 30).join('\n'));
+  const workflowText = ctrl.render(160, 30).join('\n');
+  assert.match(workflowText, /Patch auth guard/);
+  assert.match(workflowText, /STALLED/);
+  assert.match(workflowText, /\[QUESTION\]/);
+  assert.match(workflowText, /WAITING/);
+
+  await ctrl.handleKey('down');
+  await ctrl.handleKey('enter');
+  const detailsText = ctrl.render(160, 60).join('\n');
+  assertClean('details view', detailsText);
+  assert.match(detailsText, /Worker summary clean!/);
+  assert.equal(detailsText.includes('ZXZpbA=='), false);
+
+  await ctrl.handleKey('char:q');
+  assertClean('input reply view', ctrl.render(160, 30).join('\n'));
+  await ctrl.handleKey('escape');
+
+  await ctrl.handleKey('char:c');
+  assertClean('output view', ctrl.render(160, 30).join('\n'));
+  await ctrl.handleKey('escape');
+
+  await ctrl.handleKey('char:o');
+  assertClean('focus view (unavailable)', ctrl.render(160, 30).join('\n'));
+  await ctrl.handleKey('escape');
+
+  await ctrl.handleKey('escape');
+  await ctrl.handleKey('up');
+  await ctrl.handleKey('char:o');
+  assertClean('focus view (recycled)', ctrl.render(160, 30).join('\n'));
+  await ctrl.handleKey('escape');
+
+  const baseState = {
+    ...ctrl.getState(),
+    pendingControl: { requestId, action: 'retry', stepId: 'patch', state: 'sent', reason: null },
+  };
+  assertClean('control status sent', formatControlStatus(baseState.pendingControl, plan));
+  assertClean(
+    'control status rejected',
+    formatControlStatus({ ...baseState.pendingControl, state: 'rejected', reason: 'stale' }, plan),
+  );
+
+  for (const confirm of [
+    { kind: 'retry', stepId: 'patch', expectedAttempt: 2, oldFailure: 'boom', downstream: ['audit'], writePaths: ['src/auth.js'] },
+    { kind: 'skip', stepId: 'patch', stepStatus: 'failed', expectedAttempt: 2, downstream: ['audit'] },
+    { kind: 'stop-1', workflowId, activeIds: ['patch'], allCount: 2 },
+    { kind: 'stop-2', workflowId, activeIds: ['patch'], allCount: 2 },
+    { kind: 'resume-takeover', workflowId, status: 'paused', wasPaused: true },
+  ]) {
+    const rendered = renderScreenLines({ ...baseState, view: 'confirm', confirm }, { width: 160, height: 30 }).join('\n');
+    assertClean(`confirm ${confirm.kind}`, rendered);
+  }
+
+  assertClean(
+    'status line',
+    formatWorkflowStatusLine(plan.title, snapshot, { audit: 'Audit auth flow', patch: 'Patch auth guard' }),
+  );
+
+  const notifications = [];
+  await openWorkflowScreen({
+    ctx: { mode: 'print', ui: { notify: (msg) => notifications.push(msg) } },
+    store,
+    sessionId: 'sess_noleak',
+  });
+  assert.equal(notifications.length, 1);
+  assertClean('non-TUI notice', notifications[0]);
+
+  const renderer = createResultMessageRenderer();
+  const resultMsg = {
+    role: 'custom',
+    customType: 'orca-workflow-result',
+    content: `raw ${workflowId} ${dispatchId}`,
+    details: {
+      workflowId,
+      version: 1,
+      title: plan.title,
+      status: 'failed',
+      steps: [
+        { title: 'Patch auth guard', verdict: 'failed', summary: dirtySummary, reasons: [dirtyReason] },
+      ],
+    },
+  };
+  const theme = { fg: (_c, s) => s };
+  assertClean('message renderer collapsed', renderer(resultMsg, { expanded: false }, theme).render(120).join('\n'));
+  const expandedRendered = renderer(resultMsg, { expanded: true }, theme).render(120).join('\n');
+  assertClean('message renderer expanded', expandedRendered);
+  assert.match(expandedRendered, /Worker summary clean!/);
+
+  const tools = new Map();
+  const notices = [];
+  const fakePi = {
+    registerTool: (tool) => tools.set(tool.name, tool),
+    registerMessageRenderer: () => {},
+    on: (evt, fn) => {
+      if (evt === 'session_start') {
+        fakePi._start = fn;
+      } else if (evt === 'session_shutdown') {
+        fakePi._stop = fn;
+      }
+    },
+    sendMessage: () => {},
+  };
+  store.writeSnapshot(workflowId, { ...snapshot, status: 'failed' });
+  createOrcaWorkflowExtension({ env: temp.env, home: temp.home, pollMs: 5000 })(fakePi);
+  const agentTool = tools.get('OrcaAgent');
+  const wfTool = tools.get('OrcaWorkflow');
+  assertClean('OrcaAgent renderCall partial', agentTool.renderCall({}, theme, {}).render(80).join('\n'));
+  assertClean('OrcaAgent renderCall full', agentTool.renderCall({ agent: 'antigravity', title: 'Quick audit', task: workflowId }, theme, {}).render(80).join('\n'));
+  assertClean('OrcaAgent renderResult ok', agentTool.renderResult({ content: [{ type: 'text', text: workflowId }], details: { workflowId, title: 'Quick audit', status: 'starting', runId: 'run_x' } }, { expanded: false }, theme, {}).render(80).join('\n'));
+  assertClean('OrcaWorkflow renderCall partial', wfTool.renderCall(undefined, theme, {}).render(80).join('\n'));
+  assertClean('OrcaWorkflow renderCall full', wfTool.renderCall({ plan }, theme, {}).render(80).join('\n'));
+  assertClean('OrcaWorkflow renderResult ok', wfTool.renderResult({ content: [{ type: 'text', text: workflowId }], details: { workflowId, title: plan.title, status: 'running' } }, { expanded: false }, theme, {}).render(80).join('\n'));
+  const errRender = wfTool.renderResult({ isError: true, content: [{ type: 'text', text: 'PLAN_INVALID: bad title' }] }, { expanded: false }, theme, {}).render(80).join('\n');
+  assert.match(errRender, /PLAN_INVALID: bad title/);
+  const colorTheme = { fg: (color, s) => `<${color}>${s}</${color}>` };
+  const agentCtxErr = agentTool.renderResult(
+    { content: [{ type: 'text', text: 'ORCA_UNAVAILABLE: agent failed' }], details: {} },
+    { expanded: false },
+    colorTheme,
+    { isError: true },
+  ).render(80).join('\n');
+  assert.match(agentCtxErr, /<error>ORCA_UNAVAILABLE: agent failed<\/error>/);
+  assert.equal(agentCtxErr.includes('submitted'), false);
+  const wfCtxErr = wfTool.renderResult(
+    { content: [{ type: 'text', text: 'PLAN_INVALID: missing title' }], details: {} },
+    { expanded: false },
+    colorTheme,
+    { isError: true },
+  ).render(80).join('\n');
+  assert.match(wfCtxErr, /<error>PLAN_INVALID: missing title<\/error>/);
+  assert.equal(wfCtxErr.includes('submitted'), false);
+
+  fakePi._start({ reason: 'startup' }, {
+    cwd: temp.home,
+    ui: { setStatus() {}, notify: (msg) => notices.push(msg) },
+    sessionManager: { getSessionId: () => 'sess_noleak', getSessionFile: () => null },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  fakePi._stop({}, {});
+  for (const notice of notices) {
+    assertClean('settled notice', notice);
+  }
+});
+
+test('old workflows without titles show Untitled with local creation time and omit missing details lines', async (t) => {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const store = createStore(temp.home);
+
+  const legacyPlan = {
+    version: 1,
+    maxParallel: 1,
+    order: ['legacy_step'],
+    steps: [
+      { id: 'legacy_step', agent: 'antigravity', task: 'Run legacy check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+    ],
+  };
+
+  const wf1 = seedWorkflow(store, {
+    sessionId: 'sess_legacy',
+    status: 'running',
+    plan: legacyPlan,
+    steps: { legacy_step: { status: 'running', attempt: 1, dispatchId: 'ctx_leg_1', taskId: 'task_leg_1' } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  const wf2 = seedWorkflow(store, {
+    sessionId: 'sess_legacy',
+    status: 'running',
+    plan: legacyPlan,
+    steps: { legacy_step: { status: 'running', attempt: 1, dispatchId: 'ctx_leg_2', taskId: 'task_leg_2' } },
+  });
+
+  const rows = loadListRows(store, 'sess_legacy');
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].title, /^Untitled \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.match(rows[1].title, /^Untitled \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.notEqual(rows[0].title, rows[1].title);
+  assert.equal(rows[0].title.includes(wf1), false);
+  assert.equal(rows[0].title.includes(wf2), false);
+
+  const ctrl = createWorkflowScreenController({ store, sessionId: 'sess_legacy' });
+  t.after(() => ctrl.dispose());
+  await ctrl.handleKey('enter');
+  const wfText = ctrl.render(160, 24).join('\n');
+  assert.match(wfText, /orca-workflow - Untitled/);
+  assert.match(wfText, /legacy_step \| running/);
+  assert.equal(wfText.includes(wf1), false);
+  assert.equal(wfText.includes(wf2), false);
+
+  await ctrl.handleKey('enter');
+  const detailsText = ctrl.render(160, 40).join('\n');
+  assert.match(detailsText, /Step: legacy_step/);
+  assert.equal(detailsText.includes('Dispatch:'), false);
+  assert.equal(detailsText.includes('TaskId:'), false);
+  assert.equal(detailsText.includes('Spec file:'), false);
+  assert.equal(detailsText.includes('Summary: -'), false);
+  assert.equal(detailsText.includes('Evidence: -'), false);
+  assert.equal(detailsText.includes('Checks: -'), false);
+  assert.equal(detailsText.includes('Attachments: -'), false);
+  assert.equal(detailsText.includes('Depends on: -'), false);
+  assert.equal(detailsText.includes('Paths: -'), false);
+  assert.equal(detailsText.includes('Reason: -'), false);
+  assert.equal(detailsText.includes('Question: -'), false);
+  assert.equal(detailsText.includes('Previous attempts: -'), false);
 });

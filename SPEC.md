@@ -115,10 +115,12 @@ Claude Code Skill → Bash ────┘               │
 ```json
 {
   "version": 1,
+  "title": "調查設定載入與測試涵蓋",
   "maxParallel": 2,
   "steps": [
     {
       "id": "config",
+      "title": "調查設定載入順序",
       "agent": "antigravity",
       "task": "唯讀調查設定載入順序，列出檔案及行號。",
       "access": "read",
@@ -126,6 +128,7 @@ Claude Code Skill → Bash ────┘               │
     },
     {
       "id": "tests",
+      "title": "調查設定測試範圍",
       "agent": "antigravity",
       "task": "唯讀調查設定測試涵蓋範圍，列出測試名稱及檔案。",
       "access": "read",
@@ -133,6 +136,7 @@ Claude Code Skill → Bash ────┘               │
     },
     {
       "id": "summary",
+      "title": "彙整缺少的測試",
       "agent": "antigravity",
       "dependsOn": ["config", "tests"],
       "task": "根據兩份已驗收報告，整理缺少的測試及依據。",
@@ -146,6 +150,7 @@ Claude Code Skill → Bash ────┘               │
 | 欄位 | 規則 |
 | --- | --- |
 | `version`、`steps` | 只接受支援的版本與非空步驟清單。拒絕未知控制欄位、重複 ID、缺失依賴和循環依賴 |
+| `title` | 計畫根欄位與每個步驟皆必填；字串、去頭尾空白後 1 到 60 個 Unicode code points、單行、不可含控制字元 |
 | `maxParallel` | 正整數，省略時為 1。明確增加才提高並行數，受執行環境上限約束 |
 | `id`、`agent`、`task` | ID 在流程內唯一且不可含路徑。代理使用允許清單。任務內容須明確可獨立執行 |
 | `dependsOn` | 預設空陣列。所有前置步驟均驗收成功才可執行，輸入按清單順序組裝 |

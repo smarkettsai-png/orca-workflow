@@ -1,12 +1,15 @@
 import { describeStep, refreshStepForControl, submitControl } from '../../control/index.js';
 import {
+  buildRetainedWorkerProofOptions,
   deriveWindowState,
   isBorrowedOrUnownedWorker,
+  isRetainedWorkerReleasable,
   isStepSettledForWindow,
   isWorkerProvenEnded,
 } from '../../coordinator/window.js';
 import { createOrcaClient } from '../../orca/client.js';
 import { resolveOrcaArgv } from '../../orca/command.js';
+import { createWriteLockManager } from '../../store/index.js';
 import {
   checkExistingWorkflow,
   failInvalidArgument,
@@ -255,9 +258,6 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
   if (!dispatchId) {
     return failWithError('IDENTITY_UNPROVEN', 'No recorded dispatch for this step.', EXIT_STATE_CONFLICT, context);
   }
-  if (release && step.window === 'retained') {
-    return failWithError('WINDOW_PROTECTED', 'Refusing to release a retained terminal.', EXIT_STATE_CONFLICT, context);
-  }
   try {
     const orca = createOrcaClient({ argv: resolveOrcaArgv(env), env });
     const show = await orca.workerShow({ dispatch: dispatchId, full: true });
@@ -271,12 +271,31 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
         EXIT_STATE_CONFLICT, context);
     }
     const window = deriveWindowState(show);
-    if (windowProtected(show) || window === 'unknown' ||
-        (release && (latest.window === 'retained' || window === 'retained' || show.retained || show.keptOpen))) {
+    if (windowProtected(show) || window === 'unknown') {
       return failWithError('WINDOW_PROTECTED', 'Refusing to change a protected or unverified terminal.',
         EXIT_STATE_CONFLICT, { ...context, window });
     }
-    if (release && (!isStepSettledForWindow(latest.status) || !isWorkerProvenEnded(show))) {
+    const isRetained = release && (latest.window === 'retained' || window === 'retained' || show.retained || show.keptOpen);
+    if (isRetained) {
+      const plan = store.readPlan(workflowId);
+      const planStep = plan?.steps?.find((entry) => entry.id === stepId) ?? null;
+      const { events, tailCorrupt } = store.readEvents(workflowId);
+      const userKept = store.isWindowKeptOpen(workflowId, latest.terminal);
+      const proofOptions = buildRetainedWorkerProofOptions({
+        step: planStep,
+        events,
+        stepId,
+        st: latest,
+        runId: current.runId,
+        tailCorrupt,
+        userKept,
+      });
+      if (!isStepSettledForWindow(latest.status) || !proofOptions.allowReleaseRetained ||
+          (!isRetainedWorkerReleasable(show, proofOptions) && !isWorkerProvenEnded(show))) {
+        return failWithError('WINDOW_PROTECTED', 'Refusing to change a protected or unverified terminal.',
+          EXIT_STATE_CONFLICT, { ...context, window });
+      }
+    } else if (release && (!isStepSettledForWindow(latest.status) || !isWorkerProvenEnded(show))) {
       return failWithError('STEP_NOT_ENDED', 'Refusing to release a worker that is not proven ended.',
         EXIT_STATE_CONFLICT, { ...context, liveness: show.liveness ?? null });
     }
@@ -289,6 +308,18 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
     }
     const released = await orca.workerRelease({ dispatch: dispatchId });
     const nextWindow = ['retained', 'released'].includes(released.state) ? released.state : window;
+    if (released.state === 'released' || released.state === 'already_released') {
+      const source = store.readSource(workflowId);
+      if (source?.workspaceRoot) {
+        createWriteLockManager(store.root).release({
+          workflowId,
+          stepId,
+          workspaceRoot: source.workspaceRoot,
+          attempt: latest.attempt,
+          dispatchId,
+        });
+      }
+    }
     return writeJson(okResponse({ ...context, state: released.state, window: nextWindow, nextAction }), EXIT_OK);
   } catch (error) {
     return failControlError(error, context);

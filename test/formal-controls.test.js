@@ -30,7 +30,12 @@ async function waitFor(predicate, label, timeoutMs = 8000) {
 }
 
 function initWorkflow(home, workspaceRoot, planInput) {
-  const validated = validatePlan(planInput);
+  const withTitles = {
+    title: 'Formal controls test',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = validatePlan(withTitles);
   assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
   const store = createStore(home);
   const workflowId = newWorkflowId();

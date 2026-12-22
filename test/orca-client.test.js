@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { ORCA_ERROR_CODES, OrcaError, createOrcaClient } from '../src/orca/client.js';
+import { ORCA_ERROR_CODES, OrcaError, createOrcaClient, isTransientOrcaError } from '../src/orca/client.js';
 import { resolveOrcaArgv } from '../src/orca/command.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 
@@ -134,6 +134,7 @@ test('client exposes only verified methods and omits unverified commands', () =>
       'runCreate',
       'runCurrent',
       'terminalCreate',
+      'terminalRename',
       'compact',
       'terminalClose',
       'workerStop',
@@ -1208,6 +1209,7 @@ test('client applies finite default timeouts, preserves overrides and unbounded 
       { match: ['orchestration', 'send'], stdout: SEND_FOLLOW_UP_FIXTURE, exitCode: 0 },
       { match: ['orchestration', 'check'], stdout: CHECK_FIXTURE, exitCode: 0 },
       { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+      { match: ['terminal', 'rename'], stdout: { ok: true, result: { renamed: true } }, exitCode: 0 },
     ],
     { env: temp.env },
   );
@@ -1324,6 +1326,14 @@ test('client applies finite default timeouts, preserves overrides and unbounded 
     assert.deepEqual(
       await captureDelays(() => defaultClient.compact({ terminal: 'term_compact', timeoutMs: 3000 })),
       [3000],
+    );
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.terminalRename({ terminal: 'term_worker', title: 'Run tests' })),
+      [5000],
+    );
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.terminalRename({ terminal: 'term_worker', title: 'Run tests', timeoutMs: 2500 })),
+      [2500],
     );
 
     const hangingClient = createOrcaClient({
@@ -1632,4 +1642,198 @@ test('workerShow exposes pendingTurnSettledRetained only when projection.stage.a
     fake.cleanup();
     temp.cleanup();
   }
+});
+
+test('workerStart passes --task-title with --spec-file and omits it on retryOf', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [{ match: ['orchestration', 'worker-start'], stdout: WORKER_START_FIXTURE, exitCode: 0 }],
+    { env: temp.env },
+  );
+  const isInvalidArg = (error) =>
+    error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT;
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    const specFile = path.join(temp.home, 'spec.md');
+
+    await assert.rejects(
+      () => client.workerStart({ agent: 'antigravity', specFile, worktree: 'current', taskTitle: '' }),
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () => client.workerStart({ agent: 'antigravity', specFile, worktree: 'current', taskTitle: '   ' }),
+      isInvalidArg,
+    );
+    await assert.rejects(
+      () => client.workerStart({ agent: 'antigravity', specFile, worktree: 'current', taskTitle: 42 }),
+      isInvalidArg,
+    );
+    assert.equal(fake.readCalls().length, 0);
+
+    await client.workerStart({
+      agent: 'antigravity',
+      specFile,
+      worktree: 'current',
+      taskTitle: 'Build feature',
+    });
+    await client.workerStart({
+      agent: 'antigravity',
+      worktree: 'current',
+      task: 'task_prev',
+      retryOf: 'ctx_prev',
+      taskTitle: 'Build feature',
+    });
+
+    assert.deepEqual(
+      fake.readCalls().map((c) => c.argv),
+      [
+        [
+          'orchestration',
+          'worker-start',
+          '--environment',
+          'local',
+          '--worktree',
+          'current',
+          '--agent',
+          'antigravity',
+          '--spec-file',
+          specFile,
+          '--task-title',
+          'Build feature',
+          '--json',
+        ],
+        [
+          'orchestration',
+          'worker-start',
+          '--environment',
+          'local',
+          '--worktree',
+          'current',
+          '--agent',
+          'antigravity',
+          '--task',
+          'task_prev',
+          '--retry-of',
+          'ctx_prev',
+          '--json',
+        ],
+      ],
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('terminalRename sends exact argv, validates arguments, and maps error outputs', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['terminal', 'rename'], stdout: { ok: true, result: { renamed: true } }, exitCode: 0, once: true },
+      { match: ['terminal', 'rename'], stdout: ERROR_ENVELOPE_FIXTURE, exitCode: 1, once: true },
+      { match: ['terminal', 'rename'], stdout: 'not-json', exitCode: 0 },
+    ],
+    { env: temp.env },
+  );
+  const isInvalidArg = (error) =>
+    error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_ARGUMENT;
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+
+    await assert.rejects(() => client.terminalRename({ title: 'Run checks' }), isInvalidArg);
+    await assert.rejects(() => client.terminalRename({ terminal: '-bad', title: 'Run checks' }), isInvalidArg);
+    await assert.rejects(() => client.terminalRename({ terminal: 'term_w1', title: '   ' }), isInvalidArg);
+    await assert.rejects(() => client.terminalRename({ terminal: 'term_w1', title: 'Run checks', timeoutMs: 0 }), isInvalidArg);
+    await assert.rejects(() => client.terminalRename({ terminal: 'term_w1', title: 'Run checks', timeoutMs: 1.5 }), isInvalidArg);
+    assert.equal(fake.readCalls().length, 0);
+
+    const renamed = await client.terminalRename({
+      terminal: 'term_w1',
+      title: 'Run checks',
+    });
+    assert.deepEqual(renamed, { renamed: true });
+
+    await assert.rejects(
+      () => client.terminalRename({ terminal: 'term_w1', title: 'Run checks' }),
+      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.COMMAND_FAILED,
+    );
+
+    await assert.rejects(
+      () => client.terminalRename({ terminal: 'term_w1', title: 'Run checks' }),
+      (error) => error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_OUTPUT,
+    );
+
+    assert.deepEqual(fake.readCalls()[0].argv, [
+      'terminal',
+      'rename',
+      '--environment',
+      'local',
+      '--terminal',
+      'term_w1',
+      '--title',
+      'Run checks',
+      '--json',
+    ]);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('isTransientOrcaError classifies restart and unavailable errors by code first and message fallback otherwise', () => {
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.UNAVAILABLE, message: 'spawn EAGAIN' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: 'runtime_unavailable', message: 'down' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: null, message: 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: null, message: 'Orca is relaunching' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: null, message: 'connect ECONNREFUSED 127.0.0.1:4000' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: null, message: 'Orca is not ready' })),
+    true,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: 'run_not_found', message: 'Orca is restarting' })),
+    false,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.COMMAND_FAILED, orcaCode: null, message: 'inbox unavailable' })),
+    false,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.INVALID_OUTPUT, message: 'bad json' })),
+    false,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.INVALID_ARGUMENT, message: 'bad arg' })),
+    false,
+  );
+  assert.equal(
+    isTransientOrcaError(new OrcaError({ code: ORCA_ERROR_CODES.TIMEOUT, message: 'timed out' })),
+    false,
+  );
+  assert.equal(isTransientOrcaError(new Error('Orca is restarting')), false);
 });

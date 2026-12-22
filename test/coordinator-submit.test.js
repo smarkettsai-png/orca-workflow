@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { buildCoordinatorCommand, submitWorkflow } from '../src/coordinator/index.js';
-import { createStore } from '../src/store/index.js';
+import { buildCoordinatorCommand, startTakeoverCoordinator, submitWorkflow } from '../src/coordinator/index.js';
+import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome, snapshotRepo } from './helpers/index.js';
 
 function writePlan(dir, name, plan) {
@@ -24,9 +24,11 @@ const INSTALLED_AGENTS_OK = {
 function validReadPlan() {
   return {
     version: 1,
+    title: 'Inspect repository layout',
     steps: [
       {
         id: 'scan',
+        title: 'Scan repository',
         agent: 'antigravity',
         task: 'Inspect repository layout.',
         access: 'read',
@@ -181,9 +183,11 @@ test('submitWorkflow accepts multi-step and write plans and rejects out-of-works
   try {
     const escapedPlanPath = writePlan(temp.home, 'escaped-write.json', {
       version: 1,
+      title: 'Escape workspace test',
       steps: [
         {
           id: 'edit',
+          title: 'Write outside workspace',
           agent: 'antigravity',
           task: 'Escape workspace.',
           access: 'write',
@@ -208,9 +212,11 @@ test('submitWorkflow accepts multi-step and write plans and rejects out-of-works
 
     const writePlanPath = writePlan(temp.home, 'write.json', {
       version: 1,
+      title: 'Edit notes file',
       steps: [
         {
           id: 'edit',
+          title: 'Update notes.txt',
           agent: 'antigravity',
           task: 'Edit file.',
           access: 'write',
@@ -272,9 +278,11 @@ test('submitWorkflow accepts multi-step and write plans and rejects out-of-works
 
     const twoStepMissingAgentPath = writePlan(temp.home, 'two-step-missing-agent.json', {
       version: 1,
+      title: 'Two-step missing agent',
       steps: [
         {
           id: 'step-a',
+          title: 'Read A',
           agent: 'antigravity',
           task: 'Read A.',
           access: 'read',
@@ -282,6 +290,7 @@ test('submitWorkflow accepts multi-step and write plans and rejects out-of-works
         },
         {
           id: 'step-b',
+          title: 'Read B',
           agent: 'copilot',
           task: 'Read B.',
           access: 'read',
@@ -637,9 +646,11 @@ test('submitWorkflow returns failed snapshot with runId as a normal submission',
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
   const planPath = writePlan(temp.home, 'fast-fail-gate.json', {
     version: 1,
+    title: 'Fast fail gate check',
     steps: [
       {
         id: 'gated',
+        title: 'Run gated check',
         agent: 'antigravity',
         task: 'Run gated check.',
         access: 'read',
@@ -925,6 +936,199 @@ test('COORDINATOR_NOT_READY leaves terminal open and warns not to resubmit with 
       fake.readCalls().some((call) => call.argv[0] === 'terminal' && call.argv[1] === 'close'),
       false,
     );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('submitWorkflow and startTakeoverCoordinator use plan title and fall back to Untitled', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'titled-plan.json', validReadPlan());
+  const fake = makeFakeOrca(
+    [
+      { match: ['agent', 'installed'], stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+      {
+        match: ['terminal', 'show'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_old', alive: false, state: 'closed' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'create'],
+        stdout: { ok: true, result: { terminal: { handle: 'term_new_title' } } },
+        exitCode: 0,
+      },
+      {
+        match: ['terminal', 'close'],
+        stdout: { ok: true, result: {} },
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+
+  try {
+    await assert.rejects(
+      () =>
+        submitWorkflow({
+          planPath,
+          workspaceRoot: workspace,
+          env: fake.env,
+          home: temp.home,
+          readyTimeoutMs: 80,
+        }),
+      (error) => error.code === 'COORDINATOR_NOT_READY',
+    );
+
+    const store = createStore(temp.home);
+    const legacyId = newWorkflowId();
+    store.initWorkflow(legacyId, {
+      plan: {
+        version: 1,
+        steps: [
+          {
+            id: 'scan',
+            agent: 'antigravity',
+            task: 'Legacy untitled workflow.',
+            access: 'read',
+            accept: 'report',
+          },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: workspace,
+        submitterTerminal: 'term_sub',
+        host: 'cli',
+      },
+    });
+    store.appendEvent(legacyId, { type: 'submitted', payload: { host: 'cli' } });
+    store.writeSnapshot(legacyId, {
+      status: 'running',
+      runId: 'run_legacy',
+      coordinatorTerminal: 'term_old',
+      paused: false,
+      steps: { scan: { status: 'pending', attempt: 0 } },
+    });
+
+    await assert.rejects(
+      () =>
+        startTakeoverCoordinator({
+          workflowId: legacyId,
+          home: temp.home,
+          env: fake.env,
+          readyTimeoutMs: 80,
+        }),
+      (error) => error.code === 'COORDINATOR_NOT_READY',
+    );
+
+    const titledId = newWorkflowId();
+    store.initWorkflow(titledId, {
+      plan: {
+        version: 1,
+        title: 'Resume release checks',
+        steps: [
+          {
+            id: 'scan',
+            title: 'Run checks',
+            agent: 'antigravity',
+            task: 'Titled takeover workflow.',
+            access: 'read',
+            accept: 'report',
+          },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: workspace,
+        submitterTerminal: 'term_sub',
+        host: 'cli',
+      },
+    });
+    store.appendEvent(titledId, { type: 'submitted', payload: { host: 'cli' } });
+    store.writeSnapshot(titledId, {
+      status: 'running',
+      runId: 'run_titled',
+      coordinatorTerminal: 'term_old',
+      paused: false,
+      steps: { scan: { status: 'pending', attempt: 0 } },
+    });
+
+    await assert.rejects(
+      () =>
+        startTakeoverCoordinator({
+          workflowId: titledId,
+          home: temp.home,
+          env: fake.env,
+          readyTimeoutMs: 80,
+        }),
+      (error) => error.code === 'COORDINATOR_NOT_READY',
+    );
+
+    const createTitles = fake
+      .readCalls()
+      .filter((call) => call.argv[0] === 'terminal' && call.argv[1] === 'create')
+      .map((call) => call.argv[call.argv.indexOf('--title') + 1]);
+    assert.deepEqual(createTitles, ['Inspect repository layout', 'Untitled', 'Resume release checks']);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('submitWorkflow retries transient agent installed errors without retrying terminal create', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'retry-plan.json', validReadPlan());
+  const restartStderr = 'Orca is restarting (an update or relaunch is in progress). Your terminal session is still running.';
+  const fake = makeFakeOrca([
+    { match: ['agent', 'installed'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['agent', 'installed'], once: true, stderr: restartStderr, exitCode: 1 },
+    { match: ['agent', 'installed'], once: true, stdout: INSTALLED_AGENTS_OK, exitCode: 0 },
+    { match: ['terminal', 'create'], once: true, stderr: restartStderr, exitCode: 1 },
+  ], { env: temp.env });
+
+  try {
+    await assert.rejects(
+      () => submitWorkflow({
+        planPath,
+        workspaceRoot: workspace,
+        env: fake.env,
+        home: temp.home,
+        agentsRetryTimeoutMs: 5000,
+      }),
+      (error) => error.code === 'COORDINATOR_START_FAILED',
+    );
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((c) => c.argv[0] === 'agent' && c.argv[1] === 'installed').length, 3);
+    assert.equal(calls.filter((c) => c.argv[0] === 'terminal' && c.argv[1] === 'create').length, 1);
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
+test('submitWorkflow gives up retrying agent installed after agentsRetryTimeoutMs', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const planPath = writePlan(temp.home, 'retry-timeout.json', validReadPlan());
+  const fake = makeFakeOrca([
+    { match: ['agent', 'installed'], stderr: 'Orca is restarting (an update or relaunch is in progress).', exitCode: 1 },
+  ], { env: temp.env });
+
+  try {
+    await assert.rejects(
+      () => submitWorkflow({
+        planPath,
+        workspaceRoot: workspace,
+        env: fake.env,
+        home: temp.home,
+        agentsRetryTimeoutMs: 250,
+      }),
+      (error) => error.code === 'ORCA_UNAVAILABLE',
+    );
+    assert.ok(fake.readCalls().filter((c) => c.argv[0] === 'agent' && c.argv[1] === 'installed').length >= 2);
   } finally {
     fake.cleanup();
     temp.cleanup();

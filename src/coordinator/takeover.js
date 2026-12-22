@@ -239,7 +239,7 @@ export async function startTakeoverCoordinator({
   try {
     const createParams = {
       worktree: `path:${source?.workspaceRoot ?? process.cwd()}`,
-      title: `orca-workflow ${workflowId}`,
+      title: typeof plan.title === 'string' && plan.title.trim().length > 0 ? plan.title.trim() : 'Untitled',
       command,
     };
     if (process.platform === 'win32') {

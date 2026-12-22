@@ -323,10 +323,12 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
       {
         plan: {
           version: 1,
+          title: 'Read and summarize README',
           maxParallel: 1,
           steps: [
             {
               id: 'first',
+              title: 'Read README',
               agent: 'antigravity',
               task: 'Read README.',
               access: 'read',
@@ -334,6 +336,7 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
             },
             {
               id: 'second',
+              title: 'Summarize findings',
               agent: 'antigravity',
               dependsOn: ['first'],
               task: 'Summarize findings.',
@@ -350,6 +353,8 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
 
     const workflowId = response.details.workflowId;
     assert.equal(response.details.stepCount, 2);
+    assert.equal(response.details.title, 'Read and summarize README');
+    assert.ok(response.content[0].text.includes('Read and summarize README'));
     assert.ok(response.content[0].text.includes(workflowId));
     assert.ok(response.content[0].text.includes('2 step(s)'));
     assert.ok(response.content[0].text.includes(`${CLI} status ${workflowId} --json`));
@@ -377,9 +382,19 @@ test('OrcaWorkflow submits a two-step plan, shows progress counts, and delivers 
     const delivered = pi.messages[0];
     assert.equal(delivered.options.deliverAs, 'followUp');
     assert.equal(delivered.options.triggerTurn, true);
-    assert.deepEqual(delivered.message.details, { workflowId, version: 1 });
-    assert.match(delivered.message.content, /step first: passed/);
-    assert.match(delivered.message.content, /step second: passed/);
+    assert.deepEqual(delivered.message.details, {
+      workflowId,
+      version: 1,
+      title: 'Read and summarize README',
+      status: 'succeeded',
+      steps: [
+        { title: 'Read README', verdict: 'passed', summary: 'First step report.' },
+        { title: 'Summarize findings', verdict: 'passed', summary: 'Second step report.' },
+      ],
+    });
+    assert.match(delivered.message.content, /^orca-workflow Read and summarize README \(.*, v1\): succeeded/);
+    assert.match(delivered.message.content, /step first \(Read README\): passed/);
+    assert.match(delivered.message.content, /step second \(Summarize findings\): passed/);
 
     const updates = ctx.statuses.filter((entry) => entry.key === statusKey);
     assert.ok(updates.some((entry) => typeof entry.text === 'string' && /\/2 完成/.test(entry.text)));
@@ -419,9 +434,11 @@ test('OrcaWorkflow returns submitWorkflow error for invalid plan and starts noth
           {
             plan: {
               version: 1,
+              title: 'Invalid write plan',
               steps: [
                 {
                   id: 'write_bad',
+                  title: 'Write without paths',
                   agent: 'antigravity',
                   task: 'Write without paths.',
                   access: 'write',
@@ -493,10 +510,15 @@ test('progress status refreshes only when snapshot lastSeq changes and lists pen
       },
     });
 
-    const line = formatWorkflowStatusLine(workflowId, store.readSnapshot(workflowId));
+    const line = formatWorkflowStatusLine('Untitled', store.readSnapshot(workflowId), {
+      b: 'Clarify step',
+      c: 'Review output',
+    });
+    assert.ok(line.includes('Untitled'));
     assert.ok(line.includes('1/3 完成'));
-    assert.ok(line.includes('b(question)'));
-    assert.ok(line.includes('c(review)'));
+    assert.ok(line.includes('Clarify step(question)'));
+    assert.ok(line.includes('Review output(review)'));
+    assert.equal(line.includes(workflowId), false);
 
     const summary = summarizeSnapshot(store.readSnapshot(workflowId));
     assert.equal(summary.accepted, 1);
@@ -701,7 +723,13 @@ test('screen retry re-watches a settled workflow and delivers the new result ver
     const ticksAfterV2 = intervals.currentCount(0);
     await intervals.waitTicks(0, ticksAfterV2 + 2);
     assert.equal(pi.messages.length, 1);
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.deepEqual(pi.messages[0].message.details, {
+      workflowId,
+      version: 2,
+      title: 'Untitled',
+      status: 'succeeded',
+      steps: [{ title: 'task', verdict: 'passed', summary: 'Retry passed.' }],
+    });
     assert.match(pi.messages[0].message.content, /Retry passed\./);
 
     capturedComponent.dispose();
@@ -847,7 +875,13 @@ test('retry delivers version 2 once even when version 2 exists before submitCont
     const ticksAfter = intervals.currentCount(0);
     await intervals.waitTicks(0, ticksAfter + 2);
     assert.equal(pi.messages.length, 1);
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.deepEqual(pi.messages[0].message.details, {
+      workflowId,
+      version: 2,
+      title: 'Untitled',
+      status: 'succeeded',
+      steps: [{ title: 'task', verdict: 'passed', summary: 'Fast retry v2.' }],
+    });
     assert.match(pi.messages[0].message.content, /Fast retry v2\./);
     capturedComponent.dispose();
     void screenPromise;
@@ -1008,7 +1042,13 @@ test('screen resume takeover of an unknown workflow re-watches and delivers resu
     const ticksAfterV2 = intervals.currentCount(0);
     await intervals.waitTicks(0, ticksAfterV2 + 2);
     assert.equal(pi.messages.length, 1);
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.deepEqual(pi.messages[0].message.details, {
+      workflowId,
+      version: 2,
+      title: 'Untitled',
+      status: 'succeeded',
+      steps: [{ title: 'task', verdict: 'passed', summary: 'Resumed v2.' }],
+    });
     assert.match(pi.messages[0].message.content, /Resumed v2\./);
 
     capturedComponent.dispose();
@@ -1118,7 +1158,8 @@ test('new version settling while older version awaits confirmation is delivered 
     });
 
     await waitFor(() => pi.messages.length === 1, 2000, 'v1 queued');
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 1 });
+    assert.equal(pi.messages[0].message.details.workflowId, workflowId);
+    assert.equal(pi.messages[0].message.details.version, 1);
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
       [[1, 'intent']],
@@ -1163,7 +1204,8 @@ test('new version settling while older version awaits confirmation is delivered 
     });
 
     await waitFor(() => pi.messages.length === 2, 2000, 'v2 queued after v1 confirmed');
-    assert.deepEqual(pi.messages[1].message.details, { workflowId, version: 2 });
+    assert.equal(pi.messages[1].message.details.workflowId, workflowId);
+    assert.equal(pi.messages[1].message.details.version, 2);
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
       [
@@ -1191,7 +1233,8 @@ test('new version settling while older version awaits confirmation is delivered 
     });
 
     await waitFor(() => pi.messages.length === 3, 2000, 'v3 queued while v2 still awaiting');
-    assert.deepEqual(pi.messages[2].message.details, { workflowId, version: 3 });
+    assert.equal(pi.messages[2].message.details.workflowId, workflowId);
+    assert.equal(pi.messages[2].message.details.version, 3);
 
     pi.deliverNext(ctx);
     assert.deepEqual(
@@ -1331,9 +1374,11 @@ test('OrcaWorkflow delivers followUp when submitWorkflow returns an already-fail
       {
         plan: {
           version: 1,
+          title: 'Run gate check',
           steps: [
             {
               id: 'gated',
+              title: 'Run gate',
               agent: 'antigravity',
               task: 'Run gate.',
               access: 'read',
@@ -1477,9 +1522,11 @@ test('OrcaWorkflow watches workflow on COORDINATOR_NOT_READY and delivers late r
           {
             plan: {
               version: 1,
+              title: 'Late ready workflow',
               steps: [
                 {
                   id: 'scan',
+                  title: 'Read late',
                   agent: 'antigravity',
                   task: 'Read late.',
                   access: 'read',
@@ -1625,7 +1672,13 @@ test('CLI retry after v1 delivery reactivates dormant workflow and delivers v2 o
     });
 
     await waitFor(() => pi.messages.length === 1, 2000, 'v1 queued');
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 1 });
+    assert.deepEqual(pi.messages[0].message.details, {
+      workflowId,
+      version: 1,
+      title: 'Untitled',
+      status: 'failed',
+      steps: [{ title: 'task', verdict: 'failed', summary: 'First failed.', reasons: ['first failed'] }],
+    });
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
       [[1, 'intent']],
@@ -1691,7 +1744,8 @@ test('CLI retry after v1 delivery reactivates dormant workflow and delivers v2 o
     });
 
     await waitFor(() => pi.messages.length === 2, 2000, 'v2 queued after CLI retry');
-    assert.deepEqual(pi.messages[1].message.details, { workflowId, version: 2 });
+    assert.equal(pi.messages[1].message.details.workflowId, workflowId);
+    assert.equal(pi.messages[1].message.details.version, 2);
     assert.match(pi.messages[1].message.content, /CLI retry v2 passed\./);
     assert.deepEqual(
       store.readDeliveryReceipts(workflowId).receipts.map((entry) => [entry.version, entry.state]),
@@ -1832,7 +1886,8 @@ test('dormant workflow checks cheaply, skips status line for settled retry v2, a
     });
 
     await waitFor(() => pi.messages.length === 1, 2000, 'settled v2 queued from dormant check');
-    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.equal(pi.messages[0].message.details.workflowId, workflowId);
+    assert.equal(pi.messages[0].message.details.version, 2);
     assert.match(pi.messages[0].message.content, /Fast settled v2\./);
     assert.equal(ctx.statuses.length, 0);
     assert.deepEqual(

@@ -57,12 +57,22 @@ function parseEnvelope(res) {
   return body;
 }
 
+function getArgValue(argv, flag) {
+  const index = argv.indexOf(flag);
+  if (index === -1 || index + 1 >= argv.length) {
+    return null;
+  }
+  return argv[index + 1];
+}
+
 function makePlan() {
   return {
     version: 1,
+    title: 'Summarize README',
     steps: [
       {
         id: 'scan',
+        title: 'Read README',
         agent: 'antigravity',
         task: 'Read README and summarize.',
         access: 'read',
@@ -112,6 +122,11 @@ function buildScenarioRules({ coordinatorHandle, runId, dispatchId, taskId, repo
           workspace: 'ws_1::ws',
         },
       },
+      exitCode: 0,
+    },
+    {
+      match: ['terminal', 'rename'],
+      stdout: { ok: true, result: { renamed: true } },
       exitCode: 0,
     },
     {
@@ -257,10 +272,17 @@ test('cli e2e runs single-step read plan to succeeded result', async () => {
       'orchestration run-create',
       'orchestration run-current',
       'orchestration worker-start',
+      'terminal rename',
       'orchestration check',
       'orchestration check',
       'terminal close',
     ]);
+    const createCall = calls.find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'create');
+    const renameCall = calls.find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'rename');
+    assert.ok(createCall);
+    assert.ok(renameCall);
+    assert.equal(getArgValue(createCall.argv, '--title'), 'Summarize README');
+    assert.equal(getArgValue(renameCall.argv, '--title'), 'Read README');
     assert.ok(observer.readCalls().some((call) => call.argv[1] === 'worker-show'));
     assert.equal(callNames.at(-1), 'terminal close');
     const closeCall = calls[calls.length - 1];

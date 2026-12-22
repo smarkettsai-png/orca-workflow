@@ -9,7 +9,7 @@ Use `orca-workflow` to delegate explicit, self-contained tasks to local CLI work
 
 ## When to use OrcaWorkflow vs OrcaAgent
 
-- **`OrcaAgent`**: One standalone read-only step with automatic `report` acceptance. Parameters: `{ agent, task, workspace? }`.
+- **`OrcaAgent`**: One standalone read-only step with automatic `report` acceptance. Parameters: `{ agent, title, task, workspace? }`.
 - **`OrcaWorkflow`**: Multi-step DAG plans, parallel investigation, dependencies, write steps, or human `review` gates. Parameters: `{ plan, workspace? }`.
 - Both tools validate through `submitWorkflow`, return immediately with a `workflowId`, and leave intermediate worker messages in the workflow's own Orca Run.
 - **Do not poll.** The final aggregated result arrives later as a follow-up message in the submitting session (deduplicated by `workflowId` and result version).
@@ -21,10 +21,12 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 ```json
 {
   "version": 1,
+  "title": "Investigate config coverage",
   "maxParallel": 2,
   "steps": [
     {
       "id": "config",
+      "title": "Trace config loading",
       "agent": "antigravity",
       "task": "Read-only investigation of configuration loading order. Cite files and line numbers.",
       "access": "read",
@@ -32,6 +34,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     },
     {
       "id": "tests",
+      "title": "List config tests",
       "agent": "antigravity",
       "task": "Read-only investigation of configuration tests. List test files and names.",
       "access": "read",
@@ -39,6 +42,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     },
     {
       "id": "summary",
+      "title": "Summarize test gaps",
       "agent": "antigravity",
       "dependsOn": ["config", "tests"],
       "task": "Combine both accepted reports and list missing test coverage with citations.",
@@ -52,9 +56,11 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 ### Field rules
 
 - `version`: Must be `1`.
+- `title`: Required short single-line string (trimmed, 1 to 60 Unicode code points after trimming, no control characters).
 - `maxParallel`: Optional positive integer (defaults to `1`). Effective concurrency is capped by the environment limit.
 - `steps`: Non-empty array of step objects.
   - `id`: Unique non-empty string within the workflow, ignoring letter case. It must be a valid Windows file name: no path separators, control characters or `<>:"|?*`, no trailing dot or space, and no reserved device name such as `con`.
+  - `title`: Required short single-line string (trimmed, 1 to 60 Unicode code points after trimming, no control characters).
   - `agent`: `"antigravity"` or `"copilot"` (`copilot` is experimental until verified in an approved environment).
   - `task`: Non-empty self-contained instructions. Workers do not see the parent prompt or skills.
   - `dependsOn`: Optional array of prerequisite step IDs (defaults to `[]`). Self-dependencies, missing IDs, and cycles are rejected. Downstream inputs are assembled in `dependsOn` order only after every dependency is accepted.
@@ -71,12 +77,12 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 
 ## Accepting, controlling, and recovering
 
-Open the interactive management screen in Pi with `/orca-workflow`. It lists all local workflows from the store (marking workflows submitted by the current session) and preserves history across Pi reloads.
+Open the interactive management screen in Pi with `/orca-workflow`. It lists all local workflows from the store by title (marking workflows submitted by the current session, and showing `Untitled` with local creation time for older untitled workflows), hides internal IDs and CLI fallbacks, and preserves history across Pi reloads.
 
 - Keys per view:
   - **List view**: `Up`/`Down` (or `j`/`k`) move, `Enter` opens a workflow, `R` refreshes the list, `Esc` closes the screen without cancelling anything.
-  - **Workflow view** (steps in dependency order): `Up`/`Down` (or `j`/`k`) move, `Enter` opens step details, `c` shows recent output, `o` focuses the worker tab (or shows the tab name / saved result if recycled), `p` pauses or resumes, `r` retries a confirmed failed step after showing old failure, affected downstream, and write paths, `s` skips after showing affected downstream, `x` stops after two confirmations naming the scope, `Esc` goes back to the list view.
-  - **Details view**: `Up`/`Down` (or `j`/`k`) scroll, `a` accepts, `e` rejects (asks for reason), `q` replies (asks for text and sends the shown `question.messageId`), `r` retries (when available), `s` skips (when available), `c` shows recent output, `o` focuses the worker tab, `Esc` goes back to the workflow view.
+  - **Workflow view** (steps in dependency order, showing title, status, elapsed time, and conditional tags such as `att` above 1, `STALLED`, block reason, `[QUESTION]`, and `WAITING`): `Up`/`Down` (or `j`/`k`) move, `Enter` opens step details, `c` shows recent output, `o` focuses the worker tab (or shows the step tab name and saved result if recycled), `p` pauses or resumes, `r` retries a confirmed failed step after showing old failure, affected downstream, and write paths, `s` skips after showing affected downstream, `x` stops after two confirmations naming the scope, `Esc` goes back to the list view.
+  - **Details view** (omits empty fields and internal IDs): `Up`/`Down` (or `j`/`k`) scroll, `a` accepts, `e` rejects (asks for reason), `q` replies (asks for text and sends the workflow question's message ID), `r` retries (when available), `s` skips (when available), `c` shows recent output, `o` focuses the worker tab, `Esc` goes back to the workflow view.
   - **Output view**: `Up`/`Down` (or `j`/`k`) scroll, `r` refreshes output, `o` focuses the worker tab, `Esc` goes back.
   - **Focus view**: `Up`/`Down` (or `j`/`k`) scroll, `Esc` goes back.
   - **Confirm view**: `y` confirms, `n`/`Esc` cancels.
@@ -86,7 +92,7 @@ Open the interactive management screen in Pi with `/orca-workflow`. It lists all
 - The screen rechecks the selected failed worker in the background. `r` becomes available when Orca confirms the worker ended. A settled retry starts a replacement coordinator.
 - For a native prompt marked `WAITING`, press `o` and answer in the worker tab. `q` only replies to a workflow question. When copying an `inspect` reply command, keep its `--message-id` and `--attempt` unchanged.
 - Control status transitions from `request sent` to `applied` or `rejected: <reason>` once the coordinator writes a receipt.
-- If a Pi session reloads, switches, or a delivery receipt is unconfirmed, results are preserved in the store and are never silently re-injected into another conversation; retrieve them explicitly with the CLI.
+- If a Pi session reloads, switches, or a delivery receipt is unconfirmed, results are preserved in the store and are never silently re-injected into another conversation; notices point to `/orca-workflow`, and full JSON can be retrieved with the CLI.
 
 ## CLI fallback commands
 
@@ -112,3 +118,8 @@ Resolve `<bin>` to the installed `orca-workflow` binary path (either `orca-workf
 ```
 
 All CLI commands support `--json`, emit structured JSON on stdout, write diagnostics to stderr, and never auto-confirm interactive actions. Reading `result` never consumes or deletes it.
+
+Fallback behavior:
+- Workflow-kept retained tabs stay open after abnormal end for debugging and are reclaimed only when another step needs the write lock or the user runs `inspect <workflowId> <stepId> --release --yes --json` (which also releases the matching write lock on success). User-kept, borrowed, unowned, unverifiable, working, human-waiting, or mismatched-chain workers remain protected (`WINDOW_PROTECTED` / `IDENTITY_UNPROVEN`).
+- Waiting on a write lock held by a settled or non-live owner times out after 10 continuous minutes (excluding paused time; resets when the holder changes), fails the waiting step without dispatching it, includes the holder's `inspect` command, and leaves the step retryable without deleting lock files. Live running holders never time out.
+- Transient Orca restarts/unavailability retry `check` for up to 10 minutes (logging only start and recovery/timeout events, while still handling `stop` and never dispatching a duplicate worker) and retry the read-only `agent installed` query at submit time for up to 60 seconds without retrying create calls. Other `check` errors still settle as `unknown` after 3 consecutive failures.

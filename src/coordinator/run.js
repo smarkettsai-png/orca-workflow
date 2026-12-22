@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { validateReport } from '../accept/index.js';
-import { OrcaError, createOrcaClient } from '../orca/client.js';
+import { formatCliCommand } from '../cli/args.js';
+import { OrcaError, createOrcaClient, isTransientOrcaError } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
 import { checkWritePaths, findWriteConflicts, isAgyGatedStep } from '../plan/index.js';
 import { resolveGateCommand, runGate } from '../gate/runner.js';
@@ -9,17 +10,31 @@ import { buildUpstreamInput, buildWorkSpec, nextDispatchable } from '../schedule
 import { resolveHome } from '../state/home.js';
 import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
-import { deriveWindowState, proveWorkerEnded } from './window.js';
+import {
+  analyzeStepRetention,
+  buildRetainedWorkerProofOptions,
+  deriveWindowState,
+  isRetentionAllowed,
+  isWorkflowRetainedDispatch,
+  proveWorkerEnded,
+} from './window.js';
 
 const MAX_CONSECUTIVE_CHECK_ERRORS = 3;
 const CONTROL_POLL_INTERVAL_MS = 50;
+const GATE_STOP_POLL_INTERVAL_MS = 1000;
 const LOCK_WAIT_BACKOFF_MS = 1000;
+const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_ORCA_OUTAGE_TIMEOUT_MS = 10 * 60 * 1000;
+const ORCA_OUTAGE_INITIAL_DELAY_MS = 1000;
+const ORCA_OUTAGE_MAX_DELAY_MS = 15000;
+const ORCA_OUTAGE_CONTROL_POLL_MS = 250;
 const INBOX_LIMIT = 200;
 const INBOX_ATTEMPTS = 3;
 const INBOX_RETRY_MS = 50;
 const RELEASE_SHORT_RETRY_DELAYS_MS = [500, 1500, 3000];
 const RELEASE_TURN_WAIT_POLL_MS = 2000;
 const RELEASE_TURN_WAIT_LIMIT_MS = 60000;
+const TERMINAL_RENAME_TIMEOUT_MS = 5000;
 const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
 const TERMINAL_WORKFLOW_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
@@ -72,6 +87,10 @@ function isNonRepairableGateError(error) {
 
 function normalizeHandle(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function stepDisplayTitle(step) {
+  return typeof step?.title === 'string' && step.title.trim().length > 0 ? step.title.trim() : step.id;
 }
 
 function sleep(ms) {
@@ -252,6 +271,9 @@ export async function runCoordinator({
   env = process.env,
   checkTimeoutMs = 5000,
   stallAfterMs = DEFAULT_STALL_AFTER_MS,
+  lockWaitTimeoutMs = DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+  orcaOutageTimeoutMs = DEFAULT_ORCA_OUTAGE_TIMEOUT_MS,
+  orcaOutageInitialDelayMs = ORCA_OUTAGE_INITIAL_DELAY_MS,
   takeover = false,
   takeoverGeneration = null,
   awaitControl = false,
@@ -306,6 +328,7 @@ export async function runCoordinator({
     const dispatchToStepId = new Map();
     const oldDispatchIds = new Set();
     const lockBlockedSteps = new Map();
+    const lockWaitTimers = new Map();
     const lastLockProbeAt = new Map();
     const lastShowActivity = new Map();
     const lastReadText = new Map();
@@ -328,11 +351,14 @@ export async function runCoordinator({
     const recordedGatePasses = new Map();
     const recordedGateFailures = new Map();
     const deferredGateRepairs = new Map();
+    const deferredGateMessages = new Map();
     const dispatchTerminals = new Map();
     const formerRecipients = new Set();
     const appliedMessageIds = new Set();
     const handledRequestIds = new Set();
     let consecutiveCheckErrors = 0;
+    let transientCheckOutageStartedAt = null;
+    let transientCheckOutageAttempts = 0;
 
     const { receipts: existingReceipts, tailCorrupt } = store.readControlReceipts(workflowId);
     if (takeover && tailCorrupt) {
@@ -392,7 +418,29 @@ export async function runCoordinator({
       void Promise.resolve(orca.compact({ terminal: st.terminal, timeoutMs: 1000 })).catch(() => {});
     }
 
+    async function renameWorkerTerminal(terminal, title) {
+      if (!normalizeHandle(terminal) || typeof orca?.terminalRename !== 'function') {
+        return;
+      }
+      let timer;
+      try {
+        const call = Promise.resolve()
+          .then(() => orca.terminalRename({ terminal, title, timeoutMs: TERMINAL_RENAME_TIMEOUT_MS }))
+          .catch(() => {});
+        await Promise.race([
+          call,
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, TERMINAL_RENAME_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function dispatchGateFix(step, st, gateResult) {
+      const stepTitle = stepDisplayTitle(step);
       const previousDispatchId = st.dispatchId;
       const previousTaskId = st.taskId;
       const fixPath = path.join(
@@ -454,6 +502,7 @@ export async function runCoordinator({
             worktree: 'current',
             run: runId,
             specFile: fixPath,
+            taskTitle: stepTitle,
             keepOpen: true,
           });
         } catch (startError) {
@@ -531,7 +580,44 @@ export async function runCoordinator({
           },
         },
       });
+      if (dispatchMode === 'new_dispatch') {
+        await renameWorkerTerminal(started.terminal, stepTitle);
+      }
       return true;
+    }
+
+    function currentStopReason() {
+      return dispatchToStepId.size === 0
+        ? 'Stopped before worker dispatch.'
+        : 'Stopped by user request.';
+    }
+
+    function hasPendingValidStop() {
+      try {
+        return readUnhandledRequests().some(
+          (req) => req.action === 'stop' && validateStopScope(req.params?.stopScope).ok,
+        );
+      } catch {
+        return false;
+      }
+    }
+
+    async function applyPendingStop(stopReason = currentStopReason()) {
+      const pendingRequests = readUnhandledRequests();
+      for (let i = 0; i < pendingRequests.length; i += 1) {
+        const req = pendingRequests[i];
+        if (req.action !== 'stop') {
+          continue;
+        }
+        const remaining = pendingRequests.filter(
+          (candidate) => candidate.requestId !== req.requestId && !handledRequestIds.has(candidate.requestId),
+        );
+        const settled = await handleStop(req, remaining, stopReason);
+        if (settled !== null) {
+          return { settled, changed: true };
+        }
+      }
+      return { settled: null, changed: false };
     }
 
     function hasPendingPauseOrStop() {
@@ -542,11 +628,7 @@ export async function runCoordinator({
       if (!hasPendingPauseOrStop()) {
         return { settled: null, changed: false };
       }
-      const stopReason =
-        dispatchToStepId.size === 0
-          ? 'Stopped before worker dispatch.'
-          : 'Stopped by user request.';
-      return handleControlRequests(stopReason);
+      return handleControlRequests(currentStopReason());
     }
 
     async function resolveGateFix(step, st, { gateResult, gateEvidence, messageId }) {
@@ -595,6 +677,34 @@ export async function runCoordinator({
           return { settled: repairOutcome.settled, changed: true };
         }
         if (repairOutcome.changed) {
+          changed = true;
+        }
+      }
+      return { settled: null, changed };
+    }
+
+    async function drainDeferredGateMessages() {
+      let changed = false;
+      for (const [stepId, entry] of [...deferredGateMessages.entries()]) {
+        if (paused) {
+          break;
+        }
+        const midControl = await applyPendingPauseOrStop();
+        if (midControl.changed) {
+          changed = true;
+        }
+        if (midControl.settled !== null) {
+          return { settled: midControl.settled, changed: true };
+        }
+        if (paused) {
+          break;
+        }
+        deferredGateMessages.delete(stepId);
+        const result = await handleMessages([entry.message], entry.recovering);
+        if (result.settled !== null) {
+          return { settled: result.settled, changed: true };
+        }
+        if (result.changed) {
           changed = true;
         }
       }
@@ -652,250 +762,6 @@ export async function runCoordinator({
           `Failed to release write lock for "${workflowId}/${stepId}": ${error.message}\n`,
         );
       }
-    }
-
-    function analyzeStepRetention(events, stepId, expectedRunId = null) {
-      const retainedDispatches = new Set();
-      const autoKeptOpenDispatches = new Set();
-      const autoKeptOpenAttempts = new Map();
-      const followUpDispatches = new Set();
-      const dispatchRecords = new Map();
-      const attemptDispatches = new Map();
-      const acceptedEvents = new Map();
-      const userKeptDispatches = new Set();
-      const userKeptTerminals = new Set();
-      const dispatchTerminals = new Map();
-      const releasedWindows = new Map();
-      let stepUserKept = false;
-      for (const ev of events) {
-        const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
-        const payloadDispatch = ev.payload?.dispatchId ?? null;
-        const evTaskId = ev.taskId ?? ev.payload?.taskId ?? null;
-        const payloadTaskId = ev.payload?.taskId ?? null;
-        const evAttempt = typeof ev.attempt === 'number' && Number.isInteger(ev.attempt) && ev.attempt > 0
-          ? ev.attempt
-          : null;
-        const evRunId = typeof ev.runId === 'string' && ev.runId.length > 0 ? ev.runId : null;
-        const evTerminal = normalizeHandle(ev.payload?.terminal);
-        const matchesRun = expectedRunId !== null && ev.runId === expectedRunId;
-        if (ev.stepId === stepId && evDispatch && evTerminal) {
-          dispatchTerminals.set(evDispatch, evTerminal);
-        }
-        if (ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {
-          if (ev.stepId === stepId && !evDispatch) {
-            stepUserKept = true;
-          } else if (evDispatch) {
-            userKeptDispatches.add(evDispatch);
-            if (evTerminal) {
-              userKeptTerminals.add(evTerminal);
-            }
-          }
-        }
-        if (ev.stepId !== stepId) {
-          continue;
-        }
-        if ((ev.type === 'dispatched' || ev.type === 'gate_fix_dispatched') && evDispatch) {
-          const aliasConflict =
-            (ev.dispatchId !== undefined && payloadDispatch !== null && ev.dispatchId !== payloadDispatch) ||
-            (ev.taskId !== undefined && payloadTaskId !== null && ev.taskId !== payloadTaskId);
-          const existing = dispatchRecords.get(evDispatch);
-          if (existing) {
-            existing.conflict = true;
-          } else {
-            dispatchRecords.set(evDispatch, {
-              type: ev.type,
-              runId: evRunId,
-              attempt: evAttempt,
-              taskId: evTaskId,
-              dispatchId: evDispatch,
-              terminal: evTerminal,
-              keptOpen: ev.payload?.keptOpen === true,
-              mode: ev.payload?.mode ?? null,
-              previousDispatchId: normalizeHandle(ev.payload?.previousDispatchId),
-              previousTaskId: normalizeHandle(ev.payload?.previousTaskId),
-              conflict: aliasConflict,
-            });
-          }
-          if (matchesRun && evAttempt !== null) {
-            let ids = attemptDispatches.get(evAttempt);
-            if (!ids) {
-              ids = new Set();
-              attemptDispatches.set(evAttempt, ids);
-            }
-            ids.add(evDispatch);
-          }
-        } else if (ev.type === 'step_accepted' && evDispatch) {
-          const existingAccepted = acceptedEvents.get(evDispatch);
-          if (existingAccepted) {
-            existingAccepted.conflict = true;
-          } else {
-            acceptedEvents.set(evDispatch, {
-              runId: evRunId,
-              attempt: evAttempt,
-              taskId: evTaskId,
-              dispatchId: evDispatch,
-              conflict: false,
-            });
-          }
-        }
-        if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
-          retainedDispatches.add(evDispatch);
-          if (matchesRun) {
-            autoKeptOpenDispatches.add(evDispatch);
-            if (typeof ev.attempt === 'number') {
-              autoKeptOpenAttempts.set(evDispatch, ev.attempt);
-            }
-          }
-        } else if (ev.type === 'gate_fix_dispatched' && evDispatch) {
-          if (ev.payload?.mode === 'follow_up') {
-            followUpDispatches.add(evDispatch);
-          } else if (ev.payload?.keptOpen === true && matchesRun) {
-            autoKeptOpenDispatches.add(evDispatch);
-            if (typeof ev.attempt === 'number') {
-              autoKeptOpenAttempts.set(evDispatch, ev.attempt);
-            }
-          }
-          if (ev.payload?.keptOpen === true ||
-              (ev.payload?.mode === 'follow_up' && retainedDispatches.has(ev.payload?.previousDispatchId))) {
-            retainedDispatches.add(evDispatch);
-          }
-        } else if (ev.type === 'worker_released' && evDispatch) {
-          releasedWindows.set(evDispatch, typeof ev.payload?.window === 'string' ? ev.payload.window : 'released');
-        }
-      }
-      for (const keptDispatch of userKeptDispatches) {
-        const term = dispatchTerminals.get(keptDispatch);
-        if (term) {
-          userKeptTerminals.add(term);
-        }
-      }
-      let propagated = true;
-      while (propagated) {
-        propagated = false;
-        for (const ev of events) {
-          if (ev.stepId !== stepId || ev.type !== 'gate_fix_dispatched') {
-            continue;
-          }
-          const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
-          if (evDispatch && ev.payload?.mode === 'follow_up' &&
-              userKeptDispatches.has(ev.payload?.previousDispatchId) &&
-              !userKeptDispatches.has(evDispatch)) {
-            userKeptDispatches.add(evDispatch);
-            const term = dispatchTerminals.get(evDispatch);
-            if (term) {
-              userKeptTerminals.add(term);
-            }
-            propagated = true;
-          }
-        }
-      }
-      return {
-        retainedDispatches,
-        autoKeptOpenDispatches,
-        autoKeptOpenAttempts,
-        followUpDispatches,
-        dispatchRecords,
-        attemptDispatches,
-        acceptedEvents,
-        userKeptDispatches,
-        userKeptTerminals,
-        dispatchTerminals,
-        releasedWindows,
-        stepUserKept,
-      };
-    }
-
-    function resolveAcceptedFollowUpChain(retention, st, expectedRunId) {
-      const dispatchId = normalizeHandle(st?.dispatchId);
-      const taskId = normalizeHandle(st?.taskId);
-      const terminal = normalizeHandle(st?.terminal);
-      if (
-        typeof expectedRunId !== 'string' || expectedRunId.length === 0 ||
-        !dispatchId || !taskId || !terminal ||
-        typeof st?.attempt !== 'number' || !Number.isInteger(st.attempt) || st.attempt < 2
-      ) {
-        return null;
-      }
-      const accepted = retention.acceptedEvents.get(dispatchId);
-      if (
-        !accepted || accepted.conflict ||
-        accepted.runId !== expectedRunId ||
-        accepted.attempt !== st.attempt ||
-        accepted.taskId !== taskId
-      ) {
-        return null;
-      }
-      const visited = new Set();
-      const reversePriorOwners = [];
-      let expectedDispatchId = dispatchId;
-      let expectedTaskId = taskId;
-      let expectedAttempt = st.attempt;
-      while (true) {
-        if (visited.has(expectedDispatchId)) {
-          return null;
-        }
-        visited.add(expectedDispatchId);
-        const record = retention.dispatchRecords.get(expectedDispatchId);
-        if (
-          !record || record.conflict ||
-          record.runId !== expectedRunId ||
-          record.attempt !== expectedAttempt ||
-          record.taskId !== expectedTaskId ||
-          record.terminal !== terminal ||
-          retention.attemptDispatches.get(record.attempt)?.size !== 1
-        ) {
-          return null;
-        }
-        if (record.type === 'gate_fix_dispatched' && record.mode === 'follow_up') {
-          if (
-            !record.previousDispatchId || !record.previousTaskId ||
-            record.previousDispatchId === record.dispatchId ||
-            record.attempt < 2
-          ) {
-            return null;
-          }
-          reversePriorOwners.push(record.previousDispatchId);
-          expectedDispatchId = record.previousDispatchId;
-          expectedTaskId = record.previousTaskId;
-          expectedAttempt = record.attempt - 1;
-          continue;
-        }
-        const isAutoKeptRoot =
-          (record.type === 'dispatched' && record.keptOpen === true) ||
-          (record.type === 'gate_fix_dispatched' && record.mode !== 'follow_up' && record.keptOpen === true);
-        if (!isAutoKeptRoot || reversePriorOwners.length === 0) {
-          return null;
-        }
-        const priorOwnerDispatchIds = reversePriorOwners.reverse();
-        return {
-          originDispatchId: priorOwnerDispatchIds[0],
-          followUpOf: priorOwnerDispatchIds[priorOwnerDispatchIds.length - 1],
-          priorOwnerDispatchIds,
-          terminal,
-        };
-      }
-    }
-
-    function isRetentionAllowed(step, retention, dispatchId, terminal) {
-      if (!dispatchId) {
-        return false;
-      }
-      const effectiveTerminal = normalizeHandle(terminal) ?? retention.dispatchTerminals.get(dispatchId) ?? null;
-      if (retention.stepUserKept || retention.userKeptDispatches.has(dispatchId) ||
-          (effectiveTerminal && retention.userKeptTerminals.has(effectiveTerminal))) {
-        return false;
-      }
-      if (isAgyGatedStep(step)) {
-        return true;
-      }
-      return retention.retainedDispatches.has(dispatchId);
-    }
-
-    function isWorkflowRetainedDispatch(step, events, stepId, dispatchId, terminal = null) {
-      if (!dispatchId) {
-        return false;
-      }
-      return isRetentionAllowed(step, analyzeStepRetention(events, stepId), dispatchId, terminal);
     }
 
     function canAllowAutoKeptOpenForStop(stepId, st) {
@@ -1004,24 +870,19 @@ export async function runCoordinator({
             store.isWindowKeptOpen(workflowId, st.terminal)) {
           continue;
         }
-        const isFollowUp = retention.followUpDispatches.has(st.dispatchId);
-        const expectedFollowUpChain = isFollowUp
-          ? resolveAcceptedFollowUpChain(retention, st, runId)
-          : null;
-        const allowAcceptedSettledRetained = isFollowUp
-          ? expectedFollowUpChain !== null
-          : retention.autoKeptOpenDispatches.has(st.dispatchId) &&
-            retention.autoKeptOpenAttempts.get(st.dispatchId) === st.attempt;
-        const options = {
-          allowReleaseRetained: true,
-          allowAcceptedSettledRetained,
-          ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),
-        };
+        const options = buildRetainedWorkerProofOptions({
+          step,
+          events,
+          stepId,
+          st,
+          runId,
+          requireAccepted: true,
+        });
         const initialProof = await proveWorkerEnded(orca, st, runId, options);
         const proof = await waitForRetainedWorkerProof({
           initialProof,
           recheck: () => proveWorkerEnded(orca, st, runId, options),
-          allowAcceptedSettledRetained,
+          allowAcceptedSettledRetained: options.allowAcceptedSettledRetained,
           turnWaitDeadline,
         });
         if (proof.ended) {
@@ -1159,10 +1020,16 @@ export async function runCoordinator({
       const holderPlan = store.readPlan(holder.workflowId);
       const holderStep = holderPlan?.steps?.find((entry) => entry.id === holder.stepId) ?? null;
       const { events: holderEvents, tailCorrupt } = store.readEvents(holder.workflowId);
-      const allowReleaseRetained = !tailCorrupt &&
-        !store.isWindowKeptOpen(holder.workflowId, writer.terminal) &&
-        isWorkflowRetainedDispatch(holderStep, holderEvents, holder.stepId, holder.dispatchId, writer.terminal);
-      const proof = await proveWorkerEnded(orca, writer, snapshot.runId, { allowReleaseRetained });
+      const proofOptions = buildRetainedWorkerProofOptions({
+        step: holderStep,
+        events: holderEvents,
+        stepId: holder.stepId,
+        st: writer,
+        runId: snapshot.runId,
+        tailCorrupt,
+        userKept: store.isWindowKeptOpen(holder.workflowId, writer.terminal),
+      });
+      const proof = await proveWorkerEnded(orca, writer, snapshot.runId, proofOptions);
       if (!proof.ended && !proof.releasableRetained) {
         return false;
       }
@@ -1190,6 +1057,9 @@ export async function runCoordinator({
         let nextWindow = proof.window ?? latestWriter.window;
         let releasedWorker = false;
         if (!proof.ended && proof.releasableRetained) {
+          if (store.isWindowKeptOpen(holder.workflowId, latestWriter.terminal)) {
+            return false;
+          }
           const releaseResult = await releaseRetainedWorker(latestWriter, latest.runId);
           if (!releaseResult.released) {
             return false;
@@ -2206,6 +2076,7 @@ export async function runCoordinator({
 
     async function executeGate(step, compactState = null) {
       let gateResult;
+      let stopRequested = false;
       try {
         resolveGateCommand(step.gate.command);
       } catch (error) {
@@ -2218,11 +2089,20 @@ export async function runCoordinator({
         };
       }
       if (!gateResult) {
-        if (compactState) {
+        const controller = new AbortController();
+        const checkStop = () => {
+          if (!controller.signal.aborted && hasPendingValidStop()) {
+            controller.abort();
+          }
+        };
+        checkStop();
+        if (compactState && !controller.signal.aborted) {
           requestCompact(step, compactState);
         }
+        const pollTimer = setInterval(checkStop, GATE_STOP_POLL_INTERVAL_MS);
+        pollTimer.unref?.();
         try {
-          gateResult = await runGate(step.gate, source?.workspaceRoot);
+          gateResult = await runGate(step.gate, source?.workspaceRoot, { signal: controller.signal });
         } catch (error) {
           gateResult = {
             passed: false,
@@ -2231,7 +2111,11 @@ export async function runCoordinator({
             stderr: '',
             error,
           };
+        } finally {
+          clearInterval(pollTimer);
         }
+        stopRequested = gateResult.aborted === true ||
+          (gateResult.passed === true && hasPendingValidStop());
       }
       const commandLabel = formatGateCommand(step.gate.command, gateResult.command);
       const gateRecord = {
@@ -2241,10 +2125,11 @@ export async function runCoordinator({
         stdout: gateResult.stdout ?? '',
         stderr: gateResult.stderr ?? '',
         timedOut: gateResult.timedOut === true,
+        ...(gateResult.aborted === true ? { aborted: true } : {}),
         ...(gateResult.terminationUnconfirmed === true ? { terminationUnconfirmed: true } : {}),
         error: gateResult.error?.message ?? null,
       };
-      return { gateResult, gateRecord };
+      return { gateResult, gateRecord, stopRequested };
     }
 
     function applyGateFailure(st, gateRecord, gateEvidence) {
@@ -2347,6 +2232,13 @@ export async function runCoordinator({
         }
 
         if (req.action === 'pause') {
+          const pauseNowMs = Date.now();
+          for (const entry of lockWaitTimers.values()) {
+            if (entry.lastCheckedAt !== null) {
+              entry.waitedMs += Math.max(0, pauseNowMs - entry.lastCheckedAt);
+              entry.lastCheckedAt = null;
+            }
+          }
           paused = true;
           changed = true;
           store.appendEvent(workflowId, {
@@ -2366,6 +2258,10 @@ export async function runCoordinator({
           if (!paused) {
             writeReceipt(req, 'rejected', 'workflow is not paused');
             continue;
+          }
+          const resumeNowMs = Date.now();
+          for (const entry of lockWaitTimers.values()) {
+            entry.lastCheckedAt = resumeNowMs;
           }
           paused = false;
           changed = true;
@@ -2398,7 +2294,23 @@ export async function runCoordinator({
             if (gatePass) {
               st.gate = structuredClone(gatePass.payload);
             } else {
-              const { gateRecord } = await executeGate(step);
+              const { gateRecord, stopRequested } = await executeGate(step);
+              if (stopRequested && gateRecord.terminationUnconfirmed) {
+                st.gate = gateRecord;
+                const gateEvidence = formatGateFailure(gateRecord);
+                const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+                return { settled: settleUnknownGate(req.stepId, st, reason, {
+                  eventFields: { requestId: req.requestId },
+                  receipts: [{ req, outcome: 'rejected', reason }],
+                }), changed: true };
+              }
+              if (stopRequested) {
+                const stopOutcome = await applyPendingStop(stopReason);
+                if (stopOutcome.settled !== null) {
+                  return { settled: stopOutcome.settled, changed: true };
+                }
+                return { settled: null, changed: stopOutcome.changed || changed };
+              }
               st.gate = gateRecord;
               if (!gateRecord.passed) {
                 const gateEvidence = formatGateFailure(gateRecord);
@@ -2740,10 +2652,13 @@ export async function runCoordinator({
             let lockReason;
             if (lockRes.busy) {
               lockReason = 'Waiting for busy write lock mutex.';
+              lockWaitTimers.delete(stepId);
             } else {
               lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+              let holderStateDesc = null;
               try {
                 if (await reclaimStoppedWriter(lockRes.holder)) {
+                  lockWaitTimers.delete(stepId);
                   continue;
                 }
                 const holderSnap = store.readSnapshot(lockRes.holder.workflowId);
@@ -2752,12 +2667,51 @@ export async function runCoordinator({
                 const holderPid = typeof holderOwner?.pid === 'number' ? holderOwner.pid : null;
                 const holderDead = holderOwner === null || (holderPid !== null && !isPidAlive(holderPid));
                 if (holderStatus && TERMINAL_WORKFLOW_STATUSES.has(holderStatus)) {
+                  holderStateDesc = `settled (${holderStatus})`;
                   lockReason = `Waiting for write lock held by settled workflow "${lockRes.holder.workflowId}" (${holderStatus}) step "${lockRes.holder.stepId}".`;
                 } else if (holderDead) {
+                  holderStateDesc = 'non-live owner';
                   lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}" (holder owner is not live).`;
                 }
               } catch {
                 lockReason = `Waiting for write lock held by workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}".`;
+              }
+              if (holderStateDesc !== null) {
+                const nowMs = Date.now();
+                const holderKey = `${lockRes.holder.workflowId}\0${lockRes.holder.stepId}\0${lockRes.holder.attempt ?? 0}\0${lockRes.holder.dispatchId ?? ''}\0${lockRes.holder.key ?? ''}`;
+                let timer = lockWaitTimers.get(stepId);
+                if (!timer || timer.holderKey !== holderKey) {
+                  timer = { holderKey, waitedMs: 0, lastCheckedAt: nowMs };
+                  lockWaitTimers.set(stepId, timer);
+                } else if (timer.lastCheckedAt !== null) {
+                  timer.waitedMs += Math.max(0, nowMs - timer.lastCheckedAt);
+                  timer.lastCheckedAt = nowMs;
+                } else {
+                  timer.lastCheckedAt = nowMs;
+                }
+                if (timer.waitedMs >= lockWaitTimeoutMs) {
+                  const inspectCmd = formatCliCommand(`inspect ${lockRes.holder.workflowId} ${lockRes.holder.stepId} --json`);
+                  const timeoutReason = `Write lock wait timed out after ${lockWaitTimeoutMs}ms: lock still held by ${holderStateDesc} workflow "${lockRes.holder.workflowId}" step "${lockRes.holder.stepId}". Inspect it with: ${inspectCmd}`;
+                  st.status = 'failed';
+                  st.verdict = 'failed';
+                  st.reason = timeoutReason;
+                  st.reasons = [timeoutReason];
+                  st.endedAt = new Date(nowMs).toISOString();
+                  st.lockHeld = false;
+                  lockBlockedSteps.delete(stepId);
+                  lockWaitTimers.delete(stepId);
+                  store.appendEvent(workflowId, {
+                    type: 'step_failed',
+                    runId,
+                    stepId,
+                    attempt: st.attempt,
+                    payload: { verdict: 'failed', reasons: [timeoutReason] },
+                  });
+                  changed = true;
+                  continue;
+                }
+              } else {
+                lockWaitTimers.delete(stepId);
               }
             }
             if (lockBlockedSteps.get(stepId) !== lockReason) {
@@ -2767,6 +2721,7 @@ export async function runCoordinator({
             deferredLockSteps.add(stepId);
             continue;
           }
+          lockWaitTimers.delete(stepId);
           st.lockHeld = true;
           stepLockIdentity.set(stepId, {
             owner,
@@ -2859,12 +2814,14 @@ export async function runCoordinator({
           },
         });
 
+        const stepTitle = stepDisplayTitle(step);
         let started;
         try {
           const startParams = {
             worktree: 'current',
             agent: step.agent,
             run: runId,
+            taskTitle: stepTitle,
             ...(retryOf ? { retryOf, task: st.retryOfTaskId } : { specFile: specPath }),
             ...(isAgyGatedStep(step) ? { keepOpen: true } : {}),
           };
@@ -2963,6 +2920,7 @@ export async function runCoordinator({
           },
         });
         writeNonTerminalSnapshot(paused ? 'paused' : 'running');
+        await renameWorkerTerminal(started.terminal, stepTitle);
         changed = true;
       }
 
@@ -3170,7 +3128,23 @@ export async function runCoordinator({
             if (reviewGatePass) {
               st.gate = structuredClone(reviewGatePass.payload);
             } else {
-              const { gateRecord } = await executeGate(step);
+              const { gateRecord, stopRequested } = await executeGate(step);
+              if (stopRequested && gateRecord.terminationUnconfirmed) {
+                st.gate = gateRecord;
+                const gateEvidence = formatGateFailure(gateRecord);
+                const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+                return { settled: settleUnknownGate(step.id, st, reason, { eventFields: { messageId: message.id } }), changed: true };
+              }
+              if (stopRequested) {
+                const stopOutcome = await applyPendingStop();
+                if (stopOutcome.settled !== null) {
+                  return { settled: stopOutcome.settled, changed: true };
+                }
+                appliedMessageIds.delete(message.id);
+                deferredGateMessages.set(step.id, { message, recovering });
+                changed = true;
+                continue;
+              }
               st.gate = gateRecord;
               if (!gateRecord.passed) {
                 const gateEvidence = formatGateFailure(gateRecord);
@@ -3202,7 +3176,23 @@ export async function runCoordinator({
           if (validation.verdict === 'passed' && step.gate && hasMatchingGatePass) {
             st.gate = structuredClone(gatePass.payload);
           } else if (validation.verdict === 'passed' && step.gate) {
-            const { gateResult, gateRecord } = await executeGate(step, st);
+            const { gateResult, gateRecord, stopRequested } = await executeGate(step, st);
+            if (stopRequested && gateRecord.terminationUnconfirmed) {
+              st.gate = gateRecord;
+              const gateEvidence = formatGateFailure(gateRecord);
+              const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+              return { settled: settleUnknownGate(step.id, st, reason, { eventFields: { messageId: message.id } }), changed: true };
+            }
+            if (stopRequested) {
+              const stopOutcome = await applyPendingStop();
+              if (stopOutcome.settled !== null) {
+                return { settled: stopOutcome.settled, changed: true };
+              }
+              appliedMessageIds.delete(message.id);
+              deferredGateMessages.set(step.id, { message, recovering });
+              changed = true;
+              continue;
+            }
             st.gate = gateRecord;
             if (!gateRecord.passed) {
               const gateEvidence = formatGateFailure(gateRecord);
@@ -3309,7 +3299,7 @@ export async function runCoordinator({
       const nowIso = new Date(nowMs).toISOString();
 
       for (const [stepId, st] of activeSteps()) {
-        if (!st.dispatchId || deferredGateRepairs.has(stepId)) {
+        if (!st.dispatchId || deferredGateRepairs.has(stepId) || deferredGateMessages.has(stepId)) {
           continue;
         }
         const lastActMs = Date.parse(st.lastActivityAt ?? st.startedAt ?? workflowStartedAt);
@@ -4371,12 +4361,20 @@ export async function runCoordinator({
 
       let stateChanged = controlResult.changed;
 
-      if (!paused) {
+      const orcaOutage = transientCheckOutageStartedAt !== null && activeSteps().length > 0;
+      if (!paused && !orcaOutage) {
         const repairResult = await drainDeferredGateRepairs();
         if (repairResult.settled !== null) {
           return repairResult.settled;
         }
         if (repairResult.changed) {
+          stateChanged = true;
+        }
+        const deferredGateResult = await drainDeferredGateMessages();
+        if (deferredGateResult.settled !== null) {
+          return deferredGateResult.settled;
+        }
+        if (deferredGateResult.changed) {
           stateChanged = true;
         }
         if (await reprobeFinishedWriteLockHolders()) {
@@ -4385,7 +4383,7 @@ export async function runCoordinator({
       }
 
       let evaluation = evaluateWorkflow();
-      if (!paused && evaluation.settleStatus !== 'unknown') {
+      if (!paused && !orcaOutage && evaluation.settleStatus !== 'unknown') {
         const dispatchResult = await dispatchReadySteps();
         if (dispatchResult.settled !== null) {
           return dispatchResult.settled;
@@ -4405,14 +4403,15 @@ export async function runCoordinator({
       }
 
       const lockWaiting = hasLockWaitingSteps(evaluation.schedule);
+      const lockPollMs = Math.min(LOCK_WAIT_BACKOFF_MS, Math.max(20, lockWaitTimeoutMs));
       if (activeSteps().length === 0) {
-        await sleep(lockWaiting ? LOCK_WAIT_BACKOFF_MS : CONTROL_POLL_INTERVAL_MS);
+        await sleep(lockWaiting ? lockPollMs : CONTROL_POLL_INTERVAL_MS);
         continue;
       }
 
       const effectiveCheckTimeout = Math.max(
         50,
-        Math.min(checkTimeoutMs, stallAfterMs, ...(lockWaiting ? [LOCK_WAIT_BACKOFF_MS] : [])),
+        Math.min(checkTimeoutMs, stallAfterMs, ...(lockWaiting ? [lockPollMs] : [])),
       );
 
       let messages;
@@ -4423,15 +4422,112 @@ export async function runCoordinator({
           wait: true,
           timeoutMs: effectiveCheckTimeout,
         });
+        if (transientCheckOutageStartedAt !== null) {
+          const active = activeSteps();
+          const firstActive = active.length > 0 ? active[0] : null;
+          const recoveredEvent = {
+            type: 'check_recovered',
+            runId,
+            payload: {
+              attempts: transientCheckOutageAttempts,
+              durationMs: Math.max(0, Date.now() - transientCheckOutageStartedAt),
+            },
+          };
+          if (firstActive) {
+            recoveredEvent.stepId = firstActive[0];
+            recoveredEvent.attempt = firstActive[1].attempt;
+            if (firstActive[1].taskId !== null) {
+              recoveredEvent.taskId = firstActive[1].taskId;
+            }
+            if (firstActive[1].dispatchId !== null) {
+              recoveredEvent.dispatchId = firstActive[1].dispatchId;
+            }
+          }
+          store.appendEvent(workflowId, recoveredEvent);
+          transientCheckOutageStartedAt = null;
+          transientCheckOutageAttempts = 0;
+        }
         consecutiveCheckErrors = 0;
       } catch (error) {
         if (!(error instanceof OrcaError)) {
           throw error;
         }
-        consecutiveCheckErrors += 1;
         const active = activeSteps();
         const firstActive = active.length > 0 ? active[0] : null;
-        const errEvent = {
+        const attachFirstActive = (ev) => {
+          if (firstActive) {
+            ev.stepId = firstActive[0];
+            ev.attempt = firstActive[1].attempt;
+            if (firstActive[1].taskId !== null) {
+              ev.taskId = firstActive[1].taskId;
+            }
+            if (firstActive[1].dispatchId !== null) {
+              ev.dispatchId = firstActive[1].dispatchId;
+            }
+          }
+          return ev;
+        };
+        if (isTransientOrcaError(error)) {
+          const nowMs = Date.now();
+          if (transientCheckOutageStartedAt === null) {
+            transientCheckOutageStartedAt = nowMs;
+            transientCheckOutageAttempts = 1;
+            store.appendEvent(workflowId, attachFirstActive({
+              type: 'check_error',
+              runId,
+              payload: {
+                message: error.message,
+                code: error.code,
+                ...(error.orcaCode ? { orcaCode: error.orcaCode } : {}),
+                transient: true,
+                phase: 'started',
+                count: 1,
+              },
+            }));
+          } else {
+            transientCheckOutageAttempts += 1;
+          }
+          const elapsedMs = Math.max(0, nowMs - transientCheckOutageStartedAt);
+          if (elapsedMs >= orcaOutageTimeoutMs) {
+            store.appendEvent(workflowId, attachFirstActive({
+              type: 'check_error',
+              runId,
+              payload: {
+                message: error.message,
+                code: error.code,
+                ...(error.orcaCode ? { orcaCode: error.orcaCode } : {}),
+                transient: true,
+                phase: 'timeout',
+                count: transientCheckOutageAttempts,
+                durationMs: elapsedMs,
+              },
+            }));
+            for (const [, st] of active) {
+              st.reason = error.message;
+              st.reasons = [error.message];
+            }
+            const pendingCleanup =
+              active.length > 0 ? collectActivePendingCleanup() : [buildCleanupEntry(null)];
+            return settle({
+              status: 'unknown',
+              reasons: [error.message],
+              pendingCleanup,
+            });
+          }
+          const baseDelay = Math.min(orcaOutageInitialDelayMs, Math.max(20, Math.floor(orcaOutageTimeoutMs / 4)));
+          const maxDelay = Math.min(ORCA_OUTAGE_MAX_DELAY_MS, Math.max(baseDelay, orcaOutageTimeoutMs));
+          const delay = Math.min(maxDelay, baseDelay * (2 ** Math.min(transientCheckOutageAttempts - 1, 4)));
+          const waitDeadline = nowMs + Math.min(delay, orcaOutageTimeoutMs - elapsedMs);
+          while (Date.now() < waitDeadline) {
+            if (readUnhandledRequests().length > 0) {
+              break;
+            }
+            await sleep(Math.min(ORCA_OUTAGE_CONTROL_POLL_MS, Math.max(1, waitDeadline - Date.now())));
+          }
+          continue;
+        }
+        consecutiveCheckErrors += 1;
+        store.appendEvent(workflowId, attachFirstActive({
           type: 'check_error',
           runId,
           payload: {
@@ -4439,18 +4535,7 @@ export async function runCoordinator({
             code: error.code,
             count: consecutiveCheckErrors,
           },
-        };
-        if (firstActive) {
-          errEvent.stepId = firstActive[0];
-          errEvent.attempt = firstActive[1].attempt;
-          if (firstActive[1].taskId !== null) {
-            errEvent.taskId = firstActive[1].taskId;
-          }
-          if (firstActive[1].dispatchId !== null) {
-            errEvent.dispatchId = firstActive[1].dispatchId;
-          }
-        }
-        store.appendEvent(workflowId, errEvent);
+        }));
         if (consecutiveCheckErrors >= MAX_CONSECUTIVE_CHECK_ERRORS) {
           for (const [, st] of active) {
             st.reason = error.message;
@@ -4479,6 +4564,9 @@ export async function runCoordinator({
         }
         writeNonTerminalSnapshot(postMsgEval.status, postMsgEval.blockedMap);
         lastWrittenStatus = postMsgEval.status;
+      }
+      if (!paused && deferredGateMessages.size > 0) {
+        continue;
       }
     }
   } finally {

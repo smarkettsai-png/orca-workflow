@@ -8,7 +8,12 @@ import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
 
 function initWorkflow(home, workspaceRoot, planInput, { submitterTerminal = 'term_sub' } = {}) {
-  const validated = validatePlan(planInput);
+  const withTitles = {
+    title: 'Formal recovery test',
+    ...planInput,
+    steps: planInput.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const validated = validatePlan(withTitles);
   assert.equal(validated.ok, true, JSON.stringify(validated.diagnostics));
   const store = createStore(home);
   const workflowId = newWorkflowId();

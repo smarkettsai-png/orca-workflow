@@ -1,3 +1,4 @@
+import { isAgyGatedStep } from '../plan/index.js';
 import { checkTerminalStopped } from './takeover.js';
 
 export const WINDOW_STATES = Object.freeze([
@@ -255,6 +256,305 @@ function isNonEmptyId(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
+function normalizeHandle(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+export function analyzeStepRetention(events, stepId, expectedRunId = null) {
+  const retainedDispatches = new Set();
+  const autoKeptOpenDispatches = new Set();
+  const autoKeptOpenAttempts = new Map();
+  const followUpDispatches = new Set();
+  const dispatchRecords = new Map();
+  const attemptDispatches = new Map();
+  const acceptedEvents = new Map();
+  const userKeptDispatches = new Set();
+  const userKeptTerminals = new Set();
+  const dispatchTerminals = new Map();
+  const releasedWindows = new Map();
+  let stepUserKept = false;
+  for (const ev of events) {
+    const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+    const payloadDispatch = ev.payload?.dispatchId ?? null;
+    const evTaskId = ev.taskId ?? ev.payload?.taskId ?? null;
+    const payloadTaskId = ev.payload?.taskId ?? null;
+    const evAttempt = typeof ev.attempt === 'number' && Number.isInteger(ev.attempt) && ev.attempt > 0
+      ? ev.attempt
+      : null;
+    const evRunId = typeof ev.runId === 'string' && ev.runId.length > 0 ? ev.runId : null;
+    const evTerminal = normalizeHandle(ev.payload?.terminal);
+    const matchesRun = expectedRunId !== null && ev.runId === expectedRunId;
+    if (ev.stepId === stepId && evDispatch && evTerminal) {
+      dispatchTerminals.set(evDispatch, evTerminal);
+    }
+    if (ev.type === 'window_kept_open' && (ev.stepId === stepId || (!ev.stepId && evDispatch))) {
+      if (ev.stepId === stepId && !evDispatch) {
+        stepUserKept = true;
+      } else if (evDispatch) {
+        userKeptDispatches.add(evDispatch);
+        if (evTerminal) {
+          userKeptTerminals.add(evTerminal);
+        }
+      }
+    }
+    if (ev.stepId !== stepId) {
+      continue;
+    }
+    if ((ev.type === 'dispatched' || ev.type === 'gate_fix_dispatched') && evDispatch) {
+      const aliasConflict =
+        (ev.dispatchId !== undefined && payloadDispatch !== null && ev.dispatchId !== payloadDispatch) ||
+        (ev.taskId !== undefined && payloadTaskId !== null && ev.taskId !== payloadTaskId);
+      const existing = dispatchRecords.get(evDispatch);
+      if (existing) {
+        existing.conflict = true;
+      } else {
+        dispatchRecords.set(evDispatch, {
+          type: ev.type,
+          runId: evRunId,
+          attempt: evAttempt,
+          taskId: evTaskId,
+          dispatchId: evDispatch,
+          terminal: evTerminal,
+          keptOpen: ev.payload?.keptOpen === true,
+          mode: ev.payload?.mode ?? null,
+          previousDispatchId: normalizeHandle(ev.payload?.previousDispatchId),
+          previousTaskId: normalizeHandle(ev.payload?.previousTaskId),
+          conflict: aliasConflict,
+        });
+      }
+      if (matchesRun && evAttempt !== null) {
+        let ids = attemptDispatches.get(evAttempt);
+        if (!ids) {
+          ids = new Set();
+          attemptDispatches.set(evAttempt, ids);
+        }
+        ids.add(evDispatch);
+      }
+    } else if (ev.type === 'step_accepted' && evDispatch) {
+      const existingAccepted = acceptedEvents.get(evDispatch);
+      if (existingAccepted) {
+        existingAccepted.conflict = true;
+      } else {
+        acceptedEvents.set(evDispatch, {
+          runId: evRunId,
+          attempt: evAttempt,
+          taskId: evTaskId,
+          dispatchId: evDispatch,
+          conflict: false,
+        });
+      }
+    }
+    if (ev.type === 'dispatched' && ev.payload?.keptOpen === true && evDispatch) {
+      retainedDispatches.add(evDispatch);
+      if (matchesRun) {
+        autoKeptOpenDispatches.add(evDispatch);
+        if (typeof ev.attempt === 'number') {
+          autoKeptOpenAttempts.set(evDispatch, ev.attempt);
+        }
+      }
+    } else if (ev.type === 'gate_fix_dispatched' && evDispatch) {
+      if (ev.payload?.mode === 'follow_up') {
+        followUpDispatches.add(evDispatch);
+      } else if (ev.payload?.keptOpen === true && matchesRun) {
+        autoKeptOpenDispatches.add(evDispatch);
+        if (typeof ev.attempt === 'number') {
+          autoKeptOpenAttempts.set(evDispatch, ev.attempt);
+        }
+      }
+      if (ev.payload?.keptOpen === true ||
+          (ev.payload?.mode === 'follow_up' && retainedDispatches.has(ev.payload?.previousDispatchId))) {
+        retainedDispatches.add(evDispatch);
+      }
+    } else if (ev.type === 'worker_released' && evDispatch) {
+      releasedWindows.set(evDispatch, typeof ev.payload?.window === 'string' ? ev.payload.window : 'released');
+    }
+  }
+  for (const keptDispatch of userKeptDispatches) {
+    const term = dispatchTerminals.get(keptDispatch);
+    if (term) {
+      userKeptTerminals.add(term);
+    }
+  }
+  let propagated = true;
+  while (propagated) {
+    propagated = false;
+    for (const ev of events) {
+      if (ev.stepId !== stepId || ev.type !== 'gate_fix_dispatched') {
+        continue;
+      }
+      const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
+      if (evDispatch && ev.payload?.mode === 'follow_up' &&
+          userKeptDispatches.has(ev.payload?.previousDispatchId) &&
+          !userKeptDispatches.has(evDispatch)) {
+        userKeptDispatches.add(evDispatch);
+        const term = dispatchTerminals.get(evDispatch);
+        if (term) {
+          userKeptTerminals.add(term);
+        }
+        propagated = true;
+      }
+    }
+  }
+  return {
+    retainedDispatches,
+    autoKeptOpenDispatches,
+    autoKeptOpenAttempts,
+    followUpDispatches,
+    dispatchRecords,
+    attemptDispatches,
+    acceptedEvents,
+    userKeptDispatches,
+    userKeptTerminals,
+    dispatchTerminals,
+    releasedWindows,
+    stepUserKept,
+  };
+}
+
+export function resolveAcceptedFollowUpChain(
+  retention,
+  st,
+  expectedRunId,
+  { requireAccepted = true } = {},
+) {
+  const dispatchId = normalizeHandle(st?.dispatchId);
+  const taskId = normalizeHandle(st?.taskId);
+  const terminal = normalizeHandle(st?.terminal);
+  if (
+    typeof expectedRunId !== 'string' || expectedRunId.length === 0 ||
+    !dispatchId || !taskId || !terminal ||
+    typeof st?.attempt !== 'number' || !Number.isInteger(st.attempt) || st.attempt < 2
+  ) {
+    return null;
+  }
+  if (requireAccepted) {
+    const accepted = retention.acceptedEvents.get(dispatchId);
+    if (
+      !accepted || accepted.conflict ||
+      accepted.runId !== expectedRunId ||
+      accepted.attempt !== st.attempt ||
+      accepted.taskId !== taskId
+    ) {
+      return null;
+    }
+  }
+  const visited = new Set();
+  const reversePriorOwners = [];
+  let expectedDispatchId = dispatchId;
+  let expectedTaskId = taskId;
+  let expectedAttempt = st.attempt;
+  while (true) {
+    if (visited.has(expectedDispatchId)) {
+      return null;
+    }
+    visited.add(expectedDispatchId);
+    const record = retention.dispatchRecords.get(expectedDispatchId);
+    if (
+      !record || record.conflict ||
+      record.runId !== expectedRunId ||
+      record.attempt !== expectedAttempt ||
+      record.taskId !== expectedTaskId ||
+      record.terminal !== terminal ||
+      retention.attemptDispatches.get(record.attempt)?.size !== 1
+    ) {
+      return null;
+    }
+    if (record.type === 'gate_fix_dispatched' && record.mode === 'follow_up') {
+      if (
+        !record.previousDispatchId || !record.previousTaskId ||
+        record.previousDispatchId === record.dispatchId ||
+        record.attempt < 2
+      ) {
+        return null;
+      }
+      reversePriorOwners.push(record.previousDispatchId);
+      expectedDispatchId = record.previousDispatchId;
+      expectedTaskId = record.previousTaskId;
+      expectedAttempt = record.attempt - 1;
+      continue;
+    }
+    const isAutoKeptRoot =
+      (record.type === 'dispatched' && record.keptOpen === true) ||
+      (record.type === 'gate_fix_dispatched' && record.mode !== 'follow_up' && record.keptOpen === true);
+    if (!isAutoKeptRoot || reversePriorOwners.length === 0) {
+      return null;
+    }
+    const priorOwnerDispatchIds = reversePriorOwners.reverse();
+    return {
+      originDispatchId: priorOwnerDispatchIds[0],
+      followUpOf: priorOwnerDispatchIds[priorOwnerDispatchIds.length - 1],
+      priorOwnerDispatchIds,
+      terminal,
+    };
+  }
+}
+
+export function isRetentionAllowed(step, retention, dispatchId, terminal) {
+  if (!dispatchId) {
+    return false;
+  }
+  const effectiveTerminal = normalizeHandle(terminal) ?? retention.dispatchTerminals.get(dispatchId) ?? null;
+  if (retention.stepUserKept || retention.userKeptDispatches.has(dispatchId) ||
+      (effectiveTerminal && retention.userKeptTerminals.has(effectiveTerminal))) {
+    return false;
+  }
+  if (isAgyGatedStep(step)) {
+    return true;
+  }
+  return retention.retainedDispatches.has(dispatchId);
+}
+
+export function isWorkflowRetainedDispatch(step, events, stepId, dispatchId, terminal = null) {
+  if (!dispatchId) {
+    return false;
+  }
+  return isRetentionAllowed(step, analyzeStepRetention(events, stepId), dispatchId, terminal);
+}
+
+export function buildRetainedWorkerProofOptions({
+  step,
+  events,
+  stepId,
+  st,
+  runId,
+  tailCorrupt = false,
+  userKept = false,
+  requireAccepted = st?.status === 'accepted',
+} = {}) {
+  const disallowed = { allowReleaseRetained: false, allowAcceptedSettledRetained: false };
+  if (tailCorrupt || userKept || !isNonEmptyId(st?.dispatchId)) {
+    return disallowed;
+  }
+  const retention = analyzeStepRetention(events, stepId, runId);
+  if (!isRetentionAllowed(step, retention, st.dispatchId, st.terminal)) {
+    return disallowed;
+  }
+  const isFollowUp = retention.followUpDispatches.has(st.dispatchId);
+  const expectedFollowUpChain = isFollowUp
+    ? resolveAcceptedFollowUpChain(retention, st, runId, { requireAccepted })
+    : null;
+  const allowAcceptedSettledRetained = isFollowUp
+    ? expectedFollowUpChain !== null
+    : retention.autoKeptOpenDispatches.has(st.dispatchId) &&
+      retention.autoKeptOpenAttempts.get(st.dispatchId) === st.attempt;
+  return {
+    allowReleaseRetained: true,
+    allowAcceptedSettledRetained,
+    ...(expectedFollowUpChain !== null ? { expectedFollowUpChain } : {}),
+  };
+}
+
+export function isRetainedWorkerReleasable(
+  show,
+  { allowReleaseRetained = false, allowAcceptedSettledRetained = false, expectedFollowUpChain = null } = {},
+) {
+  return (
+    (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
+    (allowAcceptedSettledRetained &&
+      canReleaseAcceptedSettledRetainedWorker(show, { expectedFollowUpChain }))
+  );
+}
+
 export function verifyWorkerIdentity(show, step, runId) {
   return Boolean(show && typeof show === 'object' && step && isNonEmptyId(step.dispatchId) &&
     isNonEmptyId(step.taskId) && isNonEmptyId(runId) && show.dispatchId === step.dispatchId &&
@@ -327,10 +627,11 @@ export async function proveWorkerEnded(
     if (await isOperatorClosed(orca, step, show, window)) {
       return { ...unproven, ended: true, window: 'released', liveness };
     }
-    const releasableRetained =
-      (allowReleaseRetained && canReleaseRetainedWorker(show)) ||
-      (allowAcceptedSettledRetained && !forStop &&
-        canReleaseAcceptedSettledRetainedWorker(show, { expectedFollowUpChain }));
+    const releasableRetained = isRetainedWorkerReleasable(show, {
+      allowReleaseRetained,
+      allowAcceptedSettledRetained: allowAcceptedSettledRetained && !forStop,
+      expectedFollowUpChain,
+    });
     const waitingForTurnEnd =
       allowAcceptedSettledRetained &&
       !forStop &&

@@ -67,9 +67,11 @@ function parseEnvelope(res) {
 function initTwoStepReviewWorkflow(home, workspaceRoot) {
   const validated = validatePlan({
     version: 1,
+    title: 'Scan and review repository',
     steps: [
       {
         id: 'scan',
+        title: 'Scan repository',
         agent: 'antigravity',
         task: 'Scan repository files.',
         access: 'read',
@@ -77,6 +79,7 @@ function initTwoStepReviewWorkflow(home, workspaceRoot) {
       },
       {
         id: 'review',
+        title: 'Review scan findings',
         agent: 'antigravity',
         dependsOn: ['scan'],
         task: 'Review scan findings.',

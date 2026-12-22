@@ -1,9 +1,47 @@
 import { formatCliCommand } from '../cli/args.js';
 import { computeFence } from '../scheduler/work-spec.js';
 
+const UNTITLED_WORKFLOW = 'Untitled';
 const DONE_STATUSES = new Set(['accepted', 'skipped']);
 const RUNNING_STATUSES = new Set(['dispatching', 'running', 'awaiting_acceptance']);
 const ACTIVE_STATUSES = new Set(['dispatching', 'running']);
+
+function cleanTitle(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+export function getWorkflowTitle(plan) {
+  const title = cleanTitle(plan?.title);
+  return title.length > 0 ? title : UNTITLED_WORKFLOW;
+}
+
+export function getStepTitle(plan, stepId) {
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  for (const step of steps) {
+    if (step && typeof step === 'object' && step.id === stepId) {
+      const title = cleanTitle(step.title);
+      if (title.length > 0) {
+        return title;
+      }
+      break;
+    }
+  }
+  return stepId;
+}
+
+export function getStepTitles(plan) {
+  const titles = Object.create(null);
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  for (const step of steps) {
+    if (step && typeof step === 'object' && typeof step.id === 'string' && step.id.length > 0) {
+      const title = cleanTitle(step.title);
+      if (title.length > 0) {
+        titles[step.id] = title;
+      }
+    }
+  }
+  return titles;
+}
 
 export function summarizeSnapshot(snapshot) {
   const entries =
@@ -52,14 +90,19 @@ export function summarizeSnapshot(snapshot) {
   };
 }
 
-export function formatWorkflowStatusLine(workflowId, snapshot) {
+export function formatWorkflowStatusLine(workflowTitle, snapshot, stepTitles = null) {
+  const title = cleanTitle(workflowTitle) || UNTITLED_WORKFLOW;
   const base = formatProgress(snapshot);
   const summary = summarizeSnapshot(snapshot);
   if (summary.pendingHumanItems.length === 0) {
-    return `orca-workflow ${workflowId}: ${base}`;
+    return `orca-workflow ${title}: ${base}`;
   }
-  const items = summary.pendingHumanItems.map((item) => `${item.stepId}(${item.kind})`);
-  return `orca-workflow ${workflowId}: ${base} · 待處理: ${items.join(', ')}`;
+  const items = summary.pendingHumanItems.map((item) => {
+    const raw = stepTitles && typeof stepTitles === 'object' ? stepTitles[item.stepId] : undefined;
+    const label = cleanTitle(raw) || item.stepId;
+    return `${label}(${item.kind})`;
+  });
+  return `orca-workflow ${title}: ${base} · 待處理: ${items.join(', ')}`;
 }
 
 export function formatProgress(snapshot) {
@@ -97,10 +140,39 @@ export function formatProgress(snapshot) {
   return parts.join(' · ');
 }
 
-export function formatResultMessage(workflowId, result) {
+export function buildResultRenderDetails(result, plan = null) {
+  const rawSteps = result && typeof result.steps === 'object' && result.steps !== null
+    ? Object.entries(result.steps)
+    : [];
+  const steps = [];
+  for (const [stepId, step] of rawSteps) {
+    const entry = {
+      title: getStepTitle(plan, stepId),
+      verdict: step?.verdict ?? step?.status ?? 'unknown',
+    };
+    if (typeof step?.summary === 'string' && step.summary.trim().length > 0) {
+      entry.summary = step.summary;
+    }
+    if (Array.isArray(step?.reasons) && step.reasons.length > 0) {
+      entry.reasons = step.reasons;
+    }
+    steps.push(entry);
+  }
+  return {
+    title: getWorkflowTitle(plan),
+    status: result?.status ?? 'unknown',
+    steps,
+  };
+}
+
+export function formatResultMessage(workflowId, result, plan = null) {
   const version = result?.version ?? 1;
   const status = result?.status ?? 'unknown';
-  const lines = [`orca-workflow ${workflowId} (v${version}): ${status}`];
+  const wfTitle = cleanTitle(plan?.title);
+  const header = wfTitle.length > 0
+    ? `orca-workflow ${wfTitle} (${workflowId}, v${version}): ${status}`
+    : `orca-workflow ${workflowId} (v${version}): ${status}`;
+  const lines = [header];
 
   const steps = result && typeof result.steps === 'object' && result.steps !== null
     ? Object.entries(result.steps)
@@ -108,7 +180,9 @@ export function formatResultMessage(workflowId, result) {
   const stepData = Object.create(null);
   for (const [stepId, step] of steps) {
     const verdict = step?.verdict ?? step?.status ?? 'unknown';
-    lines.push(`step ${stepId}: ${verdict}`);
+    const stepTitle = getStepTitle(plan, stepId);
+    const stepLabel = stepTitle !== stepId ? `${stepId} (${stepTitle})` : stepId;
+    lines.push(`step ${stepLabel}: ${verdict}`);
 
     const entry = {};
     if (Array.isArray(step?.reasons) && step.reasons.length > 0) {

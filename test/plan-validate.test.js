@@ -16,9 +16,11 @@ function assertDeepFrozen(value, seen = new Set()) {
 test('validatePlan accepts a minimal valid single-step read plan and returns a deeply frozen copy', () => {
   const input = {
     version: 1,
+    title: 'Inspect config loading',
     steps: [
       {
         id: 'inspect-config',
+        title: 'Inspect config',
         agent: 'antigravity',
         task: 'Read config loading order and list files with line numbers.',
         access: 'read',
@@ -32,11 +34,13 @@ test('validatePlan accepts a minimal valid single-step read plan and returns a d
   assert.deepEqual(result.diagnostics, []);
   assert.deepEqual(result.plan, {
     version: 1,
+    title: 'Inspect config loading',
     maxParallel: 1,
     order: ['inspect-config'],
     steps: [
       {
         id: 'inspect-config',
+        title: 'Inspect config',
         agent: 'antigravity',
         task: 'Read config loading order and list files with line numbers.',
         access: 'read',
@@ -65,10 +69,12 @@ test('validatePlan accepts a minimal valid single-step read plan and returns a d
 test('validatePlan accepts the SPEC 4.1 two-investigations-plus-summary DAG', () => {
   const specDag = {
     version: 1,
+    title: '調查設定載入與測試涵蓋',
     maxParallel: 2,
     steps: [
       {
         id: 'config',
+        title: '調查設定載入順序',
         agent: 'antigravity',
         task: '唯讀調查設定載入順序，列出檔案及行號。',
         access: 'read',
@@ -76,6 +82,7 @@ test('validatePlan accepts the SPEC 4.1 two-investigations-plus-summary DAG', ()
       },
       {
         id: 'tests',
+        title: '調查設定測試範圍',
         agent: 'antigravity',
         task: '唯讀調查設定測試涵蓋範圍，列出測試名稱及檔案。',
         access: 'read',
@@ -83,6 +90,7 @@ test('validatePlan accepts the SPEC 4.1 two-investigations-plus-summary DAG', ()
       },
       {
         id: 'summary',
+        title: '彙整缺少的測試',
         agent: 'antigravity',
         dependsOn: ['config', 'tests'],
         task: '根據兩份已驗收報告，整理缺少的測試及依據。',
@@ -105,10 +113,12 @@ test('validatePlan accepts the SPEC 4.1 two-investigations-plus-summary DAG', ()
 test('validatePlan accepts write steps with copilot agent, paths, review accept, and requiredChecks', () => {
   const input = {
     version: 1,
+    title: 'Update API validation',
     maxParallel: 3,
     steps: [
       {
         id: 'edit-api',
+        title: 'Edit API validation',
         agent: 'copilot',
         task: 'Update endpoint validation.',
         access: 'write',
@@ -118,6 +128,7 @@ test('validatePlan accepts write steps with copilot agent, paths, review accept,
       },
       {
         id: 'read-notes',
+        title: 'Review notes',
         agent: 'antigravity',
         task: 'Review resulting notes.',
         access: 'read',
@@ -140,8 +151,9 @@ test('validatePlan accepts write steps with copilot agent, paths, review accept,
 test('validatePlan computes effective maxParallel and rejects invalid envMaxParallel', () => {
   const base = {
     version: 1,
+    title: 'Check maxParallel limits',
     steps: [
-      { id: 'a', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'a', title: 'Step a', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
     ],
   };
 
@@ -162,9 +174,11 @@ test('validatePlan computes effective maxParallel and rejects invalid envMaxPara
 test('validatePlan produces a valid and stable topological order breaking ties by original step order', () => {
   const input = {
     version: 1,
+    title: 'Check topological order',
     steps: [
       {
         id: 'late-consumer',
+        title: 'Late consumer',
         agent: 'antigravity',
         task: 'Depends on mid.',
         access: 'read',
@@ -173,6 +187,7 @@ test('validatePlan produces a valid and stable topological order breaking ties b
       },
       {
         id: 'early-ready',
+        title: 'Early ready',
         agent: 'antigravity',
         task: 'No deps.',
         access: 'read',
@@ -180,6 +195,7 @@ test('validatePlan produces a valid and stable topological order breaking ties b
       },
       {
         id: 'mid',
+        title: 'Mid step',
         agent: 'antigravity',
         task: 'Depends on early-ready.',
         access: 'read',
@@ -188,6 +204,7 @@ test('validatePlan produces a valid and stable topological order breaking ties b
       },
       {
         id: 'second-root',
+        title: 'Second root',
         agent: 'antigravity',
         task: 'No deps either.',
         access: 'read',
@@ -232,16 +249,18 @@ test('validatePlan rejects invalid root shapes and values', () => {
   assert.equal(missingRoot.ok, false);
   assert.equal(missingRoot.plan, null);
   assert.ok(missingRoot.diagnostics.some((d) => d.field === 'version' && d.code === 'MISSING_FIELD'));
+  assert.ok(missingRoot.diagnostics.some((d) => d.field === 'title' && d.code === 'MISSING_FIELD'));
   assert.ok(missingRoot.diagnostics.some((d) => d.field === 'steps' && d.code === 'MISSING_FIELD'));
 
-  const nonArraySteps = validatePlan({ version: 1, steps: {} });
+  const nonArraySteps = validatePlan({ version: 1, title: 'Invalid steps', steps: {} });
   assert.equal(nonArraySteps.ok, false);
   assert.ok(nonArraySteps.diagnostics.some((d) => d.code === 'INVALID_STEPS'));
 
   const floatParallel = validatePlan({
     version: 1,
+    title: 'Invalid parallel',
     maxParallel: 1.5,
-    steps: [{ id: 'a', agent: 'antigravity', task: 't', access: 'read', accept: 'report' }],
+    steps: [{ id: 'a', title: 'Step a', agent: 'antigravity', task: 't', access: 'read', accept: 'report' }],
   });
   assert.equal(floatParallel.ok, false);
   assert.ok(floatParallel.diagnostics.some((d) => d.code === 'INVALID_MAX_PARALLEL'));
@@ -250,10 +269,12 @@ test('validatePlan rejects invalid root shapes and values', () => {
 test('validatePlan reports all step-level validation errors without stopping at the first', () => {
   const input = {
     version: 1,
+    title: 'Step validation errors',
     steps: [
       'not-an-object',
       {
         id: 'bad/id',
+        title: 'Bad id step',
         agent: 'unknown-agent',
         task: '   ',
         access: 'execute',
@@ -265,6 +286,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: '..',
+        title: 'Dot dot id',
         agent: 'antigravity',
         task: 'dotdot id',
         access: 'read',
@@ -272,6 +294,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: '.',
+        title: 'Dot id',
         agent: 'antigravity',
         task: 'dot id',
         access: 'read',
@@ -279,6 +302,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: 'bad\\sep',
+        title: 'Backslash id',
         agent: 'antigravity',
         task: 'backslash id',
         access: 'read',
@@ -286,6 +310,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: 'write-bad',
+        title: 'Write without paths',
         agent: 'copilot',
         task: 'Write without paths and with report accept.',
         access: 'write',
@@ -294,6 +319,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: 'write-empty-paths',
+        title: 'Write empty paths',
         agent: 'copilot',
         task: 'Write with empty paths.',
         access: 'write',
@@ -302,6 +328,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: 'dup',
+        title: 'First dup',
         agent: 'antigravity',
         task: 'First dup.',
         access: 'read',
@@ -310,6 +337,7 @@ test('validatePlan reports all step-level validation errors without stopping at 
       },
       {
         id: 'dup',
+        title: 'Second dup',
         agent: 'antigravity',
         task: 'Second dup.',
         access: 'read',
@@ -355,9 +383,11 @@ test('validatePlan reports all step-level validation errors without stopping at 
 test('validatePlan rejects missing, self, and cyclic dependencies and reports multiple cycles', () => {
   const input = {
     version: 1,
+    title: 'Cyclic dependency checks',
     steps: [
       {
         id: 'self',
+        title: 'Self dep',
         agent: 'antigravity',
         task: 'Self dep.',
         access: 'read',
@@ -366,6 +396,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'a',
+        title: 'Cycle 1 a',
         agent: 'antigravity',
         task: 'Cycle 1 a.',
         access: 'read',
@@ -374,6 +405,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'b',
+        title: 'Cycle 1 b',
         agent: 'antigravity',
         task: 'Cycle 1 b.',
         access: 'read',
@@ -382,6 +414,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'downstream',
+        title: 'Downstream step',
         agent: 'antigravity',
         task: 'Wait on cycle 1 but not in it.',
         access: 'read',
@@ -390,6 +423,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'x',
+        title: 'Cycle 2 x',
         agent: 'copilot',
         task: 'Cycle 2 x.',
         access: 'read',
@@ -398,6 +432,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'y',
+        title: 'Cycle 2 y',
         agent: 'copilot',
         task: 'Cycle 2 y.',
         access: 'read',
@@ -406,6 +441,7 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
       },
       {
         id: 'z',
+        title: 'Cycle 2 z',
         agent: 'copilot',
         task: 'Cycle 2 z.',
         access: 'read',
@@ -429,10 +465,12 @@ test('validatePlan rejects missing, self, and cyclic dependencies and reports mu
 test('validatePlan does not merge duplicate step dependencies into the first step graph node', () => {
   const input = {
     version: 1,
+    title: 'Duplicate step dependencies',
     steps: [
-      { id: 'a', agent: 'antigravity', task: 'first a', access: 'read', accept: 'report' },
+      { id: 'a', title: 'First a', agent: 'antigravity', task: 'first a', access: 'read', accept: 'report' },
       {
         id: 'c',
+        title: 'Depends on a',
         agent: 'antigravity',
         task: 'depends on a',
         access: 'read',
@@ -441,6 +479,7 @@ test('validatePlan does not merge duplicate step dependencies into the first ste
       },
       {
         id: 'a',
+        title: 'Duplicate a',
         agent: 'antigravity',
         task: 'duplicate a depends on c',
         access: 'read',
@@ -458,9 +497,9 @@ test('validatePlan does not merge duplicate step dependencies into the first ste
 });
 
 test('validatePlan reports MISSING_FIELD for every absent required step field', () => {
-  const requiredFields = ['id', 'agent', 'task', 'access', 'accept'];
+  const requiredFields = ['id', 'title', 'agent', 'task', 'access', 'accept'];
 
-  const emptyStepResult = validatePlan({ version: 1, steps: [{}] });
+  const emptyStepResult = validatePlan({ version: 1, title: 'Missing step fields', steps: [{}] });
   assert.equal(emptyStepResult.ok, false);
   assert.equal(emptyStepResult.plan, null);
   const emptyMissing = emptyStepResult.diagnostics.filter((d) => d.code === 'MISSING_FIELD');
@@ -473,6 +512,7 @@ test('validatePlan reports MISSING_FIELD for every absent required step field', 
 
   const validStep = {
     id: 'step-1',
+    title: 'Inspect workspace',
     agent: 'antigravity',
     task: 'Inspect workspace.',
     access: 'read',
@@ -483,7 +523,7 @@ test('validatePlan reports MISSING_FIELD for every absent required step field', 
     const partialStep = { ...validStep };
     delete partialStep[omitted];
 
-    const result = validatePlan({ version: 1, steps: [partialStep] });
+    const result = validatePlan({ version: 1, title: 'Missing step fields', steps: [partialStep] });
     assert.equal(result.ok, false);
     assert.equal(result.plan, null);
 
@@ -497,8 +537,10 @@ test('validatePlan reports MISSING_FIELD for every absent required step field', 
 test('validatePlan preserves and validates an optional Node gate', () => {
   const result = validatePlan({
     version: 1,
+    title: 'Validate optional gate',
     steps: [{
       id: 'gated',
+      title: 'Run gated task',
       agent: 'antigravity',
       task: 'Run the gated task.',
       access: 'read',
@@ -517,8 +559,10 @@ test('validatePlan preserves and validates an optional Node gate', () => {
   for (const gate of [null, [], { command: '' }, { command: 'ok', timeoutMs: 0 }]) {
     const invalid = validatePlan({
       version: 1,
+      title: 'Validate optional gate',
       steps: [{
         id: 'gated',
+        title: 'Run gated task',
         agent: 'antigravity',
         task: 'Run the gated task.',
         access: 'read',
@@ -534,8 +578,10 @@ test('validatePlan preserves and validates an optional Node gate', () => {
 test('validatePlan allows write report mode only for AGY steps with a valid gate', () => {
   const agyGatedReport = validatePlan({
     version: 1,
+    title: 'AGY gated report',
     steps: [{
       id: 'edit',
+      title: 'Edit and gate',
       agent: 'antigravity',
       task: 'Edit and gate.',
       access: 'write',
@@ -549,8 +595,10 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
 
   const agyGatedReview = validatePlan({
     version: 1,
+    title: 'AGY gated review',
     steps: [{
       id: 'edit',
+      title: 'Edit with gate',
       agent: 'antigravity',
       task: 'Edit with legacy review field and gate.',
       access: 'write',
@@ -564,8 +612,10 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
 
   const agyUngatedReport = validatePlan({
     version: 1,
+    title: 'AGY ungated report',
     steps: [{
       id: 'edit',
+      title: 'Edit without gate',
       agent: 'antigravity',
       task: 'Edit without gate.',
       access: 'write',
@@ -578,8 +628,10 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
 
   const copilotGatedReport = validatePlan({
     version: 1,
+    title: 'Copilot gated report',
     steps: [{
       id: 'edit',
+      title: 'Edit with copilot',
       agent: 'copilot',
       task: 'Edit with copilot and gate.',
       access: 'write',
@@ -593,8 +645,10 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
 
   const agyInvalidGateReport = validatePlan({
     version: 1,
+    title: 'AGY invalid gate',
     steps: [{
       id: 'edit',
+      title: 'Edit with invalid gate',
       agent: 'antigravity',
       task: 'Edit with invalid gate.',
       access: 'write',
@@ -610,8 +664,10 @@ test('validatePlan allows write report mode only for AGY steps with a valid gate
 test('validatePlan accepts platform-specific gate commands', () => {
   const result = validatePlan({
     version: 1,
+    title: 'Platform gate commands',
     steps: [{
       id: 'edit',
+      title: 'Run platform gate',
       agent: 'antigravity',
       task: 'Edit and run the platform gate.',
       access: 'write',
@@ -636,8 +692,10 @@ test('validatePlan accepts platform-specific gate commands', () => {
   for (const singlePlatform of [{ windows: 'gradlew.bat test' }, { unix: './gradlew test' }]) {
     const single = validatePlan({
       version: 1,
+      title: 'Single-platform gate',
       steps: [{
         id: 'edit',
+        title: 'Run single-platform gate',
         agent: 'antigravity',
         task: 'Single-platform gate.',
         access: 'write',
@@ -653,8 +711,10 @@ test('validatePlan accepts platform-specific gate commands', () => {
 
   const invalidPartial = validatePlan({
     version: 1,
+    title: 'Invalid partial gate',
     steps: [{
       id: 'edit',
+      title: 'Run partial gate',
       agent: 'antigravity',
       task: 'Invalid partial platform gate.',
       access: 'write',
@@ -668,8 +728,10 @@ test('validatePlan accepts platform-specific gate commands', () => {
 
   const unknownKey = validatePlan({
     version: 1,
+    title: 'Unknown gate platform',
     steps: [{
       id: 'edit',
+      title: 'Unknown platform gate',
       agent: 'antigravity',
       task: 'Unknown platform key.',
       access: 'write',
@@ -684,8 +746,10 @@ test('validatePlan accepts platform-specific gate commands', () => {
   const inheritedOnly = Object.create({ windows: 'gradlew.bat test' });
   const inheritedRes = validatePlan({
     version: 1,
+    title: 'Inherited gate platform',
     steps: [{
       id: 'edit',
+      title: 'Inherited gate',
       agent: 'antigravity',
       task: 'Inherited platform key.',
       access: 'read',
@@ -715,9 +779,11 @@ test('validatePlan accepts platform-specific gate commands', () => {
 test('validatePlan rejects "__proto__" step id and dependency cleanly while allowing "constructor" and "toString"', () => {
   const protoStep = JSON.parse(JSON.stringify({
     version: 1,
+    title: 'Proto id check',
     steps: [
       {
         id: '__proto__',
+        title: 'Proto step',
         agent: 'antigravity',
         task: 'Proto id step.',
         access: 'read',
@@ -736,7 +802,7 @@ test('validatePlan rejects "__proto__" step id and dependency cleanly while allo
   assert.match(protoInvalid[0].message, /prototype/i);
 
   const protoDepWithInvalidStep = JSON.parse(
-    '{"version":1,"steps":[{"id":"__proto__","agent":"antigravity","task":"p","access":"read","accept":"report"},{"id":"after","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
+    '{"version":1,"title":"Proto dep check","steps":[{"id":"__proto__","title":"Proto step","agent":"antigravity","task":"p","access":"read","accept":"report"},{"id":"after","title":"After step","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
   );
   const depWithStepResult = validatePlan(protoDepWithInvalidStep);
   assert.equal(depWithStepResult.ok, false);
@@ -745,7 +811,7 @@ test('validatePlan rejects "__proto__" step id and dependency cleanly while allo
   assert.ok(depWithStepResult.diagnostics.some((d) => d.code === 'MISSING_DEPENDENCY' && d.stepId === 'after'));
 
   const protoDepOnly = JSON.parse(
-    '{"version":1,"steps":[{"id":"after","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
+    '{"version":1,"title":"Proto dep only","steps":[{"id":"after","title":"After step","agent":"antigravity","task":"a","access":"read","accept":"report","dependsOn":["__proto__"]}]}',
   );
   const depOnlyResult = validatePlan(protoDepOnly);
   assert.equal(depOnlyResult.ok, false);
@@ -756,7 +822,7 @@ test('validatePlan rejects "__proto__" step id and dependency cleanly while allo
   );
 
   const safeObjectKeys = JSON.parse(
-    '{"version":1,"steps":[{"id":"constructor","agent":"antigravity","task":"c","access":"read","accept":"report"},{"id":"toString","agent":"antigravity","task":"t","access":"read","accept":"report"},{"id":"done","agent":"antigravity","task":"d","access":"read","accept":"report","dependsOn":["constructor","toString"]}]}',
+    '{"version":1,"title":"Safe object keys","steps":[{"id":"constructor","title":"Constructor step","agent":"antigravity","task":"c","access":"read","accept":"report"},{"id":"toString","title":"ToString step","agent":"antigravity","task":"t","access":"read","accept":"report"},{"id":"done","title":"Done step","agent":"antigravity","task":"d","access":"read","accept":"report","dependsOn":["constructor","toString"]}]}',
   );
   const safeResult = validatePlan(safeObjectKeys);
   assert.equal(safeResult.ok, true);
@@ -798,7 +864,8 @@ test('validatePlan rejects non-portable Windows filename step ids and case-insen
   for (const id of invalidIds) {
     const result = validatePlan({
       version: 1,
-      steps: [{ id, agent: 'antigravity', task: 't', access: 'read', accept: 'report' }],
+      title: 'Validate lookalike ids',
+      steps: [{ id, title: 'Check id', agent: 'antigravity', task: 't', access: 'read', accept: 'report' }],
     });
     assert.equal(result.ok, false, `expected invalid id: ${JSON.stringify(id)}`);
     assert.equal(result.plan, null);
@@ -812,10 +879,11 @@ test('validatePlan rejects non-portable Windows filename step ids and case-insen
 
   const caseDup = validatePlan({
     version: 1,
+    title: 'Case duplicate ids',
     steps: [
-      { id: 'A', agent: 'antigravity', task: 'first', access: 'read', accept: 'report' },
-      { id: 'a', agent: 'antigravity', task: 'second', access: 'read', accept: 'report' },
-      { id: 'c', agent: 'antigravity', task: 'third', access: 'read', accept: 'report', dependsOn: ['a'] },
+      { id: 'A', title: 'First step', agent: 'antigravity', task: 'first', access: 'read', accept: 'report' },
+      { id: 'a', title: 'Second step', agent: 'antigravity', task: 'second', access: 'read', accept: 'report' },
+      { id: 'c', title: 'Third step', agent: 'antigravity', task: 'third', access: 'read', accept: 'report', dependsOn: ['a'] },
     ],
   });
   assert.equal(caseDup.ok, false);
@@ -831,15 +899,172 @@ test('validatePlan rejects non-portable Windows filename step ids and case-insen
 
   const validLookalikes = validatePlan({
     version: 1,
+    title: 'Valid lookalike ids',
     steps: [
-      { id: 'config', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
-      { id: 'console', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
-      { id: 'COM10', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
-      { id: 'nul-check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
-      { id: 'a.b', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
-      { id: 'a b', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'config', title: 'Config check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'console', title: 'Console check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'COM10', title: 'COM10 check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'nul-check', title: 'Null check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'a.b', title: 'Dot check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
+      { id: 'a b', title: 'Space check', agent: 'antigravity', task: 't', access: 'read', accept: 'report' },
     ],
   });
   assert.equal(validLookalikes.ok, true);
   assert.deepEqual(validLookalikes.diagnostics, []);
+});
+
+test('validatePlan validates and trims plan and step titles', () => {
+  const cjk60 = '中'.repeat(60);
+  const emoji60 = '😀'.repeat(60);
+
+  const trimmed = validatePlan({
+    version: 1,
+    title: '  Investigate config loading  ',
+    steps: [
+      {
+        id: 'inspect',
+        title: `  ${cjk60}  `,
+        agent: 'antigravity',
+        task: 'Read config files.',
+        access: 'read',
+        accept: 'report',
+      },
+      {
+        id: 'emoji',
+        title: emoji60,
+        agent: 'antigravity',
+        task: 'Check unicode title length.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  });
+  assert.equal(trimmed.ok, true);
+  assert.equal(trimmed.plan.title, 'Investigate config loading');
+  assert.equal(trimmed.plan.steps[0].title, cjk60);
+  assert.equal(trimmed.plan.steps[1].title, emoji60);
+
+  const missingPlanTitle = validatePlan({
+    version: 1,
+    steps: [
+      {
+        id: 'inspect',
+        title: 'Inspect config',
+        agent: 'antigravity',
+        task: 'Read config files.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  });
+  assert.equal(missingPlanTitle.ok, false);
+  assert.deepEqual(
+    missingPlanTitle.diagnostics.map((d) => [d.code, d.stepId, d.field]),
+    [['MISSING_FIELD', null, 'title']],
+  );
+
+  const missingStepTitle = validatePlan({
+    version: 1,
+    title: 'Inspect config',
+    steps: [
+      {
+        id: 'inspect',
+        agent: 'antigravity',
+        task: 'Read config files.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  });
+  assert.equal(missingStepTitle.ok, false);
+  assert.deepEqual(
+    missingStepTitle.diagnostics.map((d) => [d.code, d.stepId, d.field]),
+    [['MISSING_FIELD', 'inspect', 'title']],
+  );
+
+  const missingUnnamedStepTitle = validatePlan({
+    version: 1,
+    title: 'Inspect config',
+    steps: [
+      {
+        agent: 'antigravity',
+        task: 'Read config files.',
+        access: 'read',
+        accept: 'report',
+      },
+    ],
+  });
+  assert.equal(missingUnnamedStepTitle.ok, false);
+  assert.ok(
+    missingUnnamedStepTitle.diagnostics.some(
+      (d) => d.code === 'MISSING_FIELD' && d.stepId === null && d.field === 'steps[0].title',
+    ),
+  );
+
+  const invalidTitles = [
+    '',
+    '   ',
+    123,
+    null,
+    ['title'],
+    'a'.repeat(61),
+    '中'.repeat(61),
+    '😀'.repeat(61),
+    'first line\nsecond line',
+    'first line\rsecond line',
+    'first line\r\nsecond line',
+    'line\u2028break',
+    'line\u2029break',
+    'has\0null',
+    'has\ttab',
+    'has\x1fcontrol',
+    'has\x7fdel',
+    'has\x85nel',
+    '\nleading newline',
+    'trailing newline\n',
+  ];
+
+  for (const badTitle of invalidTitles) {
+    const rootBad = validatePlan({
+      version: 1,
+      title: badTitle,
+      steps: [
+        {
+          id: 'inspect',
+          title: 'Inspect config',
+          agent: 'antigravity',
+          task: 'Read config files.',
+          access: 'read',
+          accept: 'report',
+        },
+      ],
+    });
+    assert.equal(rootBad.ok, false, `expected invalid plan title: ${JSON.stringify(badTitle)}`);
+    assert.deepEqual(
+      rootBad.diagnostics.map((d) => [d.code, d.stepId, d.field]),
+      [['INVALID_TITLE', null, 'title']],
+      `expected INVALID_TITLE at root for ${JSON.stringify(badTitle)}`,
+    );
+
+    const stepBad = validatePlan({
+      version: 1,
+      title: 'Inspect config',
+      steps: [
+        {
+          id: 'inspect',
+          title: badTitle,
+          agent: 'antigravity',
+          task: 'Read config files.',
+          access: 'read',
+          accept: 'report',
+        },
+      ],
+    });
+    assert.equal(stepBad.ok, false, `expected invalid step title: ${JSON.stringify(badTitle)}`);
+    assert.deepEqual(
+      stepBad.diagnostics.map((d) => [d.code, d.stepId, d.field]),
+      [['INVALID_TITLE', 'inspect', 'title']],
+      `expected INVALID_TITLE at step for ${JSON.stringify(badTitle)}`,
+    );
+  }
 });

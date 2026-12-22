@@ -788,9 +788,11 @@ test('run settles definite terminal create rejection as failed so stop rejects i
     planPath,
     JSON.stringify({
       version: 1,
+      title: 'Inspect workspace',
       steps: [
         {
           id: 'scan',
+          title: 'Scan workspace',
           agent: 'antigravity',
           task: 'Inspect.',
           access: 'read',

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { formatCliCommand, statusFromSnapshot } from '../cli/args.js';
+import { statusFromSnapshot } from '../cli/args.js';
 import {
   affectedDownstream,
   availableActions,
@@ -14,7 +14,7 @@ import {
   submitControl,
 } from '../control/index.js';
 import { isValidWorkflowId } from '../store/workflow-id.js';
-import { summarizeSnapshot } from './format.js';
+import { getStepTitle, getWorkflowTitle, summarizeSnapshot } from './format.js';
 
 const DEFAULT_OUTPUT_MAX_BYTES = 4096;
 const RETRY_PROBE_INTERVAL_MS = 5000;
@@ -74,7 +74,7 @@ function charDisplayWidth(codePoint) {
   return 1;
 }
 
-function stripAnsi(text) {
+export function stripAnsi(text) {
   return String(text ?? '')
     .replace(CONTROL_STRING, '')
     .replace(CSI_PATTERN, '')
@@ -254,14 +254,17 @@ export function formatWindow(step) {
   return isNonEmptyString(step?.window) ? step.window : MISSING;
 }
 
-export function formatTabName({ workflowId, stepId, step }) {
-  if (isNonEmptyString(step?.terminal)) {
-    return step.terminal;
+export function formatTabName({ title, stepId, step, plan } = {}) {
+  if (isNonEmptyString(title)) {
+    return stripAnsi(title).replace(/\n/g, ' ').trim();
   }
-  if (isNonEmptyString(step?.dispatchId)) {
-    return `${step.dispatchId} (step ${stepId})`;
+  if (isNonEmptyString(step?.title)) {
+    return stripAnsi(step.title).replace(/\n/g, ' ').trim();
   }
-  return `orca-workflow ${workflowId}`;
+  if (isNonEmptyString(stepId)) {
+    return stripAnsi(getStepTitle(plan, stepId)).replace(/\n/g, ' ').trim();
+  }
+  return 'step';
 }
 
 export function orderSteps(plan, snapshot) {
@@ -324,7 +327,7 @@ function deriveBlockReason(stepEntry, plan, snapshot) {
   for (const depId of deps) {
     const depStatus = snapshotSteps[depId]?.status;
     if (TERMINAL_BLOCKING_STATUSES.has(depStatus)) {
-      blockers.push(`${depId} (${depStatus})`);
+      blockers.push(`${getStepTitle(plan, depId)} (${depStatus})`);
     }
   }
   if (blockers.length > 0) {
@@ -334,7 +337,9 @@ function deriveBlockReason(stepEntry, plan, snapshot) {
     return 'paused';
   }
   if (Array.isArray(plan?.steps) && stepEntry?.status === 'pending' && deps.length > 0) {
-    const waiting = deps.filter((depId) => snapshotSteps[depId]?.status !== 'accepted');
+    const waiting = deps
+      .filter((depId) => snapshotSteps[depId]?.status !== 'accepted')
+      .map((depId) => getStepTitle(plan, depId));
     if (waiting.length > 0) {
       return `waiting on ${waiting.join(', ')}`;
     }
@@ -358,6 +363,27 @@ function readSnapshotStamp(store, workflowId) {
   }
 }
 
+function formatLocalTimestamp(value) {
+  if (!isNonEmptyString(value)) {
+    return '';
+  }
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) {
+    return '';
+  }
+  const date = new Date(parsed);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatListTitle(plan, createdAt) {
+  if (isNonEmptyString(plan?.title)) {
+    return stripAnsi(plan.title).replace(/\n/g, ' ').trim();
+  }
+  const localTime = formatLocalTimestamp(createdAt);
+  return localTime ? `Untitled ${localTime}` : 'Untitled';
+}
+
 function listRowsEqual(left, right) {
   if (left.length !== right.length) {
     return false;
@@ -368,7 +394,7 @@ function listRowsEqual(left, right) {
     if (
       a !== b &&
       (a.workflowId !== b.workflowId ||
-        a.name !== b.name ||
+        a.title !== b.title ||
         a.createdAt !== b.createdAt ||
         a.status !== b.status ||
         a.accepted !== b.accepted ||
@@ -428,7 +454,7 @@ export function loadListRows(store, sessionId = null, cache = null) {
       return cached.row;
     }
     const plan = cached ? null : safeRead(() => store.readPlan(workflowId), null);
-    const name = cached ? cached.name : (isNonEmptyString(plan?.name) ? plan.name : workflowId);
+    const title = cached ? cached.title : formatListTitle(plan, createdAt);
     const planStepsCount = cached
       ? cached.planStepsCount
       : (Array.isArray(plan?.steps) ? plan.steps.length : 0);
@@ -441,7 +467,7 @@ export function loadListRows(store, sessionId = null, cache = null) {
     const status = statusFromSnapshot(snapshot);
     const row = {
       workflowId,
-      name,
+      title,
       createdAt,
       status,
       accepted: summary.accepted,
@@ -453,7 +479,7 @@ export function loadListRows(store, sessionId = null, cache = null) {
       cache.set(workflowId, {
         sessionId,
         createdAt,
-        name,
+        title,
         planStepsCount,
         fromThisSession,
         stamp,
@@ -532,13 +558,16 @@ function getShownAttempt(state, stepEntry) {
   return typeof attempt === 'number' && Number.isInteger(attempt) && attempt >= 0 ? attempt : 0;
 }
 
-export function formatControlStatus(pendingControl) {
+export function formatControlStatus(pendingControl, plan = null) {
   if (!pendingControl) {
     return null;
   }
-  const target = pendingControl.stepId ? `${pendingControl.action} ${pendingControl.stepId}` : pendingControl.action;
+  const label = pendingControl.stepId
+    ? (isNonEmptyString(pendingControl.stepTitle) ? pendingControl.stepTitle : getStepTitle(plan, pendingControl.stepId))
+    : null;
+  const target = label ? `${pendingControl.action} ${label}` : pendingControl.action;
   if (pendingControl.state === 'sent') {
-    return `${target}: request sent (${pendingControl.requestId})`;
+    return `${target}: request sent`;
   }
   if (pendingControl.state === 'applied') {
     return `${target}: applied`;
@@ -980,9 +1009,10 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
           outputText: null,
           outputError: null,
           outputTabName: formatTabName({
-            workflowId: state.workflowId,
+            title: getStepTitle(state.plan, stepEntry.id),
             stepId: stepEntry.id,
             step: stepEntry.snapshot,
+            plan: state.plan,
           }),
           scrollOffset: 0,
         },
@@ -1152,6 +1182,7 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
       };
     }
     if (key === 'char:e' && stepActions.includes('reject')) {
+      const stepTitle = getStepTitle(state.plan, stepEntry.id);
       return {
         state: {
           ...state,
@@ -1162,7 +1193,7 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
             stepId: stepEntry.id,
             expectedAttempt: shownAttempt,
             expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
-            prompt: `Reject reason for ${stepEntry.id}: `,
+            prompt: `Reject reason for ${stepTitle}: `,
             value: '',
             error: null,
           },
@@ -1171,6 +1202,7 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
       };
     }
     if (key === 'char:q' && stepActions.includes('reply')) {
+      const stepTitle = getStepTitle(state.plan, stepEntry.id);
       const shownMessageId = isNonEmptyString(state.details?.snapshot?.question?.messageId)
         ? state.details.snapshot.question.messageId
         : isNonEmptyString(stepEntry.snapshot?.question?.messageId)
@@ -1187,7 +1219,7 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
             expectedAttempt: shownAttempt,
             expectedDispatchId: stepEntry.snapshot?.dispatchId ?? null,
             messageId: shownMessageId,
-            prompt: `Reply to ${stepEntry.id}: `,
+            prompt: `Reply to ${stepTitle}: `,
             value: '',
             error: null,
           },
@@ -1228,9 +1260,10 @@ export function handleScreenKey(state, key, { maxScrollOffset = null } = {}) {
           outputText: null,
           outputError: null,
           outputTabName: formatTabName({
-            workflowId: state.workflowId,
+            title: getStepTitle(state.plan, stepEntry.id),
             stepId: stepEntry.id,
             step: stepEntry.snapshot,
+            plan: state.plan,
           }),
           scrollOffset: 0,
         },
@@ -1264,7 +1297,7 @@ function buildListBody(state) {
     const cursor = i === state.listIndex ? '> ' : '  ';
     const marker = row.fromThisSession ? '[*]' : '[ ]';
     lines.push(
-      `${cursor}${marker} ${row.name} | ${row.status} | ${row.accepted}/${row.total} | pending:${row.pendingHuman}`,
+      `${cursor}${marker} ${row.title} | ${row.status} | ${row.accepted}/${row.total} | pending:${row.pendingHuman}`,
     );
   }
   return lines;
@@ -1275,9 +1308,15 @@ function buildWorkflowBody(state) {
   const summary = summarizeSnapshot(state.snapshot);
   const startedAt = formatTimestamp(state.snapshot?.startedAt);
   const pausedLabel = state.snapshot?.paused === true ? ' | paused' : '';
-  const lines = [
-    `Status: ${status}${pausedLabel} | Progress: ${summary.accepted}/${Math.max(summary.total, state.steps.length)} | Pending human: ${summary.pendingHuman} | Started: ${startedAt}`,
+  const headerParts = [
+    `Status: ${status}${pausedLabel}`,
+    `Progress: ${summary.accepted}/${Math.max(summary.total, state.steps.length)}`,
+    `Pending human: ${summary.pendingHuman}`,
   ];
+  if (startedAt !== MISSING) {
+    headerParts.push(`Started: ${startedAt}`);
+  }
+  const lines = [headerParts.join(' | ')];
   if (state.steps.length === 0) {
     lines.push('No steps found.');
     return lines;
@@ -1286,16 +1325,28 @@ function buildWorkflowBody(state) {
     const entry = state.steps[i];
     const cursor = i === state.stepIndex ? '> ' : '  ';
     const snap = entry.snapshot;
-    const attempt = formatAttempt(snap);
+    const parts = [getStepTitle(state.plan, entry.id), entry.status];
     const elapsed = formatElapsed(snap?.startedAt, snap?.endedAt, state.nowMs);
-    const activity = formatTimestamp(snap?.lastActivityAt);
-    const stalled = formatStalled(snap);
+    if (elapsed !== MISSING) {
+      parts.push(`elapsed:${elapsed}`);
+    }
+    if (typeof snap?.attempt === 'number' && Number.isInteger(snap.attempt) && snap.attempt > 1) {
+      parts.push(`att:${snap.attempt}`);
+    }
+    if (snap?.stalled === true) {
+      parts.push('STALLED');
+    }
     const reason = deriveBlockReason(entry, state.plan, state.snapshot);
-    const questionTag = snap?.question && isNonEmptyString(snap.question.text) ? ' | [QUESTION]' : '';
-    const waitTag = isPlainObject(snap?.agentWait) ? ` | [${formatAgentWait(snap)}]` : '';
-    lines.push(
-      `${cursor}${entry.id} | ${entry.status} | agent:${entry.agent} | att:${attempt} | elapsed:${elapsed} | act:${activity} | stalled:${stalled} | block:${reason}${questionTag}${waitTag}`,
-    );
+    if (reason !== MISSING) {
+      parts.push(reason);
+    }
+    if (snap?.question && isNonEmptyString(snap.question.text)) {
+      parts.push('[QUESTION]');
+    }
+    if (isPlainObject(snap?.agentWait)) {
+      parts.push(`[${formatAgentWait(snap)}]`);
+    }
+    lines.push(`${cursor}${parts.join(' | ')}`);
   }
   return lines;
 }
@@ -1309,41 +1360,112 @@ function buildDetailsBody(state) {
   const snap = desc?.snapshot ?? stepEntry.snapshot ?? {};
   const result = desc?.result ?? null;
   const taskText = desc?.task ?? stepEntry.def?.task;
+  const stepTitle = getStepTitle(state.plan, stepEntry.id);
   const lines = [
-    `Step: ${stepEntry.id} | Status: ${isNonEmptyString(snap?.status) ? snap.status : stepEntry.status}`,
-    `Task: ${isNonEmptyString(taskText) ? taskText : MISSING}`,
-    `Agent: ${desc?.agent ?? stepEntry.agent} | Access: ${desc?.access ?? stepEntry.def?.access ?? MISSING} | Accept: ${desc?.accept ?? stepEntry.def?.accept ?? MISSING}`,
-    `Attempt: ${formatAttempt(snap)} | Dispatch: ${snap?.dispatchId ?? MISSING} | TaskId: ${snap?.taskId ?? MISSING} | Window: ${formatWindow(snap)}`,
-    `Agent wait: ${formatAgentWait(snap)}`,
-    `Started: ${formatTimestamp(snap?.startedAt)} | Ended: ${formatTimestamp(snap?.endedAt)} | Last activity: ${formatTimestamp(snap?.lastActivityAt)} | Stalled: ${formatStalled(snap)}`,
-    `Spec file: ${desc?.specFile ?? snap?.specFile ?? MISSING}`,
-    `Depends on: ${Array.isArray(desc?.dependsOn) && desc.dependsOn.length > 0 ? desc.dependsOn.join(', ') : MISSING}`,
-    `Paths: ${Array.isArray(desc?.paths) && desc.paths.length > 0 ? desc.paths.join(', ') : MISSING}`,
+    `Step: ${stepTitle} | Status: ${isNonEmptyString(snap?.status) ? snap.status : stepEntry.status}`,
   ];
+  if (isNonEmptyString(taskText)) {
+    lines.push(`Task: ${taskText}`);
+  }
+
+  const metaParts = [];
+  const agent = desc?.agent ?? stepEntry.agent;
+  if (isNonEmptyString(agent) && agent !== MISSING) {
+    metaParts.push(`Agent: ${agent}`);
+  }
+  const access = desc?.access ?? stepEntry.def?.access;
+  if (isNonEmptyString(access)) {
+    metaParts.push(`Access: ${access}`);
+  }
+  const accept = desc?.accept ?? stepEntry.def?.accept;
+  if (isNonEmptyString(accept)) {
+    metaParts.push(`Accept: ${accept}`);
+  }
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(' | '));
+  }
+
+  const runtimeParts = [];
+  const attempt = formatAttempt(snap);
+  if (attempt !== MISSING) {
+    runtimeParts.push(`Attempt: ${attempt}`);
+  }
+  const win = formatWindow(snap);
+  if (win !== MISSING) {
+    runtimeParts.push(`Window: ${win}`);
+  }
+  if (runtimeParts.length > 0) {
+    lines.push(runtimeParts.join(' | '));
+  }
+
+  if (isPlainObject(snap?.agentWait)) {
+    lines.push(`Agent wait: ${formatAgentWait(snap)}`);
+  }
+
+  const timeParts = [];
+  const started = formatTimestamp(snap?.startedAt);
+  if (started !== MISSING) {
+    timeParts.push(`Started: ${started}`);
+  }
+  const ended = formatTimestamp(snap?.endedAt);
+  if (ended !== MISSING) {
+    timeParts.push(`Ended: ${ended}`);
+  }
+  const lastActivity = formatTimestamp(snap?.lastActivityAt);
+  if (lastActivity !== MISSING) {
+    timeParts.push(`Last activity: ${lastActivity}`);
+  }
+  const stalled = formatStalled(snap);
+  if (stalled !== MISSING) {
+    timeParts.push(`Stalled: ${stalled}`);
+  }
+  if (timeParts.length > 0) {
+    lines.push(timeParts.join(' | '));
+  }
+
+  const dependsOn = Array.isArray(desc?.dependsOn) ? desc.dependsOn : [];
+  if (dependsOn.length > 0) {
+    lines.push(`Depends on: ${dependsOn.map((depId) => getStepTitle(state.plan, depId)).join(', ')}`);
+  }
+
+  const paths = Array.isArray(desc?.paths) ? desc.paths : [];
+  if (paths.length > 0) {
+    lines.push(`Paths: ${paths.join(', ')}`);
+  }
 
   const reason = deriveBlockReason(stepEntry, state.plan, state.snapshot);
-  lines.push(`Reason: ${reason}`);
+  if (reason !== MISSING) {
+    lines.push(`Reason: ${reason}`);
+  }
 
   if (snap?.question && isNonEmptyString(snap.question.text)) {
-    lines.push(`Question (${snap.question.messageId ?? MISSING}): ${snap.question.text}`);
-  } else {
-    lines.push(`Question: ${MISSING}`);
+    lines.push(`Question: ${snap.question.text}`);
   }
 
   const attempts = Array.isArray(snap?.attempts) ? snap.attempts : [];
   if (attempts.length > 0) {
     lines.push('Previous attempts:');
     for (const prev of attempts) {
-      lines.push(
-        `  #${prev?.attempt ?? MISSING} | ${prev?.status ?? MISSING} | ${prev?.dispatchId ?? MISSING} | ${prev?.reason ?? MISSING}`,
-      );
+      const parts = [];
+      if (typeof prev?.attempt === 'number' && Number.isInteger(prev.attempt) && prev.attempt >= 0) {
+        parts.push(`#${prev.attempt}`);
+      }
+      if (isNonEmptyString(prev?.status)) {
+        parts.push(prev.status);
+      }
+      if (isNonEmptyString(prev?.reason)) {
+        parts.push(prev.reason);
+      }
+      if (parts.length > 0) {
+        lines.push(`  ${parts.join(' | ')}`);
+      }
     }
-  } else {
-    lines.push(`Previous attempts: ${MISSING}`);
   }
 
   const summaryText = snap?.summary ?? result?.summary;
-  lines.push(`Summary: ${isNonEmptyString(summaryText) ? summaryText : MISSING}`);
+  if (isNonEmptyString(summaryText)) {
+    lines.push(`Summary: ${summaryText}`);
+  }
 
   const evidence = Array.isArray(snap?.evidence) && snap.evidence.length > 0
     ? snap.evidence
@@ -1355,8 +1477,6 @@ function buildDetailsBody(state) {
     for (const item of evidence) {
       lines.push(`  - ${typeof item === 'string' ? item : JSON.stringify(item)}`);
     }
-  } else {
-    lines.push(`Evidence: ${MISSING}`);
   }
 
   const checks = Array.isArray(snap?.checks) && snap.checks.length > 0
@@ -1367,12 +1487,11 @@ function buildDetailsBody(state) {
   if (checks.length > 0) {
     lines.push('Checks:');
     for (const check of checks) {
-      lines.push(
-        `  - ${check?.name ?? MISSING}: ${check?.status ?? MISSING} (${check?.evidence ?? MISSING})`,
-      );
+      const name = isNonEmptyString(check?.name) ? check.name : 'check';
+      const status = isNonEmptyString(check?.status) ? check.status : 'unknown';
+      const evidenceText = isNonEmptyString(check?.evidence) ? ` (${check.evidence})` : '';
+      lines.push(`  - ${name}: ${status}${evidenceText}`);
     }
-  } else {
-    lines.push(`Checks: ${MISSING}`);
   }
 
   const attachments = Array.isArray(snap?.attachments) && snap.attachments.length > 0
@@ -1385,25 +1504,41 @@ function buildDetailsBody(state) {
     for (const att of attachments) {
       lines.push(`  - ${typeof att === 'string' ? att : JSON.stringify(att)}`);
     }
-  } else {
-    lines.push(`Attachments: ${MISSING}`);
   }
 
-  lines.push('Timeline:');
   if (Array.isArray(state.events) && state.events.length > 0) {
+    lines.push('Timeline:');
     for (const evt of state.events) {
-      lines.push(
-        `  #${evt.seq ?? MISSING} ${formatTimestamp(evt.time)} ${evt.type ?? MISSING} att:${evt.attempt ?? MISSING}`,
-      );
+      const parts = [];
+      if (evt?.seq !== undefined && evt?.seq !== null) {
+        parts.push(`#${evt.seq}`);
+      }
+      const ts = formatTimestamp(evt?.time);
+      if (ts !== MISSING) {
+        parts.push(ts);
+      }
+      if (isNonEmptyString(evt?.type)) {
+        parts.push(evt.type);
+      }
+      if (typeof evt?.attempt === 'number' && Number.isInteger(evt.attempt) && evt.attempt >= 0) {
+        parts.push(`att:${evt.attempt}`);
+      }
+      if (parts.length > 0) {
+        lines.push(`  ${parts.join(' ')}`);
+      }
     }
-  } else {
-    lines.push(`  ${MISSING}`);
   }
   return lines;
 }
 
 function buildOutputBody(state) {
-  const lines = [`Recent output (${state.outputTabName ?? MISSING}):`];
+  const stepEntry = getSelectedStepEntry(state);
+  const label = isNonEmptyString(state.outputTabName)
+    ? state.outputTabName
+    : stepEntry
+      ? getStepTitle(state.plan, stepEntry.id)
+      : 'step';
+  const lines = [`Recent output (${label}):`];
   if (state.outputError) {
     lines.push(state.outputError);
     return lines;
@@ -1436,41 +1571,53 @@ function buildConfirmBody(state) {
     return [];
   }
   if (confirm.kind === 'retry') {
-    return [
-      `Retry step: ${confirm.stepId} (attempt ${confirm.expectedAttempt})`,
-      `Old failure: ${confirm.oldFailure}`,
-      `Affected downstream: ${confirm.downstream.length > 0 ? confirm.downstream.join(', ') : MISSING}`,
-      `Write paths: ${confirm.writePaths.length > 0 ? confirm.writePaths.join(', ') : MISSING}`,
-      'Confirm retry? Press y to submit retry, n or Esc to cancel.',
-    ];
+    const stepTitle = getStepTitle(state.plan, confirm.stepId);
+    const lines = [`Retry step: ${stepTitle} (attempt ${confirm.expectedAttempt})`];
+    if (isNonEmptyString(confirm.oldFailure) && confirm.oldFailure !== MISSING) {
+      lines.push(`Old failure: ${confirm.oldFailure}`);
+    }
+    if (confirm.downstream.length > 0) {
+      lines.push(`Affected downstream: ${confirm.downstream.map((id) => getStepTitle(state.plan, id)).join(', ')}`);
+    }
+    if (confirm.writePaths.length > 0) {
+      lines.push(`Write paths: ${confirm.writePaths.join(', ')}`);
+    }
+    lines.push('Confirm retry? Press y to submit retry, n or Esc to cancel.');
+    return lines;
   }
   if (confirm.kind === 'skip') {
-    return [
-      `Skip step: ${confirm.stepId} (status: ${confirm.stepStatus}, attempt ${confirm.expectedAttempt})`,
-      `Affected downstream: ${confirm.downstream.length > 0 ? confirm.downstream.join(', ') : MISSING}`,
-      'Confirm skip? Press y to submit skip, n or Esc to cancel.',
-    ];
+    const stepTitle = getStepTitle(state.plan, confirm.stepId);
+    const lines = [`Skip step: ${stepTitle} (status: ${confirm.stepStatus}, attempt ${confirm.expectedAttempt})`];
+    if (confirm.downstream.length > 0) {
+      lines.push(`Affected downstream: ${confirm.downstream.map((id) => getStepTitle(state.plan, id)).join(', ')}`);
+    }
+    lines.push('Confirm skip? Press y to submit skip, n or Esc to cancel.');
+    return lines;
   }
   if (confirm.kind === 'stop-1') {
+    const wfTitle = getWorkflowTitle(state.plan);
+    const activeTitles = confirm.activeIds.map((id) => getStepTitle(state.plan, id));
     return [
-      `Stop workflow: ${confirm.workflowId} (step 1 of 2)`,
-      `Scope: ${confirm.activeIds.length} active step(s) [${confirm.activeIds.length > 0 ? confirm.activeIds.join(', ') : 'none'}] of ${confirm.allCount} total.`,
+      `Stop workflow: ${wfTitle} (step 1 of 2)`,
+      `Scope: ${activeTitles.length} active step(s) [${activeTitles.length > 0 ? activeTitles.join(', ') : 'none'}] of ${confirm.allCount} total.`,
       'Press y to continue to final confirmation, n or Esc to cancel.',
     ];
   }
   if (confirm.kind === 'stop-2') {
-    const scopeText =
-      confirm.activeIds.length > 0 ? confirm.activeIds.join(', ') : `workflow ${confirm.workflowId}`;
+    const wfTitle = getWorkflowTitle(state.plan);
+    const activeTitles = confirm.activeIds.map((id) => getStepTitle(state.plan, id));
+    const scopeText = activeTitles.length > 0 ? activeTitles.join(', ') : wfTitle;
     return [
-      `FINAL CONFIRMATION - STOP ${confirm.workflowId} (step 2 of 2)`,
-      `This will request stopping scope: ${confirm.workflowId} (${scopeText}).`,
+      `FINAL CONFIRMATION - STOP ${wfTitle} (step 2 of 2)`,
+      `This will request stopping scope: ${scopeText}.`,
       'Press y to STOP now, n or Esc to cancel.',
     ];
   }
   if (confirm.kind === 'resume-takeover') {
+    const wfTitle = getWorkflowTitle(state.plan);
     return [
-      `Resume workflow via takeover: ${confirm.workflowId}`,
-      `Previous status: ${confirm.status ?? MISSING}${confirm.wasPaused ? ' (paused)' : ''}`,
+      `Resume workflow via takeover: ${wfTitle}`,
+      `Previous status: ${confirm.status ?? 'unknown'}${confirm.wasPaused ? ' (paused)' : ''}`,
       'The previous coordinator is stopped; confirming will start a takeover coordinator.',
       'Press y to start takeover, n or Esc to cancel.',
     ];
@@ -1549,37 +1696,42 @@ function layoutScreen(state, { width = 80, height = 24 } = {}) {
 
   let title = 'orca-workflow';
   let bodyLines = [];
+  const workflowTitle = getWorkflowTitle(state.plan);
   if (state.view === 'list') {
     title = 'orca-workflow - Local workflows';
     bodyLines = buildListBody(state);
   } else if (state.view === 'workflow') {
-    title = `orca-workflow - ${state.workflowId ?? MISSING}`;
+    title = `orca-workflow - ${workflowTitle}`;
     bodyLines = buildWorkflowBody(state);
   } else if (state.view === 'details') {
     const stepEntry = getSelectedStepEntry(state);
-    title = `orca-workflow - ${state.workflowId ?? MISSING} / ${stepEntry?.id ?? MISSING}`;
+    const stepTitle = stepEntry ? getStepTitle(state.plan, stepEntry.id) : 'step';
+    title = `orca-workflow - ${workflowTitle} / ${stepTitle}`;
     bodyLines = buildDetailsBody(state);
   } else if (state.view === 'output') {
     const stepEntry = getSelectedStepEntry(state);
-    title = `orca-workflow - Output ${stepEntry?.id ?? MISSING}`;
+    const stepTitle = stepEntry ? getStepTitle(state.plan, stepEntry.id) : 'step';
+    title = `orca-workflow - Output ${stepTitle}`;
     bodyLines = buildOutputBody(state);
   } else if (state.view === 'focus') {
     const stepEntry = getSelectedStepEntry(state);
-    title = `orca-workflow - Focus ${stepEntry?.id ?? MISSING}`;
+    const stepTitle = stepEntry ? getStepTitle(state.plan, stepEntry.id) : 'step';
+    title = `orca-workflow - Focus ${stepTitle}`;
     bodyLines = buildFocusBody(state);
   } else if (state.view === 'confirm') {
     title = `orca-workflow - Confirm ${state.confirm?.kind ?? ''}`;
     bodyLines = buildConfirmBody(state);
   } else if (state.view === 'input') {
     const stepEntry = getSelectedStepEntry(state);
-    title = `orca-workflow - ${state.input?.action ?? 'input'} ${stepEntry?.id ?? MISSING}`;
+    const stepTitle = stepEntry ? getStepTitle(state.plan, stepEntry.id) : 'step';
+    title = `orca-workflow - ${state.input?.action ?? 'input'} ${stepTitle}`;
     bodyLines = buildDetailsBody(state);
   }
 
   const headerLines = [truncateLine(title, safeWidth), truncateLine('-'.repeat(Math.min(safeWidth, 80)), safeWidth)];
 
   const footerLines = [];
-  const controlLine = formatControlStatus(state.pendingControl);
+  const controlLine = formatControlStatus(state.pendingControl, state.plan);
   if (controlLine) {
     footerLines.push(truncateLine(controlLine, safeWidth));
   }
@@ -1683,24 +1835,22 @@ export function parseTerminalKey(data, keybindings = null) {
   return null;
 }
 
-function formatSavedResultLines({ latestResult: result, workflowId, snapshot }) {
+function formatSavedResultLines({ latestResult: result, plan, snapshot }) {
   const lines = [];
   if (!result || !Object.entries(result.steps ?? {}).every(([id, entry]) =>
     resultMatchesCurrentAttempt(entry, snapshot?.steps?.[id]))) {
-    lines.push(`Saved result: ${MISSING}`);
-    lines.push(`Query: ${formatCliCommand(`result ${workflowId} --json`)}`);
+    lines.push('No saved result yet for the current attempt.');
     return lines;
   }
   lines.push(`Saved result v${result.version ?? 1}: ${result.status ?? 'unknown'}`);
   if (isPlainObject(result.steps)) {
     for (const [id, entry] of Object.entries(result.steps)) {
-      lines.push(`  ${id}: ${entry?.verdict ?? entry?.status ?? 'unknown'}`);
+      lines.push(`  ${getStepTitle(plan, id)}: ${entry?.verdict ?? entry?.status ?? 'unknown'}`);
       if (isNonEmptyString(entry?.summary)) {
-        lines.push(`    summary: ${entry.summary}`);
+        lines.push(`    summary: ${stripAnsi(entry.summary)}`);
       }
     }
   }
-  lines.push(`Full result: ${formatCliCommand(`result ${workflowId} --json`)}`);
   return lines;
 }
 
@@ -2014,20 +2164,18 @@ export function createWorkflowScreenController({
     if (effect.type === 'workerRead') {
       const step = effect.stepEntry?.snapshot ?? null;
       const tabName = formatTabName({
-        workflowId: effect.workflowId,
-        stepId: effect.stepEntry?.id ?? MISSING,
+        title: effect.stepEntry ? getStepTitle(state.plan, effect.stepEntry.id) : undefined,
+        stepId: effect.stepEntry?.id,
         step,
+        plan: state.plan,
       });
       const dispatchId = step?.dispatchId;
-      const cliFallback = isNonEmptyString(dispatchId)
-        ? `CLI: orca orchestration worker-read --dispatch ${dispatchId} --json | ${formatCliCommand(`inspect ${effect.workflowId} ${effect.stepEntry.id} --json`)}`
-        : `CLI: ${formatCliCommand(`inspect ${effect.workflowId} ${effect.stepEntry.id} --json`)}`;
       const orca = getOrca();
       if (!isNonEmptyString(dispatchId)) {
         state = {
           ...state,
           outputTabName: tabName,
-          outputError: `No dispatchId yet for tab ${tabName}.\n${cliFallback}`,
+          outputError: `No live output yet for tab ${tabName}. Try again once the step starts.`,
           outputText: null,
         };
         emit();
@@ -2037,7 +2185,7 @@ export function createWorkflowScreenController({
         state = {
           ...state,
           outputTabName: tabName,
-          outputError: `workerRead is unavailable. Tab: ${tabName}\n${cliFallback}`,
+          outputError: `Live output is unavailable right now for tab ${tabName}. Press o to focus the worker tab, or Esc to go back.`,
           outputText: null,
         };
         emit();
@@ -2058,7 +2206,7 @@ export function createWorkflowScreenController({
         state = {
           ...state,
           outputTabName: tabName,
-          outputError: `Failed to read output (${message}). Tab: ${tabName}\n${cliFallback}`,
+          outputError: `Could not read output (${message}) for tab ${tabName}. Press r to retry, or o to focus the worker tab.`,
           outputText: null,
         };
       }
@@ -2067,9 +2215,14 @@ export function createWorkflowScreenController({
     }
     if (effect.type === 'terminalSwitch') {
       const step = effect.stepEntry?.snapshot ?? null;
-      const stepId = effect.stepEntry?.id ?? MISSING;
+      const stepId = effect.stepEntry?.id;
       const terminal = step?.terminal;
-      const tabName = formatTabName({ workflowId: effect.workflowId, stepId, step });
+      const tabName = formatTabName({
+        title: stepId ? getStepTitle(state.plan, stepId) : undefined,
+        stepId,
+        step,
+        plan: state.plan,
+      });
       if (step?.window === 'recycled') {
         state = {
           ...state,
@@ -2085,14 +2238,11 @@ export function createWorkflowScreenController({
         emit();
         return;
       }
-      const cliFallback = isNonEmptyString(terminal)
-        ? `CLI: orca terminal switch --terminal ${terminal}`
-        : `CLI: ${formatCliCommand(`inspect ${effect.workflowId} ${stepId} --json`)}`;
       const orca = getOrca();
       if (!isNonEmptyString(terminal) || !orca || typeof orca.terminalSwitch !== 'function') {
         const reason = !isNonEmptyString(terminal)
-          ? 'Terminal handle is not available for this step.'
-          : 'terminalSwitch is unavailable in this Orca client.';
+          ? 'The worker tab is not available for this step.'
+          : 'Switching to the worker tab is unavailable right now.';
         state = {
           ...state,
           focusInfo: {
@@ -2101,8 +2251,7 @@ export function createWorkflowScreenController({
             lines: [
               reason,
               `Tab: ${tabName}`,
-              `Alternatives: press c for recent output, or check saved result below.`,
-              cliFallback,
+              'Press c for recent output, or check the saved result below.',
               ...formatSavedResultLines(state),
             ],
           },
@@ -2132,8 +2281,7 @@ export function createWorkflowScreenController({
             lines: [
               `Could not focus tab (${message}).`,
               `Tab: ${tabName}`,
-              `Alternatives: press c for recent output, or check saved result below.`,
-              cliFallback,
+              'Press c for recent output, or check the saved result below.',
               ...formatSavedResultLines(state),
             ],
           },
@@ -2217,7 +2365,7 @@ export async function openWorkflowScreen({
 }) {
   if (ctx?.mode !== 'tui' || typeof ctx?.ui?.custom !== 'function') {
     ctx?.ui?.notify?.(
-      `/orca-workflow requires interactive TUI mode; use: ${formatCliCommand('list --json')}`,
+      '/orca-workflow requires interactive TUI mode. Reopen Pi in an interactive terminal to manage workflows.',
       'warning',
     );
     return;

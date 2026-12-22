@@ -555,3 +555,265 @@ test('runGate returns exit code without killing a background process that inheri
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('runGate aborts and kills a real child process tree when options.signal aborts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gate-abort-kill-'));
+  const pidFile = path.join(dir, 'grandchild.pid');
+  const parentPidFile = path.join(dir, 'parent.pid');
+  const grandchildFile = path.join(dir, 'grandchild.mjs');
+  const parentFile = path.join(dir, 'parent.mjs');
+  const controller = new AbortController();
+  let childPid = null;
+  let parentPid = null;
+  try {
+    fs.writeFileSync(
+      grandchildFile,
+      [
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        'setTimeout(() => {}, 30000);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      parentFile,
+      [
+        "import { spawn } from 'node:child_process';",
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(parentPidFile)}, String(process.pid));`,
+        `spawn(process.execPath, [${JSON.stringify(grandchildFile)}], { stdio: 'ignore' });`,
+        'setTimeout(() => {}, 30000);',
+      ].join('\n'),
+    );
+    const resultPromise = runGate(
+      { command: `"${process.execPath}" "${parentFile}"`, timeoutMs: 30000 },
+      dir,
+      { signal: controller.signal },
+    );
+
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(fs.existsSync(pidFile), true, 'grandchild pid file should appear before abort');
+    childPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    parentPid = Number(fs.readFileSync(parentPidFile, 'utf8').trim());
+    assert.ok(Number.isSafeInteger(childPid) && childPid > 0);
+    assert.ok(Number.isSafeInteger(parentPid) && parentPid > 0);
+
+    controller.abort();
+    const result = await resultPromise;
+    assert.equal(result.passed, false);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.aborted, true);
+    assert.equal(result.timedOut, undefined);
+    assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
+    assert.equal(result.error?.code, 'ABORT_ERR');
+    assert.throws(() => process.kill(childPid, 0));
+    assert.throws(() => process.kill(parentPid, 0));
+    childPid = null;
+    parentPid = null;
+  } finally {
+    for (const pid of [childPid, parentPid]) {
+      if (pid) {
+        try {
+          process.kill(pid);
+        } catch {}
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('runGate does not spawn when options.signal is already aborted', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  let spawnCalls = 0;
+
+  const result = await runGate(
+    { command: 'never-run', timeoutMs: 5000 },
+    process.cwd(),
+    {
+      signal: controller.signal,
+      spawn() {
+        spawnCalls += 1;
+        return createFakeChild();
+      },
+    },
+  );
+
+  assert.equal(spawnCalls, 0);
+  assert.equal(result.passed, false);
+  assert.equal(result.exitCode, null);
+  assert.equal(result.aborted, true);
+  assert.equal(result.timedOut, undefined);
+  assert.equal(result.error?.code, 'ABORT_ERR');
+});
+
+test('runGate preserves real exit result when options.signal aborts after exit', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const exitCode of [0, 3]) {
+    const child = createFakeChild(8200 + exitCode);
+    const controller = new AbortController();
+    let taskkillCalls = 0;
+
+    const resultPromise = runGate(
+      { command: 'fast-cmd', timeoutMs: 5000 },
+      process.cwd(),
+      {
+        platform: 'win32',
+        signal: controller.signal,
+        spawn(cmd) {
+          if (cmd === 'taskkill') {
+            taskkillCalls += 1;
+            const killer = new EventEmitter();
+            queueMicrotask(() => killer.emit('close', 0, null));
+            return killer;
+          }
+          return child;
+        },
+      },
+    );
+
+    child.stdout.emit('data', Buffer.from('real-output'));
+    child.emit('exit', exitCode);
+    controller.abort();
+    t.mock.timers.tick(500);
+
+    const result = await resultPromise;
+    assert.equal(result.passed, exitCode === 0);
+    assert.equal(result.exitCode, exitCode);
+    assert.equal(result.stdout, 'real-output');
+    assert.equal(result.aborted, undefined);
+    assert.equal(result.timedOut, undefined);
+    assert.equal(result.error, undefined);
+    assert.equal(taskkillCalls, 0);
+    assert.equal(child.killCalls, 0);
+  }
+});
+
+test('runGate reports unconfirmed termination when abort cannot prove tree exit', async () => {
+  const winChild = createFakeChild(9001);
+  const winController = new AbortController();
+  const winKiller = new EventEmitter();
+  winKiller.kill = () => true;
+  winKiller.unref = () => {};
+  const winPromise = runGate(
+    { command: 'stuck-win', timeoutMs: 5000 },
+    process.cwd(),
+    {
+      platform: 'win32',
+      signal: winController.signal,
+      killTimeoutMs: 500,
+      spawn(cmd) {
+        if (cmd === 'taskkill') {
+          setTimeout(() => winKiller.emit('close', 128, null), 10);
+          return winKiller;
+        }
+        return winChild;
+      },
+    },
+  );
+  winController.abort();
+  const winResult = await winPromise;
+  assert.equal(winResult.passed, false);
+  assert.equal(winResult.exitCode, null);
+  assert.equal(winResult.aborted, true);
+  assert.equal(winResult.timedOut, undefined);
+  assert.equal(winResult.terminationUnconfirmed, true);
+  assert.equal(winChild.killCalls, 1);
+
+  const unixChild = createFakeChild(9002);
+  const unixController = new AbortController();
+  const unixPromise = runGate(
+    { command: 'stuck-unix', timeoutMs: 5000 },
+    process.cwd(),
+    {
+      platform: 'linux',
+      signal: unixController.signal,
+      killTimeoutMs: 20,
+      spawn: () => unixChild,
+      processKill(pid, signal) {
+        assert.equal(pid, -unixChild.pid);
+        if (signal === 0) {
+          throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+        }
+      },
+    },
+  );
+  unixController.abort();
+  const unixResult = await unixPromise;
+  assert.equal(unixResult.passed, false);
+  assert.equal(unixResult.exitCode, null);
+  assert.equal(unixResult.aborted, true);
+  assert.equal(unixResult.timedOut, undefined);
+  assert.equal(unixResult.terminationUnconfirmed, true);
+});
+
+test('runGate cleans up timers and abort listener on every exit path', async () => {
+  const makeTrackedSignal = () => {
+    const listeners = new Set();
+    let added = 0;
+    let removed = 0;
+    return {
+      aborted: false,
+      addEventListener(type, listener) {
+        if (type === 'abort') {
+          added += 1;
+          listeners.add(listener);
+        }
+      },
+      removeEventListener(type, listener) {
+        if (type === 'abort') {
+          removed += 1;
+          listeners.delete(listener);
+        }
+      },
+      fire() {
+        this.aborted = true;
+        for (const listener of [...listeners]) {
+          listener();
+        }
+      },
+      stats() {
+        return { added, removed, remaining: listeners.size };
+      },
+    };
+  };
+
+  for (const mode of ['close', 'exit-grace', 'timeout', 'abort', 'spawn-throw']) {
+    const signal = makeTrackedSignal();
+    const child = createFakeChild(9100);
+    const resultPromise = runGate(
+      { command: 'tracked', timeoutMs: mode === 'timeout' ? 15 : 5000 },
+      process.cwd(),
+      {
+        platform: 'win32',
+        signal,
+        killTimeoutMs: 200,
+        spawn(cmd) {
+          if (cmd === 'taskkill') {
+            const killer = new EventEmitter();
+            setTimeout(() => killer.emit('close', 0, null), 5);
+            return killer;
+          }
+          if (mode === 'spawn-throw') {
+            throw new Error('boom');
+          }
+          return child;
+        },
+      },
+    );
+
+    if (mode === 'close') {
+      child.emit('close', 0);
+    } else if (mode === 'exit-grace') {
+      child.emit('exit', 0);
+    } else if (mode === 'abort') {
+      signal.fire();
+    }
+    await resultPromise;
+    assert.equal(signal.stats().added, mode === 'spawn-throw' ? 0 : 1, mode);
+    assert.equal(signal.stats().remaining, 0, mode);
+    assert.equal(signal.stats().added, signal.stats().removed, mode);
+  }
+});

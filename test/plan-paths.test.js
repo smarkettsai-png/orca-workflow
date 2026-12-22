@@ -15,7 +15,12 @@ function makeWorkspace(temp) {
 }
 
 function mustValidate(raw) {
-  const res = validatePlan(raw);
+  const withTitles = {
+    title: 'Write path check',
+    ...raw,
+    steps: raw.steps.map((step) => ({ title: `Step ${step.id}`, ...step })),
+  };
+  const res = validatePlan(withTitles);
   assert.equal(res.ok, true, JSON.stringify(res.diagnostics));
   return res.plan;
 }

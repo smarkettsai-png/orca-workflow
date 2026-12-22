@@ -14,9 +14,14 @@ import {
   getDeliveryState,
   parseResultMessageDetails,
 } from './delivery.js';
-import { formatWorkflowStatusLine } from './format.js';
+import {
+  buildResultRenderDetails,
+  formatWorkflowStatusLine,
+  getStepTitles,
+  getWorkflowTitle,
+} from './format.js';
 import { buildAgentPlan } from './plan.js';
-import { openWorkflowScreen } from './screen.js';
+import { openWorkflowScreen, stripAnsi, truncateLine, wrapLine } from './screen.js';
 
 const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DORMANT_CHECK_TICKS = 5;
@@ -28,6 +33,10 @@ const ORCA_AGENT_PARAMETERS = {
       type: 'string',
       description: 'Agent identifier to run.',
     },
+    title: {
+      type: 'string',
+      description: 'Short single-line title (1 to 60 characters).',
+    },
     task: {
       type: 'string',
       description: 'Self-contained read-only task instructions.',
@@ -37,7 +46,7 @@ const ORCA_AGENT_PARAMETERS = {
       description: 'Optional absolute workspace directory path.',
     },
   },
-  required: ['agent', 'task'],
+  required: ['agent', 'title', 'task'],
   additionalProperties: false,
 };
 
@@ -46,7 +55,7 @@ const ORCA_WORKFLOW_PARAMETERS = {
   properties: {
     plan: {
       type: 'object',
-      description: 'Multi-step workflow plan object (SPEC 4.1 shape: version 1, steps, optional maxParallel).',
+      description: 'Multi-step workflow plan object (SPEC 4.1 shape: version 1, title, steps with a short title each, optional maxParallel).',
     },
     workspace: {
       type: 'string',
@@ -61,8 +70,126 @@ function statusKeyFor(workflowId) {
   return `orca-workflow:${workflowId}`;
 }
 
-function settledNoticeFor(workflowId, status) {
-  return `orca-workflow ${workflowId} settled (${status}); retrieve with: ${formatCliCommand(`result ${workflowId} --json`)}`;
+function cleanSingleLine(text) {
+  return typeof text === 'string' ? stripAnsi(text).replace(/\n/g, ' ').trim() : '';
+}
+
+function getThemeFg(theme) {
+  return typeof theme?.fg === 'function' ? (color, text) => theme.fg(color, text) : (_color, text) => text;
+}
+
+export function createResultMessageRenderer() {
+  return (message, options, theme) => {
+    const details = message?.details;
+    if (
+      !details ||
+      typeof details !== 'object' ||
+      Array.isArray(details) ||
+      typeof details.title !== 'string' ||
+      typeof details.status !== 'string' ||
+      !Array.isArray(details.steps)
+    ) {
+      return undefined;
+    }
+    const expanded = Boolean(options?.expanded);
+    const fg = getThemeFg(theme);
+    const title = cleanSingleLine(details.title) || 'Untitled';
+    const status = cleanSingleLine(details.status) || 'unknown';
+    return {
+      render(width) {
+        const safeWidth = Math.max(1, Math.floor(width));
+        const lines = [fg('toolTitle', truncateLine(`orca-workflow ${title}: ${status}`, safeWidth))];
+        for (const step of details.steps) {
+          if (!step || typeof step !== 'object') {
+            continue;
+          }
+          const stepTitle = cleanSingleLine(step.title) || 'step';
+          const verdict = cleanSingleLine(step.verdict) || 'unknown';
+          lines.push(truncateLine(`  ${stepTitle}: ${verdict}`, safeWidth));
+          if (expanded) {
+            if (typeof step.summary === 'string' && step.summary.trim().length > 0) {
+              for (const part of wrapLine(`    ${step.summary}`, safeWidth)) {
+                lines.push(fg('dim', part));
+              }
+            }
+            if (Array.isArray(step.reasons)) {
+              for (const reason of step.reasons) {
+                if (typeof reason === 'string' && reason.trim().length > 0) {
+                  for (const part of wrapLine(`    reason: ${reason}`, safeWidth)) {
+                    lines.push(fg('error', part));
+                  }
+                }
+              }
+            }
+          }
+        }
+        return lines;
+      },
+      invalidate() {},
+    };
+  };
+}
+
+function createToolCallRenderer(toolName, extractTitle) {
+  return (args, theme) => {
+    const fg = getThemeFg(theme);
+    const title = cleanSingleLine(extractTitle(args));
+    const label = title.length > 0 ? `${toolName}: ${title}` : toolName;
+    return {
+      render(width) {
+        return [fg('toolTitle', truncateLine(label, Math.max(1, Math.floor(width))))];
+      },
+      invalidate() {},
+    };
+  };
+}
+
+function extractResultErrorText(result) {
+  const parts = [];
+  if (Array.isArray(result?.content)) {
+    for (const item of result.content) {
+      if (item?.type === 'text' && typeof item.text === 'string' && item.text.trim().length > 0) {
+        parts.push(item.text);
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function createToolResultRenderer(toolName) {
+  return (result, options, theme, context) => {
+    const fg = getThemeFg(theme);
+    const isError = Boolean(result?.isError || options?.isError || context?.isError);
+    if (isError) {
+      const errorText = extractResultErrorText(result) || `${toolName}: error`;
+      return {
+        render(width) {
+          const safeWidth = Math.max(1, Math.floor(width));
+          return wrapLine(errorText, safeWidth).map((line) => fg('error', line));
+        },
+        invalidate() {},
+      };
+    }
+    const title = cleanSingleLine(result?.details?.title);
+    const status = cleanSingleLine(result?.details?.status);
+    const label = title.length > 0 && status.length > 0
+      ? `${toolName}: ${title} (${status})`
+      : title.length > 0
+        ? `${toolName}: ${title}`
+        : status.length > 0
+          ? `${toolName}: ${status}`
+          : `${toolName}: submitted`;
+    return {
+      render(width) {
+        return [fg('accent', truncateLine(label, Math.max(1, Math.floor(width))))];
+      },
+      invalidate() {},
+    };
+  };
+}
+
+function settledNoticeFor(title, status) {
+  return `orca-workflow ${title} settled (${status}). Open /orca-workflow to view the result.`;
 }
 
 function matchesSession(source, sessionId) {
@@ -201,7 +328,7 @@ export function createOrcaWorkflowExtension({
       }
       if (!entry.notified) {
         entry.notified = true;
-        ctx.ui.notify(settledNoticeFor(workflowId, awaiting.status), 'warning');
+        ctx.ui.notify(settledNoticeFor(entry.title, awaiting.status), 'warning');
       }
       entry.awaitingDelivery = null;
       if (shouldDropWatch(workflowId, entry, awaiting.version)) {
@@ -209,12 +336,31 @@ export function createOrcaWorkflowExtension({
       }
     }
 
-    function watchWorkflow(workflowId, seenLive, { afterVersion = null, pendingRequestId = null } = {}) {
+    function readPlanTitles(workflowId) {
+      try {
+        const plan = store.readPlan(workflowId);
+        return {
+          title: getWorkflowTitle(plan),
+          stepTitles: getStepTitles(plan),
+        };
+      } catch {
+        return {
+          title: getWorkflowTitle(null),
+          stepTitles: getStepTitles(null),
+        };
+      }
+    }
+
+    function watchWorkflow(workflowId, seenLive, { afterVersion = null, pendingRequestId = null, plan = undefined } = {}) {
       const existing = watched.get(workflowId);
       if (existing) {
         existing.dormant = false;
         existing.dormantVersion = null;
         existing.nextDormantCheckTick = 0;
+        if (plan !== undefined) {
+          existing.title = getWorkflowTitle(plan);
+          existing.stepTitles = getStepTitles(plan);
+        }
         if (seenLive) {
           existing.seenLive = true;
           existing.lastSeq = null;
@@ -228,8 +374,13 @@ export function createOrcaWorkflowExtension({
         }
         return;
       }
+      const titles = plan !== undefined
+        ? { title: getWorkflowTitle(plan), stepTitles: getStepTitles(plan) }
+        : readPlanTitles(workflowId);
       watched.set(workflowId, {
         seenLive,
+        title: titles.title,
+        stepTitles: titles.stepTitles,
         lastSeq: null,
         hasStatus: false,
         notified: false,
@@ -272,7 +423,7 @@ export function createOrcaWorkflowExtension({
           workflowId.length > 0 &&
           (error.code === 'COORDINATOR_NOT_READY' || error.details?.startOutcome === 'unknown');
         if (mayStillBeRunning) {
-          watchWorkflow(workflowId, true);
+          watchWorkflow(workflowId, true, { plan });
           const wrapped = new Error(
             `${error.message}\nThis workflow may still be running and must not be resubmitted. Check status: ${formatStatusCommand(workflowId)}`,
             { cause: error },
@@ -285,11 +436,10 @@ export function createOrcaWorkflowExtension({
         throw error;
       }
 
-      watchWorkflow(submitted.workflowId, true);
-
+      let storedPlan = null;
       let stepCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
       try {
-        const storedPlan = store.readPlan(submitted.workflowId);
+        storedPlan = store.readPlan(submitted.workflowId);
         if (Array.isArray(storedPlan?.steps)) {
           stepCount = storedPlan.steps.length;
         }
@@ -297,7 +447,10 @@ export function createOrcaWorkflowExtension({
         stepCount = Array.isArray(plan?.steps) ? plan.steps.length : 0;
       }
 
-      return { submitted, stepCount };
+      const resolvedPlan = storedPlan ?? plan;
+      watchWorkflow(submitted.workflowId, true, { plan: resolvedPlan });
+
+      return { submitted, stepCount, title: getWorkflowTitle(resolvedPlan) };
     }
 
     function tick() {
@@ -386,7 +539,7 @@ export function createOrcaWorkflowExtension({
               entry.hasStatus = true;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
-                formatWorkflowStatusLine(workflowId, snapshot),
+                formatWorkflowStatusLine(entry.title, snapshot, entry.stepTitles),
               );
             }
             continue;
@@ -414,20 +567,24 @@ export function createOrcaWorkflowExtension({
               entry.hasStatus = true;
               ctx.ui.setStatus(
                 statusKeyFor(workflowId),
-                formatWorkflowStatusLine(workflowId, snapshot),
+                formatWorkflowStatusLine(entry.title, snapshot, entry.stepTitles),
               );
             }
             const outcome = deliverResult({
               store,
               workflowId,
               sessionId,
-              send: (content) =>
+              send: (content, delivered) =>
                 pi.sendMessage(
                   {
                     customType: RESULT_CUSTOM_TYPE,
                     content,
                     display: true,
-                    details: { workflowId, version: latestResult.version },
+                    details: {
+                      workflowId,
+                      version: latestResult.version,
+                      ...buildResultRenderDetails(delivered?.result ?? latestResult, delivered?.plan ?? null),
+                    },
                   },
                   { deliverAs: 'followUp', triggerTurn: true },
                 ),
@@ -451,7 +608,7 @@ export function createOrcaWorkflowExtension({
             }
             if (outcome === 'unconfirmed' && !entry.notified) {
               entry.notified = true;
-              ctx.ui.notify(settledNoticeFor(workflowId, snapshot.status), 'warning');
+              ctx.ui.notify(settledNoticeFor(entry.title, snapshot.status), 'warning');
             }
             if (entry.hasStatus) {
               entry.hasStatus = false;
@@ -464,7 +621,7 @@ export function createOrcaWorkflowExtension({
           const deliveryState = getDeliveryState(store, workflowId, latestResult.version);
           if (deliveryState !== 'already' && !entry.notified) {
             entry.notified = true;
-            ctx.ui.notify(settledNoticeFor(workflowId, snapshot.status), 'info');
+            ctx.ui.notify(settledNoticeFor(entry.title, snapshot.status), 'info');
           }
           markDormant(entry, latestResult.version);
         } catch {
@@ -473,18 +630,25 @@ export function createOrcaWorkflowExtension({
       }
     }
 
+    if (typeof pi.registerMessageRenderer === 'function') {
+      pi.registerMessageRenderer(RESULT_CUSTOM_TYPE, createResultMessageRenderer());
+    }
+
     pi.registerTool({
       name: 'OrcaAgent',
       label: 'OrcaAgent',
       description: 'Submit a single-step read-only agent workflow via orca-workflow.',
       parameters: ORCA_AGENT_PARAMETERS,
+      renderCall: createToolCallRenderer('OrcaAgent', (args) => args?.title),
+      renderResult: createToolResultRenderer('OrcaAgent'),
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         try {
           const plan = buildAgentPlan({
             agent: params?.agent,
+            title: params?.title,
             task: params?.task,
           });
-          const { submitted } = await submitAndWatch({
+          const { submitted, title } = await submitAndWatch({
             plan,
             workspace: params?.workspace,
             ctx,
@@ -495,7 +659,7 @@ export function createOrcaWorkflowExtension({
               {
                 type: 'text',
                 text: [
-                  `Workflow ${submitted.workflowId} submitted (${submitted.status}).`,
+                  `Workflow ${title} (${submitted.workflowId}) submitted (${submitted.status}).`,
                   'The result arrives as a message when it settles; do not poll.',
                   `Manual check: ${formatStatusCommand(submitted.workflowId)}`,
                 ].join('\n'),
@@ -503,6 +667,7 @@ export function createOrcaWorkflowExtension({
             ],
             details: {
               workflowId: submitted.workflowId,
+              title,
               status: submitted.status,
               runId: submitted.runId,
               coordinatorTerminal: submitted.coordinatorTerminal,
@@ -520,9 +685,11 @@ export function createOrcaWorkflowExtension({
       description:
         'Submit a multi-step workflow plan (SPEC 4.1 shape) via orca-workflow. Write steps require non-empty paths and accept "review". The tool returns at once and the result arrives later as a follow-up message; never poll.',
       parameters: ORCA_WORKFLOW_PARAMETERS,
+      renderCall: createToolCallRenderer('OrcaWorkflow', (args) => args?.plan?.title),
+      renderResult: createToolResultRenderer('OrcaWorkflow'),
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         try {
-          const { submitted, stepCount } = await submitAndWatch({
+          const { submitted, stepCount, title } = await submitAndWatch({
             plan: params?.plan,
             workspace: params?.workspace,
             ctx,
@@ -533,7 +700,7 @@ export function createOrcaWorkflowExtension({
               {
                 type: 'text',
                 text: [
-                  `Workflow ${submitted.workflowId} submitted (${submitted.status}, ${stepCount} step(s)).`,
+                  `Workflow ${title} (${submitted.workflowId}) submitted (${submitted.status}, ${stepCount} step(s)).`,
                   'The result arrives as a follow-up message when it settles; never poll.',
                   `Status: ${formatStatusCommand(submitted.workflowId)}`,
                   `Result: ${formatCliCommand(`result ${submitted.workflowId} --json`)}`,
@@ -542,6 +709,7 @@ export function createOrcaWorkflowExtension({
             ],
             details: {
               workflowId: submitted.workflowId,
+              title,
               status: submitted.status,
               stepCount,
               runId: submitted.runId,

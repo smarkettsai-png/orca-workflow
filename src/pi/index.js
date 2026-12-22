@@ -1,9 +1,13 @@
 export { deliverResult } from './delivery.js';
-export { createOrcaWorkflowExtension } from './extension.js';
+export { createOrcaWorkflowExtension, createResultMessageRenderer } from './extension.js';
 export {
+  buildResultRenderDetails,
   formatProgress,
   formatResultMessage,
   formatWorkflowStatusLine,
+  getStepTitle,
+  getStepTitles,
+  getWorkflowTitle,
   summarizeSnapshot,
 } from './format.js';
 export { buildAgentPlan } from './plan.js';
@@ -23,6 +27,7 @@ export {
   orderSteps,
   parseTerminalKey,
   renderScreenLines,
+  stripAnsi,
   truncateLine,
   visibleWidth,
   wrapLine,

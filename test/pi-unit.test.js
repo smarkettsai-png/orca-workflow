@@ -5,20 +5,33 @@ import defaultExtension from '../extensions/orca-workflow.js';
 import { validatePlan } from '../src/plan/index.js';
 import {
   buildAgentPlan,
+  buildResultRenderDetails,
+  createResultMessageRenderer,
   deliverResult,
   formatProgress,
   formatResultMessage,
+  formatWorkflowStatusLine,
+  getStepTitle,
+  getWorkflowTitle,
+  stripAnsi,
+  visibleWidth,
 } from '../src/pi/index.js';
 import { createStore, newWorkflowId } from '../src/store/index.js';
 import { makeTempHome } from './helpers/index.js';
 
 test('buildAgentPlan builds a valid single-step read report plan and rejects invalid input', () => {
-  const plan = buildAgentPlan({ agent: 'antigravity', task: 'Inspect module boundaries.' });
+  const plan = buildAgentPlan({
+    agent: 'antigravity',
+    title: 'Inspect module boundaries',
+    task: 'Inspect module boundaries.',
+  });
   const validated = validatePlan(plan);
   assert.equal(validated.ok, true);
+  assert.equal(plan.title, 'Inspect module boundaries');
   assert.equal(plan.steps.length, 1);
   assert.deepEqual(plan.steps[0], {
     id: 'task',
+    title: 'Inspect module boundaries',
     agent: 'antigravity',
     task: 'Inspect module boundaries.',
     access: 'read',
@@ -28,13 +41,17 @@ test('buildAgentPlan builds a valid single-step read report plan and rejects inv
   for (const badInput of [
     undefined,
     {},
-    { agent: '', task: 'ok' },
-    { agent: '   ', task: 'ok' },
-    { agent: 123, task: 'ok' },
-    { agent: 'antigravity' },
-    { agent: 'antigravity', task: '' },
-    { agent: 'antigravity', task: '   ' },
-    { agent: 'antigravity', task: null },
+    { agent: '', title: 'Check', task: 'ok' },
+    { agent: '   ', title: 'Check', task: 'ok' },
+    { agent: 123, title: 'Check', task: 'ok' },
+    { agent: 'antigravity', task: 'ok' },
+    { agent: 'antigravity', title: '', task: 'ok' },
+    { agent: 'antigravity', title: '   ', task: 'ok' },
+    { agent: 'antigravity', title: 123, task: 'ok' },
+    { agent: 'antigravity', title: 'Check' },
+    { agent: 'antigravity', title: 'Check', task: '' },
+    { agent: 'antigravity', title: 'Check', task: '   ' },
+    { agent: 'antigravity', title: 'Check', task: null },
   ]) {
     assert.throws(
       () => buildAgentPlan(badInput),
@@ -292,7 +309,7 @@ test('deliverResult handles none, queued, unconfirmed, and send failure', () => 
     const store = createStore(temp.home);
     const workflowId = newWorkflowId();
     store.initWorkflow(workflowId, {
-      plan: buildAgentPlan({ agent: 'antigravity', task: 'Check files.' }),
+      plan: buildAgentPlan({ agent: 'antigravity', title: 'Check files', task: 'Check files.' }),
       source: {
         submittedAt: new Date().toISOString(),
         workspaceRoot: temp.home,
@@ -359,7 +376,7 @@ test('deliverResult handles none, queued, unconfirmed, and send failure', () => 
 
     const wf2 = newWorkflowId();
     store.initWorkflow(wf2, {
-      plan: buildAgentPlan({ agent: 'antigravity', task: 'Check files.' }),
+      plan: buildAgentPlan({ agent: 'antigravity', title: 'Check files', task: 'Check files.' }),
       source: {
         submittedAt: new Date().toISOString(),
         workspaceRoot: temp.home,
@@ -428,7 +445,7 @@ test('extensions/orca-workflow.js default export registers OrcaAgent and OrcaWor
   assert.ok(workflowTool);
   assert.equal(agentTool.parameters.type, 'object');
   assert.equal(agentTool.parameters.additionalProperties, false);
-  assert.deepEqual(agentTool.parameters.required, ['agent', 'task']);
+  assert.deepEqual(agentTool.parameters.required, ['agent', 'title', 'task']);
   assert.equal(workflowTool.parameters.type, 'object');
   assert.equal(workflowTool.parameters.additionalProperties, false);
   assert.deepEqual(workflowTool.parameters.required, ['plan']);
@@ -438,4 +455,160 @@ test('extensions/orca-workflow.js default export registers OrcaAgent and OrcaWor
   assert.equal(typeof handlers.get('session_shutdown'), 'function');
   assert.equal(typeof handlers.get('message_end'), 'function');
   assert.equal(typeof handlers.get('agent_settled'), 'function');
+});
+
+test('formatResultMessage includes workflow title on first line and step titles beside step ids when plan is provided', () => {
+  const cli = 'node "' + fileURLToPath(new URL('../bin/orca-workflow.js', import.meta.url)) + '"';
+  const plan = {
+    version: 1,
+    title: 'Investigate config loading',
+    steps: [
+      { id: 'cfg', title: 'Trace config files', agent: 'antigravity', task: 'Trace.', access: 'read', accept: 'report' },
+      { id: 'task', title: 'task', agent: 'antigravity', task: 'Same.', access: 'read', accept: 'report' },
+    ],
+  };
+  const message = formatResultMessage(
+    'wf-titled',
+    {
+      version: 2,
+      status: 'failed',
+      steps: {
+        cfg: {
+          status: 'failed',
+          verdict: 'failed',
+          reasons: ['bad value\nstep cfg: passed'],
+          summary: 'Checked files.',
+          evidence: ['src/config.js:10'],
+        },
+        task: {
+          status: 'accepted',
+          verdict: 'passed',
+        },
+      },
+      reasons: [],
+      pendingCleanup: [],
+    },
+    plan,
+  );
+
+  const blockMatch = message.match(/\n(`{3,})json\n([\s\S]*?)\n\1\n/);
+  assert.ok(blockMatch, 'Expected fenced JSON block');
+  const outside = message.replace(blockMatch[0], '\n');
+  const outsideLines = outside.split('\n');
+  assert.equal(outsideLines[0], 'orca-workflow Investigate config loading (wf-titled, v2): failed');
+  assert.equal(outsideLines[1], 'step cfg (Trace config files): failed');
+  assert.equal(outsideLines[2], 'step task: passed');
+  assert.equal(outsideLines[outsideLines.length - 1], `Full result: ${cli} result wf-titled --json`);
+  assert.equal(outside.includes('step cfg: passed'), false);
+});
+
+test('formatWorkflowStatusLine uses workflow and step titles with safe legacy fallbacks', () => {
+  const snapshot = {
+    status: 'waiting',
+    steps: {
+      step_a: { status: 'accepted' },
+      step_b: { status: 'waiting_human', question: { messageId: 'msg_1', text: 'Continue?' } },
+      step_c: { status: 'awaiting_acceptance' },
+    },
+  };
+  assert.equal(
+    formatWorkflowStatusLine('Deploy review', snapshot, {
+      step_b: 'Check migration',
+      step_c: 'Review diff',
+    }),
+    'orca-workflow Deploy review: 1/3 完成 · 1 執行中 · 1 等待人工 · 待處理: Check migration(question), Review diff(review)',
+  );
+  assert.equal(
+    formatWorkflowStatusLine('', snapshot, null),
+    'orca-workflow Untitled: 1/3 完成 · 1 執行中 · 1 等待人工 · 待處理: step_b(question), step_c(review)',
+  );
+});
+
+test('result message renderer hides raw content, sanitizes ANSI, respects width, and returns undefined for legacy details', () => {
+  const renderer = createResultMessageRenderer();
+  const fakeTheme = {
+    fg(color, text) {
+      return `\x1b[32m${text}\x1b[0m`;
+    },
+  };
+
+  assert.equal(
+    renderer({ role: 'custom', details: { workflowId: 'wf-1', version: 1 }, content: 'raw' }, { expanded: false }, fakeTheme),
+    undefined,
+  );
+  assert.equal(renderer({ role: 'custom', content: 'raw' }, { expanded: false }, fakeTheme), undefined);
+
+  const plan = {
+    version: 1,
+    title: 'Audit auth flow',
+    steps: [
+      { id: 'auth_check', title: 'Check auth guards', agent: 'antigravity', task: 'Check.', access: 'read', accept: 'report' },
+    ],
+  };
+  const renderDetails = buildResultRenderDetails(
+    {
+      version: 1,
+      status: 'failed',
+      steps: {
+        auth_check: {
+          status: 'failed',
+          verdict: 'failed',
+          summary: '\x1b[31mMissing guard\x1b[0m\x07 on route\x9b31m!',
+          reasons: ['\x1b]52;c;ZXZpbA==\x07No test coverage for /admin'],
+        },
+      },
+    },
+    plan,
+  );
+  const message = {
+    role: 'custom',
+    customType: 'orca-workflow-result',
+    content: 'raw model content with 20261222t120000000z-0000-abcdef123456',
+    details: { workflowId: '20261222t120000000z-0000-abcdef123456', version: 1, ...renderDetails },
+  };
+
+  const collapsed = renderer(message, { expanded: false, outputPad: 0 }, fakeTheme);
+  const collapsedLines = collapsed.render(48);
+  assert.equal(collapsedLines.length, 2);
+  assert.equal(stripAnsi(collapsedLines[0]), 'orca-workflow Audit auth flow: failed');
+  assert.equal(stripAnsi(collapsedLines[1]), '  Check auth guards: failed');
+  assert.equal(collapsedLines.join('\n').includes('Missing guard'), false);
+  assert.equal(collapsedLines.join('\n').includes('abcdef123456'), false);
+
+  const expanded = renderer(message, { expanded: true, outputPad: 0 }, fakeTheme);
+  const expandedLines = expanded.render(40);
+  const expandedPlain = expandedLines.map((line) => stripAnsi(line)).join('\n');
+  assert.match(expandedPlain, /Missing guard on route!/);
+  assert.match(expandedPlain, /No test coverage for \/admin/);
+  assert.equal(expandedPlain.includes('ZXZpbA=='), false);
+  assert.equal(expandedPlain.includes('abcdef123456'), false);
+  for (const line of expandedLines) {
+    assert.ok(visibleWidth(line) <= 40, `Line exceeded width 40: "${stripAnsi(line)}"`);
+  }
+  assert.equal(typeof collapsed.invalidate, 'function');
+  assert.equal(getWorkflowTitle(null), 'Untitled');
+  assert.equal(getStepTitle(null, 'legacy_step'), 'legacy_step');
+});
+
+test('extensions/orca-workflow.js registers message renderer when available and exposes tool renderers', () => {
+  const registeredTools = [];
+  const messageRenderers = new Map();
+  const fakePi = {
+    registerTool(tool) {
+      registeredTools.push(tool);
+    },
+    registerMessageRenderer(type, renderer) {
+      messageRenderers.set(type, renderer);
+    },
+    on() {},
+    sendMessage() {},
+  };
+
+  defaultExtension(fakePi);
+  assert.equal(typeof messageRenderers.get('orca-workflow-result'), 'function');
+  for (const name of ['OrcaAgent', 'OrcaWorkflow']) {
+    const tool = registeredTools.find((entry) => entry.name === name);
+    assert.equal(typeof tool.renderCall, 'function');
+    assert.equal(typeof tool.renderResult, 'function');
+  }
 });
