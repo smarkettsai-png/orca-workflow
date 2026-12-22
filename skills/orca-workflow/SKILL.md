@@ -54,7 +54,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 - `version`: Must be `1`.
 - `maxParallel`: Optional positive integer (defaults to `1`). Effective concurrency is capped by the environment limit.
 - `steps`: Non-empty array of step objects.
-  - `id`: Unique non-empty string within the workflow, containing no path separators.
+  - `id`: Unique non-empty string within the workflow, ignoring letter case. It must be a valid Windows file name: no path separators, control characters or `<>:"|?*`, no trailing dot or space, and no reserved device name such as `con`.
   - `agent`: `"antigravity"` or `"copilot"` (`copilot` is experimental until verified in an approved environment).
   - `task`: Non-empty self-contained instructions. Workers do not see the parent prompt or skills.
   - `dependsOn`: Optional array of prerequisite step IDs (defaults to `[]`). Self-dependencies, missing IDs, and cycles are rejected. Downstream inputs are assembled in `dependsOn` order only after every dependency is accepted.
