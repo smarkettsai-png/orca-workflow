@@ -1351,3 +1351,164 @@ test('client applies finite default timeouts, preserves overrides and unbounded 
     temp.cleanup();
   }
 });
+
+test('workerRelease accepts already_released, release_pending, and omitted/null archive while rejecting unknown states and invalid archive', async () => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_already',
+            state: 'already_released',
+            processAction: 'none',
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_pending',
+            state: 'release_pending',
+            processAction: 'none',
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_retained_null_archive',
+            state: 'retained',
+            reason: 'no_owned_resource',
+            processAction: 'none',
+            archive: null,
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_retained_no_archive',
+            state: 'retained',
+            reason: 'no_owned_resource',
+            processAction: 'none',
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_release_unknown',
+            state: 'release_unknown',
+            processAction: 'none',
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_bad_archive_num',
+            state: 'released',
+            processAction: 'none',
+            archive: 123,
+          },
+        },
+        exitCode: 0,
+        once: true,
+      },
+      {
+        match: ['orchestration', 'worker-release'],
+        stdout: {
+          ok: true,
+          result: {
+            dispatchId: 'ctx_bad_archive_blank',
+            state: 'released',
+            processAction: 'none',
+            archive: '   ',
+          },
+        },
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+
+  try {
+    const client = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    const isInvalidOutput = (error) =>
+      error instanceof OrcaError && error.code === ORCA_ERROR_CODES.INVALID_OUTPUT;
+
+    const already = await client.workerRelease({ dispatch: 'ctx_already' });
+    assert.deepEqual(already, {
+      dispatchId: 'ctx_already',
+      state: 'released',
+      processAction: 'none',
+    });
+
+    const pending = await client.workerRelease({ dispatch: 'ctx_pending' });
+    assert.deepEqual(pending, {
+      dispatchId: 'ctx_pending',
+      state: 'release_pending',
+      processAction: 'none',
+    });
+
+    const retainedNull = await client.workerRelease({ dispatch: 'ctx_retained_null_archive' });
+    assert.deepEqual(retainedNull, {
+      dispatchId: 'ctx_retained_null_archive',
+      state: 'retained',
+      reason: 'no_owned_resource',
+      processAction: 'none',
+      archive: null,
+    });
+
+    const retainedOmitted = await client.workerRelease({ dispatch: 'ctx_retained_no_archive' });
+    assert.deepEqual(retainedOmitted, {
+      dispatchId: 'ctx_retained_no_archive',
+      state: 'retained',
+      reason: 'no_owned_resource',
+      processAction: 'none',
+    });
+
+    await assert.rejects(
+      () => client.workerRelease({ dispatch: 'ctx_release_unknown' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_release_unknown',
+    );
+    await assert.rejects(
+      () => client.workerRelease({ dispatch: 'ctx_bad_archive_num' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_bad_archive_num',
+    );
+    await assert.rejects(
+      () => client.workerRelease({ dispatch: 'ctx_bad_archive_blank' }),
+      (error) => isInvalidOutput(error) && error.result?.dispatchId === 'ctx_bad_archive_blank',
+    );
+  } finally {
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
