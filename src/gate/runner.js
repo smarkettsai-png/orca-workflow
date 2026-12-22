@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
-const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 90 * 60 * 1000;
 const DEFAULT_KILL_TIMEOUT_MS = 5000;
 const GROUP_PROBE_INTERVAL_MS = 20;
 const GROUP_KILL_GRACE_MS = 250;

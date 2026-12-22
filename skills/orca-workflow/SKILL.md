@@ -65,7 +65,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     - `review`: Stops at `awaiting_acceptance` after structural checks pass so a human can inspect evidence/changes and accept or reject with a reason. Generic write steps must use `review`.
     - AGY gated write steps are the exception. A step using `agent: "antigravity"` with a non-empty `gate.command` may use `accept: "report"` or legacy `accept: "review"`. `gate.command` may be a string for a portable command or an object with `windows` and/or `unix` command strings for platform-specific commands. The coordinator selects the command for its host platform and runs it in the workflow workspace after the worker report. A passing gate accepts the step automatically. A failing gate follows bounded repair/resume and retry flow, then settles the workflow as failed when the limit is reached. It does not enter `needs_review` or `awaiting_acceptance`, and it does not require Pi or a human to call `accept` or `reject`.
     - AGY gated write steps still require `paths`, and the gate command is a coordinator check rather than a worker `requiredChecks` entry. Use `unix` for Linux and other POSIX hosts, and `windows` for Windows commands such as `gradlew.bat`.
-    - Set `gate.timeoutMs` to a positive integer in milliseconds to override the default timeout of 30 minutes (`1800000` ms).
+    - Set `gate.timeoutMs` to a positive integer in milliseconds to override the default timeout of 90 minutes (`5400000` ms).
   - Every non-AGY-gated `write` step must use `"review"`.
   - `requiredChecks`: Optional array of unique non-empty check names that must explicitly pass.
 

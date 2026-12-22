@@ -149,7 +149,7 @@ function createFakeChild(pid = 4321) {
   return child;
 }
 
-test('runGate uses a 30-minute default timeout when none is specified', async (t) => {
+test('runGate uses a 90-minute default timeout when none is specified', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const child = createFakeChild();
   const killer = new EventEmitter();
@@ -165,7 +165,7 @@ test('runGate uses a 30-minute default timeout when none is specified', async (t
     },
   });
 
-  t.mock.timers.tick(30 * 60 * 1000 - 1);
+  t.mock.timers.tick(90 * 60 * 1000 - 1);
   assert.equal(taskkillCalls, 0);
   t.mock.timers.tick(1);
   killer.emit('close', 0, null);
