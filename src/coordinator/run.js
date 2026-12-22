@@ -349,7 +349,7 @@ export async function runCoordinator({
 
     async function dispatchGateFix(step, st, gateResult) {
       if (!isAgyGatedStep(step) || st.gateFixes >= 1 || !st.dispatchId) {
-        return false;
+        return null;
       }
 
       const previousDispatchId = st.dispatchId;
@@ -377,31 +377,61 @@ export async function runCoordinator({
         '',
         'Keep the existing scope and workspace. Fix the implementation, then report worker_done with the same report format.',
       ].join('\n');
-      ensureDir(path.dirname(fixPath));
-      writeFileAtomic(fixPath, fixContent);
+      try {
+        ensureDir(path.dirname(fixPath));
+        writeFileAtomic(fixPath, fixContent);
+      } catch (error) {
+        return { error, proven: true };
+      }
+
+      function recordFixIntent(mode) {
+        store.appendEvent(workflowId, {
+          type: 'gate_fix_intent', runId, stepId: step.id, attempt: st.attempt,
+          dispatchId: previousDispatchId, taskId: previousTaskId,
+          payload: { mode, previousDispatchId, previousTaskId, specFile: fixPath },
+        });
+      }
 
       let started;
       let dispatchMode = 'follow_up';
+      recordFixIntent(dispatchMode);
       try {
         started = await orca.send({
           dispatch: previousDispatchId,
           subject: `Fix Node gate for ${step.id}`,
           bodyFile: fixPath,
         });
-      } catch (followUpError) {
+      } catch (error) {
+        if (error.orcaCode !== 'dispatch_gone') {
+          return { error };
+        }
         dispatchMode = 'new_dispatch';
-        started = await orca.workerStart({
-          agent: step.agent,
-          worktree: 'current',
-          run: runId,
-          specFile: fixPath,
-          keepOpen: true,
-        });
-        started.followUpError = followUpError.message;
+        recordFixIntent(dispatchMode);
+        try {
+          started = await orca.workerStart({
+            agent: step.agent,
+            worktree: 'current',
+            run: runId,
+            specFile: fixPath,
+            keepOpen: true,
+          });
+        } catch (startError) {
+          const failed = startError.orcaData;
+          const proven = failed?.state === 'failed' && failed.runId === runId && normalizeHandle(failed.taskId) &&
+            normalizeHandle(failed.dispatchId) && !dispatchToStepId.has(failed.dispatchId) && await workerEnded(failed);
+          return { error: startError, proven: Boolean(proven) };
+        }
       }
 
-      if (started.runId !== runId || !normalizeHandle(started.dispatchId) || !normalizeHandle(started.taskId)) {
-        throw new Error('AGY gate fix returned a conflicting Run, Task or Dispatch identity.');
+      const sendStartedFresh = dispatchMode === 'follow_up' && started.delivery === 'started_fresh';
+      const matchesFollowUp = started.delivery === 'follow_up' && started.followUpOf === previousDispatchId;
+      const matchesFreshSend = sendStartedFresh && (started.followUpOf ?? previousDispatchId) === previousDispatchId;
+      if (started.runId !== runId || !normalizeHandle(started.dispatchId) || !normalizeHandle(started.taskId) ||
+          dispatchToStepId.has(started.dispatchId) || (dispatchMode === 'follow_up' && !matchesFollowUp && !matchesFreshSend)) {
+        return { error: new Error('AGY gate fix returned a conflicting Run, Task or Dispatch identity.') };
+      }
+      if (sendStartedFresh) {
+        dispatchMode = 'new_dispatch';
       }
 
       st.gateFixes += 1;
@@ -1847,13 +1877,13 @@ export async function runCoordinator({
       return false;
     }
 
-    function formatGateFailure(commandLabel, gateResult) {
-      return gateResult.error?.message
-        ? `Node gate ${commandLabel} failed (${gateResult.error.message}).`
-        : `Node gate ${commandLabel} exited with ${gateResult.exitCode ?? 'unknown'}.`;
+    function formatGateFailure(gateRecord) {
+      return gateRecord.error
+        ? `Node gate ${gateRecord.command} failed (${gateRecord.error}).`
+        : `Node gate ${gateRecord.command} exited with ${gateRecord.exitCode ?? 'unknown'}.`;
     }
 
-    async function executeGate(step) {
+    async function executeGate(step, compactState = null) {
       let gateResult;
       try {
         resolveGateCommand(step.gate.command);
@@ -1867,6 +1897,9 @@ export async function runCoordinator({
         };
       }
       if (!gateResult) {
+        if (compactState) {
+          requestCompact(step, compactState);
+        }
         try {
           gateResult = await runGate(step.gate, source?.workspaceRoot);
         } catch (error) {
@@ -1887,12 +1920,13 @@ export async function runCoordinator({
         stdout: gateResult.stdout ?? '',
         stderr: gateResult.stderr ?? '',
         timedOut: gateResult.timedOut === true,
+        ...(gateResult.terminationUnconfirmed === true ? { terminationUnconfirmed: true } : {}),
         error: gateResult.error?.message ?? null,
       };
-      return { gateResult, commandLabel, gateRecord };
+      return { gateResult, gateRecord };
     }
 
-    function recordGateFailure(stepId, st, gateRecord, gateEvidence, eventFields = {}) {
+    function applyGateFailure(st, gateRecord, gateEvidence) {
       st.verdict = 'failed';
       st.status = 'failed';
       st.reason = gateEvidence;
@@ -1904,6 +1938,10 @@ export async function runCoordinator({
         status: 'failed',
         evidence: `${gateEvidence} stdout=${gateRecord.stdout} stderr=${gateRecord.stderr}`,
       });
+    }
+
+    function recordGateFailure(stepId, st, gateRecord, gateEvidence, eventFields = {}) {
+      applyGateFailure(st, gateRecord, gateEvidence);
       const gateFailEvent = store.appendEvent(workflowId, {
         type: 'gate_failed',
         ...(runId !== null ? { runId } : {}),
@@ -1915,6 +1953,47 @@ export async function runCoordinator({
         payload: gateRecord,
       });
       recordGateFailureEvidence(gateFailEvent);
+    }
+
+    async function finishFailedGate(stepId, st, eventFields = {}) {
+      await tryReleaseFailedStepWriteLock(stepId);
+      store.appendEvent(workflowId, {
+        type: 'step_failed',
+        ...(runId !== null ? { runId } : {}),
+        stepId, attempt: st.attempt,
+        taskId: st.taskId ?? undefined,
+        dispatchId: st.dispatchId ?? undefined,
+        ...eventFields,
+        payload: { verdict: st.verdict, reasons: st.reasons },
+      });
+    }
+
+    function applyUnknownGateOutcome(st, reason) {
+      st.status = 'unknown';
+      st.reason = reason;
+      st.reasons = [reason];
+      st.window = 'unknown';
+      st.stalled = false;
+      st.question = null;
+    }
+
+    function settleUnknownGate(stepId, st, reason, { eventFields, recorded = false, receipts = [] } = {}) {
+      applyUnknownGateOutcome(st, reason);
+      if (!recorded) {
+        store.appendEvent(workflowId, {
+          type: 'gate_outcome_unknown', runId, stepId, attempt: st.attempt,
+          dispatchId: st.dispatchId ?? undefined, taskId: st.taskId ?? undefined,
+          ...eventFields,
+          payload: { reason },
+        });
+      }
+      const cleanup = st.gate?.terminationUnconfirmed === true
+        ? { dispatchId: st.dispatchId, hint: `Check whether the Node gate process tree for ${st.gate.command} is still running in ${source?.workspaceRoot}.` }
+        : buildCleanupEntry(null);
+      return settle({
+        status: 'unknown', reasons: [reason], receipts,
+        pendingCleanup: [cleanup, ...collectActivePendingCleanup(stepId)],
+      });
     }
 
     async function handleControlRequests(stopReason = 'Stopped by user request.') {
@@ -1998,22 +2077,19 @@ export async function runCoordinator({
             if (gatePass) {
               st.gate = structuredClone(gatePass.payload);
             } else {
-              const { gateResult, commandLabel, gateRecord } = await executeGate(step);
+              const { gateRecord } = await executeGate(step);
               st.gate = gateRecord;
-              if (gateResult.passed !== true) {
-                const gateEvidence = formatGateFailure(commandLabel, gateResult);
-                recordGateFailure(req.stepId, st, gateRecord, gateEvidence, { requestId: req.requestId });
-                await tryReleaseFailedStepWriteLock(req.stepId);
-                store.appendEvent(workflowId, {
-                  type: 'step_failed',
-                  ...(runId !== null ? { runId } : {}),
-                  stepId: req.stepId,
-                  attempt: st.attempt,
-                  ...(st.taskId !== null ? { taskId: st.taskId } : {}),
-                  ...(st.dispatchId !== null ? { dispatchId: st.dispatchId } : {}),
-                  requestId: req.requestId,
-                  payload: { verdict: st.verdict, reasons: st.reasons },
-                });
+              if (!gateRecord.passed) {
+                const gateEvidence = formatGateFailure(gateRecord);
+                const eventFields = { requestId: req.requestId };
+                recordGateFailure(req.stepId, st, gateRecord, gateEvidence, eventFields);
+                if (gateRecord.terminationUnconfirmed) {
+                  const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+                  return { settled: settleUnknownGate(req.stepId, st, reason, {
+                    eventFields, receipts: [{ req, outcome: 'rejected', reason }],
+                  }), changed: true };
+                }
+                await finishFailedGate(req.stepId, st, eventFields);
                 writeReceipt(req, 'rejected', gateEvidence);
                 changed = true;
                 continue;
@@ -2770,22 +2846,17 @@ export async function runCoordinator({
             if (reviewGatePass) {
               st.gate = structuredClone(reviewGatePass.payload);
             } else {
-              const { gateResult, commandLabel, gateRecord } = await executeGate(step);
+              const { gateRecord } = await executeGate(step);
               st.gate = gateRecord;
-              if (gateResult.passed !== true) {
-                const gateEvidence = formatGateFailure(commandLabel, gateResult);
-                recordGateFailure(step.id, st, gateRecord, gateEvidence, { messageId: message.id });
-                await tryReleaseFailedStepWriteLock(step.id);
-                store.appendEvent(workflowId, {
-                  type: 'step_failed',
-                  runId,
-                  stepId: step.id,
-                  attempt: st.attempt,
-                  taskId: st.taskId ?? undefined,
-                  dispatchId: st.dispatchId,
-                  messageId: message.id,
-                  payload: { verdict: st.verdict, reasons: st.reasons },
-                });
+              if (!gateRecord.passed) {
+                const gateEvidence = formatGateFailure(gateRecord);
+                const eventFields = { messageId: message.id };
+                recordGateFailure(step.id, st, gateRecord, gateEvidence, eventFields);
+                if (gateRecord.terminationUnconfirmed) {
+                  const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+                  return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
+                }
+                await finishFailedGate(step.id, st, eventFields);
                 changed = true;
                 continue;
               }
@@ -2807,99 +2878,37 @@ export async function runCoordinator({
           if (validation.verdict === 'passed' && step.gate && hasMatchingGatePass) {
             st.gate = structuredClone(gatePass.payload);
           } else if (validation.verdict === 'passed' && step.gate) {
-            let gateResult;
-            try {
-              resolveGateCommand(step.gate.command);
-            } catch (error) {
-              gateResult = {
-                passed: false,
-                exitCode: null,
-                stdout: '',
-                stderr: '',
-                error,
-              };
-            }
-            if (!gateResult) {
-              requestCompact(step, st);
-              try {
-                gateResult = await runGate(step.gate, source?.workspaceRoot);
-              } catch (error) {
-                gateResult = {
-                  passed: false,
-                  exitCode: null,
-                  stdout: '',
-                  stderr: '',
-                  error,
-                };
-              }
-            }
-            const commandLabel = formatGateCommand(step.gate.command, gateResult.command);
-            const gateRecord = {
-              command: commandLabel,
-              passed: gateResult.passed === true,
-              exitCode: gateResult.exitCode ?? null,
-              stdout: gateResult.stdout ?? '',
-              stderr: gateResult.stderr ?? '',
-              timedOut: gateResult.timedOut === true,
-              error: gateResult.error?.message ?? null,
-            };
+            const { gateResult, gateRecord } = await executeGate(step, st);
             st.gate = gateRecord;
-            if (!gateResult.passed) {
-              const gateEvidence = gateResult.error?.message
-                ? `Node gate ${commandLabel} failed (${gateResult.error.message}).`
-                : `Node gate ${commandLabel} exited with ${gateResult.exitCode ?? 'unknown'}.`;
-              st.verdict = 'failed';
-              st.status = 'failed';
-              st.reason = gateEvidence;
-              st.reasons = [gateEvidence];
-              st.checks.push({
-                name: 'node-gate',
-                status: 'failed',
-                evidence: `${gateEvidence} stdout=${gateResult.stdout ?? ''} stderr=${gateResult.stderr ?? ''}`,
-              });
-              const gateFailEvent = store.appendEvent(workflowId, {
-                type: 'gate_failed',
-                runId,
-                stepId: step.id,
-                attempt: st.attempt,
-                taskId: st.taskId ?? undefined,
-                dispatchId: st.dispatchId,
-                messageId: message.id,
-                payload: gateRecord,
-              });
-              recordGateFailureEvidence(gateFailEvent);
+            if (!gateRecord.passed) {
+              const gateEvidence = formatGateFailure(gateRecord);
+              const eventFields = { messageId: message.id };
+              recordGateFailure(step.id, st, gateRecord, gateEvidence, eventFields);
+              if (gateRecord.terminationUnconfirmed) {
+                const reason = `${gateEvidence} Gate process tree termination is unconfirmed.`;
+                return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
+              }
               if (!gateResult.timedOut && !isNonRepairableGateError(gateResult.error)) {
-                try {
-                  if (await dispatchGateFix(step, st, gateResult)) {
-                    changed = true;
-                    continue;
+                const repair = await dispatchGateFix(step, st, gateResult);
+                if (repair === true) {
+                  changed = true;
+                  continue;
+                }
+                if (repair) {
+                  const reason = `${gateEvidence} Fix dispatch failed: ${repair.error.message}`;
+                  if (!repair.proven) {
+                    return { settled: settleUnknownGate(step.id, st, reason, { eventFields }), changed: true };
                   }
-                } catch (error) {
-                  st.reason = `${gateEvidence} Fix dispatch failed: ${error.message}`;
-                  st.reasons = [st.reason];
+                  st.reason = reason;
+                  st.reasons = [reason];
                   store.appendEvent(workflowId, {
-                    type: 'gate_fix_failed',
-                    runId,
-                    stepId: step.id,
-                    attempt: st.attempt,
-                    taskId: st.taskId ?? undefined,
-                    dispatchId: st.dispatchId,
-                    messageId: message.id,
-                    payload: { message: error.message },
+                    type: 'gate_fix_failed', runId, stepId: step.id, attempt: st.attempt,
+                    taskId: st.taskId ?? undefined, dispatchId: st.dispatchId, messageId: message.id,
+                    payload: { message: repair.error.message, proven: true },
                   });
                 }
               }
-              await tryReleaseFailedStepWriteLock(step.id);
-              store.appendEvent(workflowId, {
-                type: 'step_failed',
-                runId,
-                stepId: step.id,
-                attempt: st.attempt,
-                taskId: st.taskId ?? undefined,
-                dispatchId: st.dispatchId,
-                messageId: message.id,
-                payload: { verdict: st.verdict, reasons: st.reasons },
-              });
+              await finishFailedGate(step.id, st, eventFields);
               changed = true;
               continue;
             }
@@ -2963,7 +2972,7 @@ export async function runCoordinator({
         }
       }
 
-      return changed;
+      return { settled: null, changed };
     }
 
     async function probeActiveSteps() {
@@ -3140,6 +3149,11 @@ export async function runCoordinator({
         if (ev.type === 'gate_failed') {
           recordGateFailureEvidence(ev);
         }
+        return;
+      }
+
+      if (ev.type === 'gate_outcome_unknown' && ev.runId === runId) {
+        applyUnknownGateOutcome(st, ev.payload.reason);
         return;
       }
 
@@ -3500,9 +3514,11 @@ export async function runCoordinator({
         return st && ACTIVE_STEP_STATUSES.has(st.status) && !appliedMessageIds.has(message.id) &&
           matchesMessage(message, st, recordedMessages.has(message.id) ? 'journal' : 'inbox');
       });
-      if (await handleMessages(recovered, true)) {
-        changed = true;
+      const recoveredMessages = await handleMessages(recovered, true);
+      if (recoveredMessages.settled !== null) {
+        return recoveredMessages;
       }
+      changed ||= recoveredMessages.changed;
 
       if (unresolvedReasons.length > 0) {
         return {
@@ -3518,10 +3534,76 @@ export async function runCoordinator({
       return { settled: null, changed };
     }
 
-    function recoverSettlement(events, snapshot, pendingIntents) {
+    function trackPendingGateOutcome(pending, key, ev) {
+      const current = pending.get(key) ?? {};
+      if (ev.type === 'gate_failed' && ev.payload?.passed === false) {
+        pending.set(key, { ...current, failure: ev, latest: ev });
+      } else if (ev.type === 'gate_fix_intent') {
+        pending.set(key, { ...current, intent: ev, latest: ev });
+      } else if (ev.type === 'gate_fix_failed' && current.failure) {
+        const intent = ev.payload?.proven === true ? null : current.intent;
+        pending.set(key, { ...current, intent, fixFailure: ev, latest: ev });
+      } else if (ev.type === 'gate_outcome_unknown') {
+        pending.set(key, { ...current, outcome: ev, latest: ev });
+      } else if (['gate_fix_dispatched', 'step_failed', 'step_retried', 'step_skipped', 'step_accepted', 'step_rejected'].includes(ev.type)) {
+        if (current.failure?.messageId) {
+          appliedMessageIds.add(current.failure.messageId);
+        }
+        pending.delete(key);
+      }
+    }
+
+    async function reconcilePendingGateOutcomes(pending) {
+      for (const { failure, intent, fixFailure, outcome, latest } of pending.values()) {
+        const { stepId } = latest;
+        const st = stepStates.get(stepId);
+        const message = recordedMessages.get(failure?.messageId);
+        if (message && matchesMessage(message, st, 'journal', stepId)) {
+          applyReport(st, parseReport(message.body));
+        }
+        const gateRecord = failure?.payload ?? st.gate;
+        const gateEvidence = gateRecord && formatGateFailure(gateRecord);
+        const requestId = failure?.requestId ?? outcome?.requestId;
+        const eventFields = { messageId: failure?.messageId, requestId };
+        const req = requestId ? { action: 'accept', requestId } : null;
+        if (gateRecord) {
+          st.gate = structuredClone(gateRecord);
+          applyGateFailure(st, gateRecord, gateEvidence);
+        }
+        const unprovenFixFailure = fixFailure && fixFailure.payload?.proven !== true;
+        if (outcome || intent || unprovenFixFailure || gateRecord?.terminationUnconfirmed === true) {
+          let reason = outcome?.payload.reason;
+          if (!reason && intent) {
+            reason = `Gate repair ${intent.payload.mode} outcome is unknown after takeover. See ${intent.payload.specFile}.`;
+          } else if (!reason && unprovenFixFailure) {
+            reason = `${gateEvidence} Gate repair outcome is unknown after takeover: ${fixFailure.payload?.message ?? 'no details recorded'}.`;
+          }
+          reason ??= `${gateEvidence} Gate process tree termination is unconfirmed.`;
+          return settleUnknownGate(stepId, st, reason, {
+            eventFields, recorded: Boolean(outcome), receipts: req ? [{ req, outcome: 'rejected', reason }] : [],
+          });
+        }
+        if (fixFailure) {
+          st.reason = `${gateEvidence} Fix dispatch failed: ${fixFailure.payload.message}`;
+          st.reasons = [st.reason];
+        }
+        await finishFailedGate(stepId, st, eventFields);
+        if (req) {
+          writeReceipt(req, 'rejected', st.reason);
+        }
+      }
+      return null;
+    }
+
+    function recoverSettlement(events, snapshot, pendingIntents, pendingGates) {
       const lastRetrySeq = events.findLast((ev) => ev.type === 'step_retried')?.seq ?? 0;
       const result = store.readLatestResult(workflowId);
       const journal = result?.settlement;
+      const unfinishedGates = [...pendingGates.values()];
+      if (unfinishedGates.some(({ latest }) => latest.seq > (journal?.afterSeq ?? 0))) {
+        return null;
+      }
+      const gateOutcomeSettled = result?.status === 'unknown' && unfinishedGates.some(({ outcome }) => outcome);
       const currentResult = journal?.runId === runId && Number.isSafeInteger(journal.afterSeq) &&
         journal.afterSeq >= lastRetrySeq && journal.afterSeq <= events.length;
       const afterSeq = currentResult ? journal.afterSeq : lastRetrySeq;
@@ -3549,7 +3631,7 @@ export async function runCoordinator({
         !sameResultSteps(result.steps, buildResultSteps(currentBlocked));
       const needsUnknownRecovery = result.status === 'unknown' && !stopped &&
         (pendingIntents.size > 0 || activeSteps().length > 0 || unhandledRequests.length > 0 || stepsChanged);
-      if (finalized && (needsUnknownRecovery || awaitControlActive ||
+      if (finalized && !gateOutcomeSettled && (needsUnknownRecovery || awaitControlActive ||
           unhandledRequests.some((req) => req.action === 'retry'))) {
         if (result.status === 'unknown' && !stopped) {
           preservedUnknown = result;
@@ -3679,6 +3761,7 @@ export async function runCoordinator({
       }
 
       const pendingIntents = new Map();
+      const pendingGates = new Map();
       for (const ev of events) {
         if (ev.type === 'submitted' && typeof ev.time === 'string') {
           workflowStartedAt = ev.time;
@@ -3693,10 +3776,7 @@ export async function runCoordinator({
           }
         } else if (ev.type === 'gate_failed') {
           recordGateFailureEvidence(ev);
-          if (ev.messageId) {
-            appliedMessageIds.add(ev.messageId);
-          }
-        } else if (ev.messageId) {
+        } else if (ev.messageId && ev.type !== 'gate_fix_intent') {
           appliedMessageIds.add(ev.messageId);
         }
         if ((ev.type === 'dispatched' || ev.type === 'intent_adopted' || ev.type === 'gate_fix_dispatched') &&
@@ -3715,6 +3795,10 @@ export async function runCoordinator({
         const stepId = typeof ev.stepId === 'string' ? ev.stepId : null;
         if (stepId && stepStates.has(stepId)) {
           const intentKey = `${stepId}:${ev.attempt ?? 0}`;
+          if (ev.runId === runId) {
+            const gateKey = ev.type === 'gate_fix_dispatched' ? `${stepId}:${ev.attempt - 1}` : intentKey;
+            trackPendingGateOutcome(pendingGates, gateKey, ev);
+          }
           if (ev.type === 'dispatch_intent') {
             pendingIntents.set(intentKey, {
               seq: ev.seq,
@@ -3777,7 +3861,15 @@ export async function runCoordinator({
         st.lockHeld = heldLocks.some((lock) => lock.stepId === id);
       }
 
-      const recoveredSettlement = recoverSettlement(events, snapshot, pendingIntents);
+      for (const [key, { latest }] of pendingGates) {
+        const st = stepStates.get(latest.stepId);
+        if (latest.attempt !== st.attempt || (latest.dispatchId !== undefined && latest.dispatchId !== st.dispatchId) ||
+            (latest.taskId !== undefined && latest.taskId !== st.taskId)) {
+          pendingGates.delete(key);
+        }
+      }
+
+      const recoveredSettlement = recoverSettlement(events, snapshot, pendingIntents, pendingGates);
       if (recoveredSettlement) {
         return recoveredSettlement;
       }
@@ -3813,9 +3905,12 @@ export async function runCoordinator({
         return failTakeoverSetup(error.message);
       }
 
-      const inboxMessages = await loadTakeoverInbox(pendingIntents);
-      if (inboxMessages === null) {
-        return { workflowId, status: 'unknown', runId, result: null };
+      let inboxMessages;
+      if (pendingGates.size === 0) {
+        inboxMessages = await loadTakeoverInbox(pendingIntents);
+        if (inboxMessages === null) {
+          return { workflowId, status: 'unknown', runId, result: null };
+        }
       }
 
       store.appendEvent(workflowId, {
@@ -3848,6 +3943,17 @@ export async function runCoordinator({
         awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
       }
 
+      if (pendingGates.size > 0) {
+        const gateSettlement = await reconcilePendingGateOutcomes(pendingGates);
+        if (gateSettlement !== null) {
+          return gateSettlement;
+        }
+        preservedUnknown = null;
+        inboxMessages = await loadTakeoverInbox(pendingIntents);
+        if (inboxMessages === null) {
+          return { workflowId, status: 'unknown', runId, result: null };
+        }
+      }
       const reconciled = await reconcilePendingIntents(pendingIntents, inboxMessages);
       if (reconciled.settled !== null) {
         return reconciled.settled;
@@ -4018,9 +4124,12 @@ export async function runCoordinator({
         messages = [];
       }
 
-      const msgChanged = await handleMessages(messages);
+      const messageResult = await handleMessages(messages);
+      if (messageResult.settled !== null) {
+        return messageResult.settled;
+      }
       const probeChanged = await probeActiveSteps();
-      if (msgChanged || probeChanged) {
+      if (messageResult.changed || probeChanged) {
         const postMsgEval = evaluateWorkflow();
         if (postMsgEval.settleStatus !== null) {
           const pendingCleanup = await cleanupRetainedAcceptedSteps();

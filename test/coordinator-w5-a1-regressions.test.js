@@ -8,6 +8,7 @@ import { createOrcaClient } from '../src/orca/client.js';
 import { validatePlan } from '../src/plan/index.js';
 import { createStore, createWriteLockManager, newWorkflowId } from '../src/store/index.js';
 import { makeFakeOrca, makeTempHome } from './helpers/index.js';
+import { realWorkerShow } from './helpers/worker-show-fixture.js';
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -1044,6 +1045,84 @@ function takeoverRules(runId, messages = []) {
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } } },
     { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages } } },
   ];
+}
+
+for (const mode of [null, 'follow_up', 'new_dispatch', 'legacy gate_fix_failed']) {
+  test(`gate regression: takeover resolves ${mode ?? 'gate_failed alone'}`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = 'run_gate_crash';
+    const stepId = 'edit';
+    const dispatchId = 'ctx_gate';
+    const taskId = 'task_gate';
+    const terminal = 'term_gate';
+    const current = { runId, stepId, attempt: 1, dispatchId, taskId };
+    const paths = ['src/app.js'];
+    const command = 'node -e "process.exit(3)"';
+    const { store, workflowId } = initWorkflow(temp.home, workspace, {
+      version: 1,
+      steps: [{ id: stepId, agent: 'antigravity', task: 'Edit the application.', access: 'write', paths, accept: 'report', gate: { command } }],
+    });
+    const locks = createWriteLockManager(temp.home);
+    locks.acquire({ workflowId, stepId, attempt: 1, workspaceRoot: workspace, paths, owner: 'old-coordinator' });
+    locks.updateDispatch({ workflowId, stepId, attempt: 1, workspaceRoot: workspace, dispatchId });
+    store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+    store.appendEvent(workflowId, { type: 'dispatched', ...current, payload: { terminal, keptOpen: true } });
+    store.writeSnapshot(workflowId, {
+      status: 'running', runId, coordinatorTerminal: 'term_old',
+      steps: { [stepId]: { status: 'running', ...current, terminal, window: 'retained' } },
+    });
+    const done = {
+      id: 'msg_gate', runId, from: `dispatch:${dispatchId}`, to: 'term_old', type: 'worker_done',
+      payload: { dispatchId, taskId, outcome: 'succeeded', filesModified: [] },
+      body: JSON.stringify({ summary: 'Done', evidence: ['test'], checks: [], blockers: [] }),
+    };
+    store.appendEvent(workflowId, { type: 'message', ...current, messageId: done.id, payload: done });
+    store.appendEvent(workflowId, {
+      type: 'gate_failed', ...current, messageId: done.id,
+      payload: { command, passed: false, exitCode: 3, stdout: '', stderr: '', timedOut: false, error: null },
+    });
+    if (mode === 'legacy gate_fix_failed') {
+      store.appendEvent(workflowId, {
+        type: 'gate_fix_failed', ...current, messageId: done.id, payload: { message: 'Repair worker-start timed out.' },
+      });
+    }
+    const modes = { follow_up: ['follow_up'], new_dispatch: ['follow_up', 'new_dispatch'] }[mode] ?? [];
+    for (const intentMode of modes) {
+      store.appendEvent(workflowId, {
+        type: 'gate_fix_intent', ...current,
+        payload: { mode: intentMode, previousDispatchId: dispatchId, previousTaskId: taskId, specFile: 'gate-fix.md' },
+      });
+    }
+    const show = realWorkerShow({ dispatchId, runId, taskId, terminal, ended: true });
+    show.owned = true;
+    show.liveness = 'exited';
+    show.projection.liveness.verdict = 'exited';
+    const fake = makeFakeOrca([
+      ...takeoverRules(runId, [done]),
+      { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: show }, exitCode: 0 },
+      { match: ['orchestration', 'check'], stderr: 'No more inbox messages.', exitCode: 1 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+    t.after(fake.cleanup);
+
+    const options = { workflowId, home: temp.home, env: fake.env, takeover: true, checkTimeoutMs: 10 };
+    const out = await runCoordinator(options);
+    assert.equal(out.result.steps[stepId].status, mode ? 'unknown' : 'failed');
+    assert.equal(out.status, mode ? 'unknown' : 'failed');
+    assert.equal(locks.list({ workspaceRoot: workspace }).length, mode ? 1 : 0);
+    if (mode) {
+      assert.ok(out.result.pendingCleanup.some(({ hint }) => hint.includes('worker-list')));
+    }
+    assert.deepEqual((await runCoordinator(options)).result, out.result);
+    const { events } = store.readEvents(workflowId);
+    assert.equal(events.filter(({ type }) => type === 'settled').length, 1);
+    assert.equal(events.filter(({ type }) => type === 'step_failed').length, mode ? 0 : 1);
+    const calls = fake.readCalls().map(({ argv }) => argv[1]);
+    assert.equal(calls.includes('worker-start'), false);
+    assert.equal(calls.includes('send'), false);
+    assert.equal(calls.includes('worker-show'), !mode);
+  });
 }
 
 for (const interruptedFile of ['events.jsonl', 'control-receipts.jsonl']) {

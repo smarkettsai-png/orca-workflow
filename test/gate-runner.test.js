@@ -149,6 +149,34 @@ function createFakeChild(pid = 4321) {
   return child;
 }
 
+test('runGate uses a 30-minute default timeout when none is specified', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const child = createFakeChild();
+  const killer = new EventEmitter();
+  let taskkillCalls = 0;
+  const resultPromise = runGate({ command: 'hung-cmd' }, process.cwd(), {
+    platform: 'win32',
+    spawn(cmd) {
+      if (cmd === 'taskkill') {
+        taskkillCalls += 1;
+        return killer;
+      }
+      return child;
+    },
+  });
+
+  t.mock.timers.tick(30 * 60 * 1000 - 1);
+  assert.equal(taskkillCalls, 0);
+  t.mock.timers.tick(1);
+  killer.emit('close', 0, null);
+  child.emit('close', 0);
+  const result = await resultPromise;
+
+  assert.equal(result.timedOut, true);
+  assert.equal(result.error.code, 'ETIMEDOUT');
+  assert.equal(taskkillCalls, 1);
+});
+
 test('runGate awaits Windows taskkill completion before resolving timeout even if child closes early', async () => {
   const child = createFakeChild(4321);
   const killer = new EventEmitter();
@@ -192,14 +220,15 @@ test('runGate awaits Windows taskkill completion before resolving timeout even i
   });
   assert.equal(killerClosed, true);
   assert.equal(child.killCalls, 0);
+  assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
   assert.equal(result.passed, false);
   assert.equal(result.exitCode, null);
   assert.equal(result.timedOut, true);
   assert.equal(result.error.code, 'ETIMEDOUT');
 });
 
-test('runGate falls back to direct kill when Windows taskkill errors, throws, or exits non-zero', async () => {
-  for (const mode of ['error-event', 'sync-throw', 'nonzero-close']) {
+test('runGate reports unconfirmed Windows termination when taskkill fails even if the child exited', async () => {
+  for (const mode of ['error-event', 'sync-throw', 'nonzero-close', 'nonzero-close-after-exit']) {
     const child = createFakeChild(5001);
     const killer = new EventEmitter();
     killer.kill = () => true;
@@ -216,6 +245,9 @@ test('runGate falls back to direct kill when Windows taskkill errors, throws, or
           if (mode === 'error-event') {
             killer.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
           } else {
+            if (mode === 'nonzero-close-after-exit') {
+              child.emit('exit', 0, null);
+            }
             killer.emit('close', 128, null);
           }
         }, 15);
@@ -232,6 +264,7 @@ test('runGate falls back to direct kill when Windows taskkill errors, throws, or
 
     assert.equal(taskkillCalled, true);
     assert.equal(child.killCalls, 1);
+    assert.equal(result.terminationUnconfirmed, true, mode);
     assert.equal(result.passed, false);
     assert.equal(result.exitCode, null);
     assert.equal(result.timedOut, true);
@@ -271,43 +304,136 @@ test('runGate bounds Windows taskkill wait with fallback when taskkill hangs', a
   assert.equal(child.killCalls, 1);
   assert.equal(killer.killCalls, 1);
   assert.equal(killer.unrefCalls, 1);
+  assert.equal(result.terminationUnconfirmed, true);
   assert.equal(result.passed, false);
   assert.equal(result.exitCode, null);
   assert.equal(result.timedOut, true);
   assert.equal(result.error.code, 'ETIMEDOUT');
 });
 
-test('runGate preserves unix process group cleanup on timeout', async () => {
-  for (const shouldThrow of [false, true]) {
+test('runGate waits for the Unix process group to end after SIGTERM', async () => {
+  const child = createFakeChild(5150);
+  let groupAlive = true;
+  const signals = [];
+  const result = await runGate({ command: 'slow-unix', timeoutMs: 5 }, process.cwd(), {
+    platform: 'linux',
+    spawn: () => child,
+    killTimeoutMs: 100,
+    processKill(pid, signal) {
+      assert.equal(pid, -child.pid);
+      if (signal === 0 && !groupAlive) {
+        throw Object.assign(new Error('group ended'), { code: 'ESRCH' });
+      }
+      if (signal !== 0) {
+        signals.push(signal);
+      }
+      if (signal === 'SIGTERM') {
+        child.emit('close', 0);
+        setTimeout(() => { groupAlive = false; }, 10);
+      }
+    },
+  });
+
+  assert.equal(groupAlive, false);
+  assert.deepEqual(signals, ['SIGTERM']);
+  assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
+  assert.equal(result.error.code, 'ETIMEDOUT');
+});
+
+test('runGate sends SIGKILL to a Unix group that ignores SIGTERM and waits for it to end', async () => {
+  const child = createFakeChild(5150);
+  let groupAlive = true;
+  const signals = [];
+  const result = await runGate({ command: 'slow-unix', timeoutMs: 5 }, process.cwd(), {
+    platform: 'linux',
+    spawn: () => child,
+    killTimeoutMs: 35,
+    processKill(pid, signal) {
+      assert.equal(pid, -child.pid);
+      if (signal === 0 && !groupAlive) {
+        throw Object.assign(new Error('group ended'), { code: 'ESRCH' });
+      }
+      if (signal !== 0) {
+        signals.push(signal);
+      }
+      if (signal === 'SIGKILL') {
+        setTimeout(() => { groupAlive = false; }, 10);
+      }
+    },
+  });
+
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(groupAlive, false);
+  assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
+  assert.equal(result.error.code, 'ETIMEDOUT');
+});
+
+for (const endedAt of ['SIGTERM', 'SIGKILL']) {
+  test('runGate never signals a Unix group ID again after ' + endedAt + ' reports ESRCH', async () => {
     const child = createFakeChild(5150);
-    const killCalls = [];
-    let taskkillCalls = 0;
-    const spawn = (cmd) => {
-      if (cmd === 'taskkill') {
-        taskkillCalls += 1;
-      }
-      return child;
-    };
-    const processKill = (pid, signal) => {
-      killCalls.push([pid, signal]);
-      if (shouldThrow) {
-        throw new Error('ESRCH');
-      }
-    };
+    const signals = [];
+    const result = await runGate({ command: 'slow-unix', timeoutMs: 5 }, process.cwd(), {
+      platform: 'linux',
+      spawn: () => child,
+      killTimeoutMs: 20,
+      processKill(pid, signal) {
+        assert.equal(pid, -child.pid);
+        signals.push(signal);
+        if (signal === endedAt) {
+          throw Object.assign(new Error('group ended'), { code: 'ESRCH' });
+        }
+      },
+    });
 
-    const result = await runGate(
-      { command: 'slow-unix', timeoutMs: 20 },
-      process.cwd(),
-      { platform: 'linux', spawn, processKill },
-    );
-
-    assert.deepEqual(killCalls, [[-5150, 'SIGTERM']]);
-    assert.equal(taskkillCalls, 0);
-    assert.equal(child.killCalls, shouldThrow ? 1 : 0);
-    assert.equal(result.passed, false);
-    assert.equal(result.exitCode, null);
-    assert.equal(result.timedOut, true);
+    assert.equal(signals.at(-1), endedAt);
+    assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
     assert.equal(result.error.code, 'ETIMEDOUT');
+  });
+}
+
+test('runGate reports unconfirmed Unix termination when process group probes return EPERM', async () => {
+  const child = createFakeChild(5150);
+  const signals = [];
+  const result = await runGate({ command: 'slow-unix', timeoutMs: 5 }, process.cwd(), {
+    platform: 'linux',
+    spawn: () => child,
+    killTimeoutMs: 20,
+    processKill(pid, signal) {
+      assert.equal(pid, -child.pid);
+      if (signal === 0) {
+        throw Object.assign(new Error('permission denied'), { code: 'EPERM' });
+      }
+      signals.push(signal);
+      if (signal === 'SIGTERM') {
+        child.emit('close', 0);
+      }
+    },
+  });
+
+  assert.equal(result.terminationUnconfirmed, true);
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(result.error.code, 'ETIMEDOUT');
+});
+
+test('runGate kills a real Unix process that ignores SIGTERM before resolving timeout', { skip: process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-gate-unix-kill-'));
+  const pidFile = path.join(dir, 'child.pid');
+  let childPid;
+  try {
+    const script = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const result = await runGate({ command: `exec ${nodeCommand(script)}`, timeoutMs: 1000 }, dir, { killTimeoutMs: 50 });
+    childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(Number.isSafeInteger(childPid) && childPid > 0);
+    assert.throws(() => process.kill(-childPid, 0), { code: 'ESRCH' });
+    assert.equal(Object.hasOwn(result, 'terminationUnconfirmed'), false);
+    assert.equal(result.error.code, 'ETIMEDOUT');
+  } finally {
+    if (childPid) {
+      try {
+        process.kill(-childPid, 'SIGKILL');
+      } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -105,19 +105,32 @@ test('Node gate records nonzero exit evidence and timeout state', async () => {
   }
 });
 
-test('coordinator follows up the original AGY dispatch after a failed gate', async () => {
+test('coordinator follows up the original AGY dispatch after a failed gate', () => assertGateRepair('follow_up'));
+
+test('gate regression: coordinator uses a valid started_fresh receipt without starting another worker', () => assertGateRepair('started_fresh'));
+
+async function assertGateRepair(delivery) {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
   const { store, workflowId } = initGatedWorkflow(temp.home, workspace);
   const initial = doneMessage({ id: 'msg_initial', dispatchId: 'ctx_worker_1', taskId: 'task_worker_1' });
   const fixed = doneMessage({ id: 'msg_fixed', dispatchId: 'ctx_fix_1', taskId: 'task_fix_1' });
+  const fixReceipt = {
+    delivery, dispatchId: 'ctx_fix_1', taskId: 'task_fix_1', runId: 'run_gate_1', state: 'ready', workspace: 'ws::current',
+  };
+  if (delivery === 'follow_up') {
+    fixReceipt.followUpOf = 'ctx_worker_1';
+    fixReceipt.terminal = 'term_worker_1';
+  } else {
+    fixReceipt.terminal = 'term_fix_1';
+  }
   const fake = makeFakeOrca([
     { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId: 'run_gate_1' } }, exitCode: 0 },
     { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId: 'run_gate_1' } }, exitCode: 0 },
     { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId: 'ctx_worker_1', taskId: 'task_worker_1', runId: 'run_gate_1', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_worker_1', workspace: 'ws::current' } }, exitCode: 0 },
     { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0, once: true },
     { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
-    { match: ['orchestration', 'send'], stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_worker_1', dispatchId: 'ctx_fix_1', taskId: 'task_fix_1', runId: 'run_gate_1', state: 'ready', terminal: 'term_worker_1', workspace: 'ws::current' } }, exitCode: 0 },
+    { match: ['orchestration', 'send'], stdout: { ok: true, result: fixReceipt }, exitCode: 0 },
     { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [fixed] } }, exitCode: 0 },
   ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_gate' } });
 
@@ -132,15 +145,17 @@ test('coordinator follows up the original AGY dispatch after a failed gate', asy
     assert.equal(events.filter((event) => event.type === 'gate_failed').length, 1);
     assert.equal(events.filter((event) => event.type === 'gate_passed').length, 1);
     assert.equal(events.filter((event) => event.type === 'gate_fix_dispatched').length, 1);
-    assert.equal(fake.readCalls().filter((call) => call.argv[0] === 'orchestration' && call.argv[1] === 'send').length, 1);
-    const compactCall = fake.readCalls().find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'send');
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((call) => call.argv[0] === 'orchestration' && call.argv[1] === 'send').length, 1);
+    assert.equal(calls.filter((call) => call.argv[1] === 'worker-start').length, 1);
+    const compactCall = calls.find((call) => call.argv[0] === 'terminal' && call.argv[1] === 'send');
     assert.ok(compactCall);
     assert.equal(compactCall.argv[compactCall.argv.indexOf('--text') + 1], '/compact');
   } finally {
     fake.cleanup();
     temp.cleanup();
   }
-});
+}
 
 test('coordinator falls back to one new AGY dispatch when follow-up is unavailable', async () => {
   const temp = makeTempHome();
@@ -201,6 +216,79 @@ function initWorkflow(home, workspace, steps, planExtras = {}) {
     steps: initSteps,
   });
   return { store, workflowId };
+}
+
+const dispatchGone = { ok: false, error: { code: 'dispatch_gone', message: 'Dispatch no longer exists.' } };
+
+for (const [label, sendRule, repairRule, intentModes] of [
+  ['ambiguous follow-up send', { stderr: 'socket closed after submit', exitCode: 1 },
+    { exitCode: 1 }, ['follow_up']],
+  ['ambiguous repair worker-start', { stdout: dispatchGone, exitCode: 1 },
+    { stdout: { ok: false, error: { code: 'outcome_unknown', message: 'Start outcome unknown.' } }, exitCode: 1 },
+    ['follow_up', 'new_dispatch']],
+  ['conflicting repair worker-start receipt', { stdout: dispatchGone, exitCode: 1 }, {
+    stdout: { ok: true, result: { runId: 'run_other', dispatchId: 'ctx_fix', taskId: 'task_fix', state: 'ready', agent: 'antigravity', mode: 'terminal', terminal: 'term_fix', workspace: 'ws::current' } }, exitCode: 0,
+  }, ['follow_up', 'new_dispatch']],
+  ['repair worker-start exit without an error envelope', { stdout: dispatchGone, exitCode: 1 }, {
+    stdout: { ok: true, result: { runId: 'run_uncertain_gate', dispatchId: 'ctx_fix', taskId: 'task_fix', state: 'failed', agent: 'antigravity', mode: 'terminal', terminal: 'term_fix', workspace: 'ws::current' } }, exitCode: 1,
+  }, ['follow_up', 'new_dispatch']],
+  ['conflicting follow-up receipt', {
+    stdout: { ok: true, result: { delivery: 'follow_up', followUpOf: 'ctx_other', dispatchId: 'ctx_fix', taskId: 'task_fix', runId: 'run_uncertain_gate' } }, exitCode: 0,
+  }, { exitCode: 1 }, ['follow_up']],
+]) {
+  test(`gate regression: ${label} preserves the write lock`, async (t) => {
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = 'run_uncertain_gate';
+    const dispatchId = 'ctx_original';
+    const taskId = 'task_original';
+    const terminal = 'term_original';
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+      id: 'edit', agent: 'antigravity', task: 'Edit the application.', access: 'write',
+      paths: ['src/app.js'], accept: 'report', gate: { command: nodeCommand('process.exit(3)') },
+    }]);
+    const initial = doneMessage({ id: 'msg_original', dispatchId, taskId });
+    const fixed = doneMessage({ id: 'msg_repair', dispatchId: 'ctx_fix', taskId: 'task_fix' });
+    const endedShow = realWorkerShow({ dispatchId, runId, taskId, terminal, ended: true });
+    const endedFixShow = realWorkerShow({ dispatchId: 'ctx_fix', runId, taskId: 'task_fix', terminal: 'term_fix', ended: true });
+    for (const show of [endedShow, endedFixShow]) {
+      show.owned = true;
+      show.liveness = 'exited';
+      show.projection.liveness.verdict = 'exited';
+    }
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-start'], stdout: { ok: true, result: { dispatchId, taskId, runId, state: 'ready', agent: 'antigravity', mode: 'terminal', terminal, workspace: 'ws::current', keptOpen: true } }, exitCode: 0, once: true },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [initial] } }, exitCode: 0, once: true },
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+      { match: ['orchestration', 'send'], ...sendRule },
+      { match: ['orchestration', 'worker-start'], ...repairRule },
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_fix'], stdout: { ok: true, result: endedFixShow }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], matchContains: [dispatchId], stdout: { ok: true, result: endedShow }, exitCode: 0 },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [fixed] } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_coord_gate' } });
+    t.after(fake.cleanup);
+
+    const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env });
+    const calls = fake.readCalls();
+    assert.equal(calls.filter((call) => call.argv[1] === 'worker-start').length, intentModes.length);
+    assert.equal(out.status, 'unknown');
+    assert.equal(out.result.steps.edit.status, 'unknown');
+    assert.equal(createWriteLockManager(temp.home).list({ workspaceRoot: workspace }).length, 1);
+    assert.ok(out.result.pendingCleanup.some(({ hint }) => hint.includes('worker-list')));
+    assert.equal(calls.filter((call) => call.argv[1] === 'worker-show').length, 0);
+    const { events } = store.readEvents(workflowId);
+    const intents = events.filter(({ type }) => type === 'gate_fix_intent');
+    assert.deepEqual(intents.map(({ payload }) => payload.mode), intentModes);
+    for (const intent of intents) {
+      assert.deepEqual([intent.runId, intent.stepId, intent.attempt, intent.dispatchId, intent.taskId, intent.messageId],
+        [runId, 'edit', 1, dispatchId, taskId, undefined]);
+      assert.deepEqual([intent.payload.previousDispatchId, intent.payload.previousTaskId], [dispatchId, taskId]);
+      assert.ok(fs.existsSync(intent.payload.specFile));
+    }
+  });
 }
 
 function assertNoReviewState(result, snapshot, events) {

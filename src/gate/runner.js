@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_KILL_TIMEOUT_MS = 5000;
+const GROUP_PROBE_INTERVAL_MS = 20;
+const GROUP_KILL_GRACE_MS = 250;
 
 export function resolveGateCommand(command, platform = process.platform) {
   if (isNonEmptyString(command)) {
@@ -26,7 +29,25 @@ function safeDirectKill(child) {
   } catch {}
 }
 
-function killProcessTree(
+async function waitForProcessGroupEnd(groupPid, processKill, timeoutMs) {
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    try {
+      processKill(groupPid, 0);
+    } catch (error) {
+      if (error.code === 'ESRCH') {
+        return true;
+      }
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, GROUP_PROBE_INTERVAL_MS)));
+  }
+}
+
+async function killProcessTree(
   child,
   {
     platform = process.platform,
@@ -36,7 +57,7 @@ function killProcessTree(
   } = {},
 ) {
   if (!child || typeof child.pid !== 'number') {
-    return Promise.resolve();
+    return false;
   }
   if (platform === 'win32') {
     return new Promise((resolve) => {
@@ -64,7 +85,7 @@ function killProcessTree(
             killer.unref?.();
           } catch {}
         }
-        resolve();
+        resolve(!fallbackDirectKill);
       };
 
       try {
@@ -90,12 +111,27 @@ function killProcessTree(
     });
   }
 
+  const groupPid = -child.pid;
   try {
-    processKill(-child.pid, 'SIGTERM');
-  } catch {
+    processKill(groupPid, 'SIGTERM');
+  } catch (error) {
+    if (error.code === 'ESRCH') {
+      return true;
+    }
     safeDirectKill(child);
   }
-  return Promise.resolve();
+  if (await waitForProcessGroupEnd(groupPid, processKill, killTimeoutMs)) {
+    return true;
+  }
+
+  try {
+    processKill(groupPid, 'SIGKILL');
+  } catch (error) {
+    if (error.code === 'ESRCH') {
+      return true;
+    }
+  }
+  return waitForProcessGroupEnd(groupPid, processKill, GROUP_KILL_GRACE_MS);
 }
 
 function isNonEmptyString(value) {
@@ -113,6 +149,7 @@ function finishResult(result, command, stdout, stderr, timedOut, stdoutTruncated
     ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
     ...(stderrTruncated ? { stderrTruncated: true } : {}),
     ...(timedOut ? { timedOut: true } : {}),
+    ...(result.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
     ...(result.error ? { error: result.error } : {}),
   };
 }
@@ -153,8 +190,8 @@ export function runGate(gate, workspace, options = {}) {
     return Promise.reject(error);
   }
 
-  const timeoutMs = gate.timeoutMs ?? options.timeoutMs;
-  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)) {
+  const timeoutMs = gate.timeoutMs ?? options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     return Promise.reject(new TypeError('gate.timeoutMs must be a positive integer.'));
   }
   const maxOutputBytes = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
@@ -211,28 +248,26 @@ export function runGate(gate, workspace, options = {}) {
       return;
     }
 
-    if (timeoutMs !== undefined) {
-      timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        timedOut = true;
-        try {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        } catch {}
-        killProcessTree(child, {
-          platform,
-          spawnImpl,
-          processKill,
-          killTimeoutMs,
-        }).finally(() => {
-          const error = new Error(`Gate command timed out after ${timeoutMs}ms.`);
-          error.code = 'ETIMEDOUT';
-          finish({ exitCode: null, error });
-        });
-      }, timeoutMs);
-    }
+    timer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      timedOut = true;
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {}
+      killProcessTree(child, {
+        platform,
+        spawnImpl,
+        processKill,
+        killTimeoutMs,
+      }).then((treeEnded) => {
+        const error = new Error(`Gate command timed out after ${timeoutMs}ms.`);
+        error.code = 'ETIMEDOUT';
+        finish({ exitCode: null, error, terminationUnconfirmed: !treeEnded });
+      });
+    }, timeoutMs);
 
     child.stdout?.on('data', (chunk) => appendOutput(stdoutState, chunk, maxOutputBytes));
     child.stdout?.on('error', () => {});

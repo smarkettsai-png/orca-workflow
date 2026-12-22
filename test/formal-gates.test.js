@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { register } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { submitControl } from '../src/control/index.js';
@@ -102,6 +103,92 @@ function takeoverRules(runId, handle = 'term_new') {
   ];
 }
 
+let timeoutCoordinator;
+
+function coordinatorWithUnconfirmedGateTimeout() {
+  if (timeoutCoordinator) return timeoutCoordinator;
+  const suffix = '?gate-timeout-fixture';
+  const runner = `data:text/javascript,${encodeURIComponent(`
+    export const resolveGateCommand = (command) => command;
+    export const runGate = async () => ({
+      passed: false, exitCode: null, stdout: '', stderr: '', timedOut: true,
+      terminationUnconfirmed: true, error: Object.assign(new Error('Gate timed out'), { code: 'ETIMEDOUT' }),
+    });
+  `)}`;
+  const loader = `data:text/javascript,${encodeURIComponent(`
+    let fixture;
+    export function initialize(data) { fixture = data; }
+    export function resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.endsWith(fixture.suffix)) {
+        if (specifier === './run.js') return nextResolve(specifier + fixture.suffix, context);
+        if (specifier === '../gate/runner.js') return { url: fixture.runner, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+  `)}`;
+  register(loader, { data: { runner, suffix } });
+  timeoutCoordinator = import(`../src/coordinator/index.js${suffix}`).then((module) => module.runCoordinator);
+  return timeoutCoordinator;
+}
+
+for (const gatePath of ['report', 'review', 'manual accept']) {
+  test(`gate regression: unconfirmed gate termination during ${gatePath} preserves the write lock`, async (t) => {
+    const runWithTimeout = await coordinatorWithUnconfirmedGateTimeout();
+    const temp = makeTempHome();
+    t.after(temp.cleanup);
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const runId = 'run_gate_timeout';
+    const stepId = 'edit';
+    const dispatchId = 'ctx_gate';
+    const taskId = 'task_gate';
+    const terminal = 'term_gate';
+    const paths = ['src/app.js'];
+    const manual = gatePath === 'manual accept';
+    const agent = gatePath === 'report' ? 'antigravity' : 'copilot';
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [{
+      id: stepId, agent, task: 'Edit the application.', access: 'write', paths,
+      accept: gatePath === 'report' ? 'report' : 'review', gate: { command: 'node --version' },
+    }]);
+    const locks = createWriteLockManager(temp.home);
+    let request;
+    if (manual) {
+      locks.acquire({ workflowId, stepId, attempt: 1, workspaceRoot: workspace, paths, owner: 'old-coordinator' });
+      locks.updateDispatch({ workflowId, stepId, attempt: 1, workspaceRoot: workspace, dispatchId });
+      const current = { runId, stepId, attempt: 1, dispatchId, taskId };
+      store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+      store.appendEvent(workflowId, { type: 'dispatched', ...current, payload: { terminal } });
+      store.appendEvent(workflowId, { type: 'step_awaiting_acceptance', ...current, payload: { verdict: 'needs_review' } });
+      store.writeSnapshot(workflowId, {
+        status: 'waiting', runId, coordinatorTerminal: 'term_old',
+        steps: { [stepId]: { status: 'awaiting_acceptance', ...current, terminal, window: 'open', verdict: 'needs_review' } },
+      });
+      request = await submitControl({ store, workflowId, action: 'accept', stepId });
+    }
+    const fake = makeFakeOrca([
+      ...(manual ? takeoverRules(runId) : [
+        ...startRule(runId), workerStartRule({ runId, dispatchId, taskId, terminal, agent }),
+        checkRule([doneMessage({ id: 'msg_gate', dispatchId, taskId })]),
+      ]),
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-show'], stdout: { ok: true, result: endedWorkerShow({ dispatchId, runId, taskId, terminal }) }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+    t.after(fake.cleanup);
+
+    const out = await runWithTimeout({ workflowId, home: temp.home, env: fake.env, takeover: manual });
+    assert.equal(out.status, 'unknown');
+    assert.equal(out.result.steps[stepId].status, 'unknown');
+    assert.equal(out.result.steps[stepId].gate.terminationUnconfirmed, true);
+    assert.equal(locks.list({ workspaceRoot: workspace }).length, 1);
+    assert.ok(out.result.pendingCleanup.some(({ hint }) => /gate process tree for node --version/.test(hint)));
+    const calls = fake.readCalls().map(({ argv }) => argv.slice(0, 2).join(' '));
+    assert.equal(calls.includes('orchestration send'), false);
+    assert.equal(calls.includes('orchestration worker-show'), false);
+    if (request) {
+      assert.equal(store.readControlReceipts(workflowId).receipts.find(({ requestId }) => requestId === request.requestId)?.outcome, 'rejected');
+    }
+  });
+}
+
 test('FINDING-01: ETIMEDOUT gate failure is non-repairable and fails fast without dispatching repair', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
@@ -113,7 +200,7 @@ test('FINDING-01: ETIMEDOUT gate failure is non-repairable and fails fast withou
     access: 'write',
     paths: ['a.js'],
     accept: 'report',
-    gate: { command: nodeCommand('setTimeout(() => {}, 500)'), timeoutMs: 40 },
+    gate: { command: nodeCommand('setTimeout(() => {}, 5000)'), timeoutMs: 40 },
   }]);
   const runId = 'run_timeout_nonrepairable';
   const fake = makeFakeOrca([
