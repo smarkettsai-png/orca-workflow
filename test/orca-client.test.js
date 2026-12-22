@@ -1198,3 +1198,156 @@ test('compact sends the bounded interactive command to the retained terminal', a
     temp.cleanup();
   }
 });
+
+test('client applies finite default timeouts, preserves overrides and unbounded check wait, and throws ORCA_TIMEOUT', async (t) => {
+  const temp = makeTempHome();
+  const fake = makeFakeOrca(
+    [
+      { match: ['orchestration', 'worker-show'], stdout: WORKER_SHOW_FIXTURE, exitCode: 0 },
+      { match: ['orchestration', 'worker-start'], stdout: WORKER_START_FIXTURE, exitCode: 0 },
+      { match: ['orchestration', 'send'], stdout: SEND_FOLLOW_UP_FIXTURE, exitCode: 0 },
+      { match: ['orchestration', 'check'], stdout: CHECK_FIXTURE, exitCode: 0 },
+      { match: ['terminal', 'send'], stdout: { ok: true, result: { accepted: true } }, exitCode: 0 },
+    ],
+    { env: temp.env },
+  );
+  const hangingFake = makeFakeOrca(
+    [
+      {
+        match: ['orchestration', 'worker-show'],
+        stdout: WORKER_SHOW_FIXTURE,
+        delayMs: 5000,
+        exitCode: 0,
+      },
+    ],
+    { env: temp.env },
+  );
+
+  const originalSetTimeout = globalThis.setTimeout;
+  const scheduled = [];
+  let triggerNextDelayMs = null;
+
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    scheduled.push(delay);
+    const effectiveDelay =
+      triggerNextDelayMs !== null && delay === triggerNextDelayMs ? 20 : delay;
+    return originalSetTimeout(callback, effectiveDelay, ...args);
+  });
+
+  async function captureDelays(fn) {
+    scheduled.length = 0;
+    await fn();
+    return [...scheduled];
+  }
+
+  try {
+    const defaultClient = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+    });
+    const overrideClient = createOrcaClient({
+      argv: resolveOrcaArgv(fake.env),
+      cwd: temp.home,
+      env: fake.env,
+      timeoutMs: 4321,
+    });
+    const specFile = path.join(temp.home, 'spec.md');
+    const bodyFile = path.join(temp.home, 'body.md');
+
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.workerShow({ dispatch: 'ctx_de69d9254a34' })),
+      [120000],
+    );
+    assert.deepEqual(
+      await captureDelays(() =>
+        defaultClient.workerStart({
+          agent: 'antigravity',
+          specFile,
+          worktree: 'current',
+        }),
+      ),
+      [600000],
+    );
+    assert.deepEqual(
+      await captureDelays(() =>
+        defaultClient.send({
+          dispatch: 'ctx_d2f7c001c742',
+          subject: 'Ping',
+          bodyFile,
+        }),
+      ),
+      [600000],
+    );
+
+    assert.deepEqual(
+      await captureDelays(() => overrideClient.workerShow({ dispatch: 'ctx_de69d9254a34' })),
+      [4321],
+    );
+    assert.deepEqual(
+      await captureDelays(() =>
+        overrideClient.workerStart({
+          agent: 'antigravity',
+          specFile,
+          worktree: 'current',
+        }),
+      ),
+      [4321],
+    );
+    assert.deepEqual(
+      await captureDelays(() =>
+        overrideClient.send({
+          dispatch: 'ctx_d2f7c001c742',
+          subject: 'Ping',
+          bodyFile,
+        }),
+      ),
+      [4321],
+    );
+
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.check({ run: 'run_1', wait: true })),
+      [],
+    );
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.check({ run: 'run_1', wait: true, timeoutMs: 2500 })),
+      [17500],
+    );
+    assert.deepEqual(
+      await captureDelays(() => overrideClient.check({ run: 'run_1', wait: true })),
+      [4321],
+    );
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.check({ run: 'run_1' })),
+      [120000],
+    );
+    assert.deepEqual(
+      await captureDelays(() => defaultClient.compact({ terminal: 'term_compact', timeoutMs: 3000 })),
+      [3000],
+    );
+
+    const hangingClient = createOrcaClient({
+      argv: resolveOrcaArgv(hangingFake.env),
+      cwd: temp.home,
+      env: hangingFake.env,
+    });
+    scheduled.length = 0;
+    triggerNextDelayMs = 120000;
+    await assert.rejects(
+      () => hangingClient.workerShow({ dispatch: 'ctx_de69d9254a34' }),
+      (error) => {
+        assert.ok(error instanceof OrcaError);
+        assert.equal(error.code, ORCA_ERROR_CODES.TIMEOUT);
+        assert.equal(error.exitCode, null);
+        assert.equal(error.orcaCode, null);
+        return true;
+      },
+    );
+    triggerNextDelayMs = null;
+    assert.deepEqual(scheduled, [120000]);
+  } finally {
+    hangingFake.cleanup();
+    fake.cleanup();
+    temp.cleanup();
+  }
+});

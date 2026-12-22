@@ -48,6 +48,8 @@ const WORKER_SHOW_OPTIONAL_FIELDS = [
 const WORKER_SHOW_OPTIONAL_RECORDS = new Set(['projection', 'observation', 'terminalResource']);
 const CHECK_MESSAGE_OPTIONAL_STRING_FIELDS = ['from', 'subject', 'body', 'followUp'];
 const CHECK_PROCESS_TIMEOUT_GRACE_MS = 15000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120000;
+const DEFAULT_WORKER_LAUNCH_TIMEOUT_MS = 600000;
 
 export class OrcaError extends Error {
   constructor({ code, message, exitCode = null, stderr = '', orcaCode = null, orcaData = null, result, cause } = {}) {
@@ -1013,7 +1015,12 @@ export function createOrcaClient(options = {}) {
     if (env !== undefined) {
       runOptions.env = env;
     }
-    const effectiveTimeout = timeoutOverride !== undefined ? timeoutOverride : defaultTimeoutMs;
+    const effectiveTimeout =
+      timeoutOverride === null
+        ? defaultTimeoutMs
+        : timeoutOverride !== undefined
+          ? timeoutOverride
+          : (defaultTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS);
     if (effectiveTimeout !== undefined) {
       runOptions.timeoutMs = effectiveTimeout;
     }
@@ -1109,7 +1116,7 @@ export function createOrcaClient(options = {}) {
       }
       args.push('--json');
 
-      const res = await exec(args);
+      const res = await exec(args, defaultTimeoutMs ?? DEFAULT_WORKER_LAUNCH_TIMEOUT_MS);
       const result = parseJsonResult(res, 'worker-start');
       if (result.state === 'failed' || result.state === 'outcome_unknown') {
         throw new OrcaError({
@@ -1155,7 +1162,11 @@ export function createOrcaClient(options = {}) {
       args.push('--json');
 
       const processTimeout =
-        timeoutMs !== undefined ? timeoutMs + CHECK_PROCESS_TIMEOUT_GRACE_MS : undefined;
+        timeoutMs !== undefined
+          ? timeoutMs + CHECK_PROCESS_TIMEOUT_GRACE_MS
+          : params.wait === true
+            ? null
+            : undefined;
       const res = await exec(args, processTimeout);
       const result = parseJsonResult(res, 'check');
       return parseCheck(result, res);
@@ -1183,7 +1194,7 @@ export function createOrcaClient(options = {}) {
         '--json',
       ];
 
-      const res = await exec(args);
+      const res = await exec(args, defaultTimeoutMs ?? DEFAULT_WORKER_LAUNCH_TIMEOUT_MS);
       const result = parseJsonResult(res, 'send');
       return parseSend(result, res);
     },
