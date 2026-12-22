@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
-import { deriveWindowState, isBorrowedOrUnownedWorker, isWorkerProvenEnded } from '../src/coordinator/window.js';
+import { deriveWindowState, isBorrowedOrUnownedWorker, isWorkerProvenEnded, proveWorkerEnded } from '../src/coordinator/window.js';
 import { createOrcaClient } from '../src/orca/client.js';
 import { makeFakeOrca } from './helpers/index.js';
 import { realWorkerShow } from './helpers/worker-show-fixture.js';
+
+const realShowFixture = JSON.parse(
+  fs.readFileSync(new URL('./fixtures/orca-worker-show-real.json', import.meta.url), 'utf8'),
+);
 
 const invalidOutput = { code: 'ORCA_INVALID_OUTPUT' };
 const dispatch = 'ctx_1';
@@ -474,5 +479,124 @@ test('worker-show omits settledRetained proof for unsafe or mismatched follow-up
     const shown = await client.workerShow({ dispatch: 'ctx_599f15ea7522', full: true });
     assert.equal(shown.settledRetained, undefined, label);
     assert.equal(isWorkerProvenEnded(shown), false, label);
+  }
+});
+
+function rawRealShow() {
+  return structuredClone(realShowFixture.result);
+}
+
+test('worker-show parses null terminal on real fixture shape and proves ended only with positive evidence', async (t) => {
+  const ended = rawRealShow();
+  ended.terminal = null;
+  ended.dispatch.terminal = null;
+  ended.worker.terminal = null;
+  delete ended.liveness;
+  delete ended.terminalState;
+  ended.state = 'completed';
+  ended.worker.state = 'completed';
+  ended.observation = { status: 'missing', exactWorker: false };
+  ended.projection = { liveness: { verdict: 'exited' } };
+  ended.terminalResource = {
+    handle: 'term_captured',
+    ownerDispatchId: 'ctx_captured',
+    releaseState: 'released',
+    ownershipState: 'released',
+  };
+
+  const client = fakeClient(t, 'worker-show', ended, ended);
+  const shown = await client.workerShow({ dispatch: 'ctx_captured', full: true });
+  assert.equal(shown.terminal, 'term_captured');
+  assert.equal(shown.liveness, 'exited');
+  assert.equal(shown.terminalState, 'released');
+  assert.deepEqual(shown.observation, { exactWorker: false });
+  assert.equal(shown.settledRetained, undefined);
+  assert.equal(isWorkerProvenEnded(shown), true);
+
+  const proof = await proveWorkerEnded(
+    client,
+    { dispatchId: 'ctx_captured', taskId: 'task_captured', terminal: 'term_captured' },
+    'run_captured',
+    { forStop: true },
+  );
+  assert.equal(proof.ended, true);
+  assert.equal(proof.liveness, 'exited');
+  assert.equal(proof.window, 'released');
+});
+
+test('worker-show treats null optional records with no end evidence as absent and not ended', async (t) => {
+  const absent = rawRealShow();
+  absent.terminal = null;
+  delete absent.liveness;
+  delete absent.terminalState;
+  absent.projection = null;
+  absent.terminalResource = null;
+  absent.observation = null;
+
+  const client = fakeClient(t, 'worker-show', absent, absent);
+  const shown = await client.workerShow({ dispatch: 'ctx_captured', full: true });
+  assert.equal(shown.terminal, 'term_captured');
+  assert.equal(shown.liveness, undefined);
+  assert.equal(shown.terminalState, undefined);
+  assert.equal(shown.observation, undefined);
+  assert.equal(shown.settledRetained, undefined);
+  assert.equal(isWorkerProvenEnded(shown), false);
+
+  const proof = await proveWorkerEnded(
+    client,
+    { dispatchId: 'ctx_captured', taskId: 'task_captured', terminal: 'term_captured' },
+    'run_captured',
+    { forStop: true },
+  );
+  assert.equal(proof.ended, false);
+});
+
+test('worker-show still rejects wrong types, null required records, and conflicting terminal handles', async (t) => {
+  const cases = [
+    ['projection number', (r) => { r.projection = 123; }],
+    ['projection array', (r) => { r.projection = []; }],
+    ['observation number', (r) => { r.observation = 123; }],
+    ['observation array', (r) => { r.observation = []; }],
+    ['terminalResource number', (r) => { r.terminalResource = 123; }],
+    ['terminalResource array', (r) => { r.terminalResource = []; }],
+    ['terminal number', (r) => { r.terminal = 123; }],
+    ['terminal array', (r) => { r.terminal = []; }],
+    ['terminal object null handle', (r) => { r.terminal = { handle: null }; }],
+    ['dispatch null', (r) => { r.dispatch = null; }],
+    ['worker null', (r) => { r.worker = null; }],
+    ['assigneeHandle null', (r) => { r.dispatch.assigneeHandle = null; }],
+    ['agentTerminalHandle null', (r) => { r.worker.agentTerminalHandle = null; }],
+    ['terminalResource handle null', (r) => { r.terminalResource.handle = null; }],
+    ['conflicting worker handle with null terminal', (r) => {
+      r.terminal = null;
+      r.worker.agentTerminalHandle = 'term_other';
+    }],
+    ['conflicting terminalResource handle with null terminal', (r) => {
+      r.terminal = null;
+      r.terminalResource.handle = 'term_other';
+    }],
+  ];
+  const payloads = cases.map(([, mutate]) => {
+    const copy = rawRealShow();
+    mutate(copy);
+    return copy;
+  });
+  const client = fakeClient(t, 'worker-show', ...payloads);
+  for (const [label] of cases) {
+    await assert.rejects(client.workerShow({ dispatch: 'ctx_captured' }), invalidOutput, label);
+  }
+});
+
+test('worker-stop still rejects null terminal and null optional records', async (t) => {
+  const action = { dispatchId: dispatch, state: 'stopped', processAction: 'closed_agent_terminal' };
+  const cases = [
+    ['terminal null', { ...action, terminal: null }],
+    ['projection null', { ...action, projection: null }],
+    ['observation null', { ...action, observation: null }],
+    ['terminalResource null', { ...action, terminalResource: null }],
+  ];
+  const client = fakeClient(t, 'worker-stop', ...cases.map(([, payload]) => payload));
+  for (const [label] of cases) {
+    await assert.rejects(client.workerStop({ dispatch }), invalidOutput, label);
   }
 });

@@ -45,6 +45,7 @@ const WORKER_SHOW_OPTIONAL_FIELDS = [
   'terminalState',
   'waitingOnHuman',
 ];
+const WORKER_SHOW_OPTIONAL_RECORDS = new Set(['projection', 'observation', 'terminalResource']);
 const CHECK_MESSAGE_OPTIONAL_STRING_FIELDS = ['from', 'subject', 'body', 'followUp'];
 const CHECK_PROCESS_TIMEOUT_GRACE_MS = 15000;
 
@@ -557,9 +558,13 @@ function readWorkerResult(result, runResult, command, requestedDispatch) {
   function reject(field) {
     throw invalidOutput(`Orca returned invalid or conflicting ${command} field "${field}".`, runResult, result);
   }
+  const allowNullOptional = command === 'worker-show';
   const { dispatch, worker, projection, observation, terminalResource } = result;
   for (const field of ['dispatch', 'worker', 'projection', 'observation', 'terminalResource']) {
-    if (result[field] !== undefined && !isPlainObject(result[field])) reject(field);
+    const value = result[field];
+    if (value === undefined) continue;
+    if (allowNullOptional && WORKER_SHOW_OPTIONAL_RECORDS.has(field) && value === null) continue;
+    if (!isPlainObject(value)) reject(field);
   }
   function agree(field, values, valid = isNonEmptyString) {
     const present = values.filter((value) => value !== undefined);
@@ -574,6 +579,7 @@ function readWorkerResult(result, runResult, command, requestedDispatch) {
     .map((field) => ({ field, value: record?.[field] })));
   const terminalValues = terminalSources.flatMap(({ field, value }) => {
     if (value === undefined) return [];
+    if (allowNullOptional && field === 'terminal' && value === null) return [];
     if (typeof value === 'string') return [value];
     if (field === 'terminal' && isPlainObject(value) && value.handle === undefined) return [];
     if (field === 'terminal' && isPlainObject(value)) return [value.handle];
@@ -608,6 +614,11 @@ function parseWorkerShow(result, runResult, requestedDispatch) {
       liveness: agree('liveness', [result.liveness, projection?.liveness?.verdict]),
       observation: observation?.exactWorker === true ? observation : undefined,
     };
+  } else {
+    result = { ...result };
+    for (const field of WORKER_SHOW_OPTIONAL_RECORDS) {
+      if (result[field] === null) delete result[field];
+    }
   }
   if (terminalState !== undefined) result.terminalState = terminalState;
   if (observation?.exactWorker === false) result.observation = { exactWorker: false };
