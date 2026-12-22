@@ -8,7 +8,7 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function computeFence(content, minLength = 3) {
+export function computeFence(content, minLength = 3) {
   let maxRun = minLength - 1;
   const matches = content.match(/`+/g);
   if (matches) {
