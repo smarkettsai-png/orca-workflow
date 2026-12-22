@@ -2,6 +2,17 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## Pi 內嵌列表與外部停止偵測 6d81514fa17942a10cf2ebc85db48329760e44ac
+
+Windows 本機執行 `npm test`：578 項，577 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
+
+- CPU 滿載時曾偶發失敗：`npm test` 兩次各 1 項計時測試，`--proof` 一次 V05.3 基線複驗。單獨或完整重跑後皆通過。
+- 真實 Pi 1.11.0 搭配暫存資料已確認：列表顯示、鍵盤移動、停止確認、`stopping` 轉為 `stopped`、點選步驟與流程。停止回條由測試腳本寫入。
+- 工作者在流程外結束的偵測只由 `test/coordinator-worker-ended.test.js` 檢查，未納入模型。
+- 以一筆真實的已停止 Dispatch 確認結束證明成立。
+
+未實際切換到存在的工作者分頁，也未以真實 agy 測試關閉分頁後的偵測。
+
 ## 短標題、停止 gate 與防卡住 ade8e59f1102b09913410645c76270b6f0b9d849
 
 Windows 本機執行 `npm test`：529 項，528 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。

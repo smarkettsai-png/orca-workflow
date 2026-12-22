@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const GROUP = 'lock-worker';
-const SYNC_COMMIT = 'ade8e59f1102b09913410645c76270b6f0b9d849';
+const SYNC_COMMIT = '6d81514fa17942a10cf2ebc85db48329760e44ac';
 const PROOF_MODE = process.argv.includes('--proof');
 const REPO_ROOT = process.cwd();
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
