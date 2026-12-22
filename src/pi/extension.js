@@ -80,6 +80,7 @@ export function createOrcaWorkflowExtension({
   pollMs = 1000,
   orca = null,
   submitControlFn = submitControl,
+  takeoverFn,
 } = {}) {
   const resolvedHome = path.resolve(home ?? resolveHome(env));
   const store = createStore(resolvedHome);
@@ -370,6 +371,7 @@ export function createOrcaWorkflowExtension({
             env,
             home: resolvedHome,
             submitControlFn,
+            takeoverFn,
             onControlSubmitted({ workflowId, action, res, afterVersion }) {
               if (action !== 'retry' && action !== 'resume') {
                 return;
@@ -380,7 +382,7 @@ export function createOrcaWorkflowExtension({
                   return;
                 }
                 watchWorkflow(workflowId, true, {
-                  afterVersion: action === 'retry' ? afterVersion : null,
+                  afterVersion: afterVersion ?? null,
                   pendingRequestId: res?.requestId ?? null,
                 });
               } catch {

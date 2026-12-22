@@ -1285,3 +1285,53 @@ test('Pi p offers takeover confirmation and footer hint for unknown workflow wit
     temp.cleanup();
   }
 });
+
+test('resume passes afterVersion only when current snapshot status is unknown', async () => {
+  const temp = makeTempHome();
+  try {
+    const store = createStore(temp.home);
+    const plan = makeSamplePlan();
+    const recorded = [];
+    for (const status of ['unknown', 'paused', 'running']) {
+      const workflowId = seedWorkflow(store, {
+        sessionId: 'sess_resume_av',
+        status,
+        paused: status === 'paused',
+        plan,
+        steps: {
+          prep: { status: status === 'unknown' ? 'unknown' : 'running', attempt: 1 },
+          impl: { status: 'pending', attempt: 0 },
+          review_step: { status: 'pending', attempt: 0 },
+        },
+        events: [{ type: 'run_bound', runId: 'run_screen', payload: {} }],
+        result: {
+          status: status === 'unknown' ? 'unknown' : 'failed',
+          steps: { prep: { status: 'unknown', verdict: 'unknown', summary: 'V1.', evidence: [] } },
+          reasons: [],
+          pendingCleanup: [],
+          deliveries: [],
+        },
+      });
+      const ctrl = createWorkflowScreenController({
+        store,
+        sessionId: 'sess_resume_av',
+        takeoverFn: async () => ({ previousPaused: false, status, runId: 'run_screen' }),
+        onControlSubmitted: (event) => recorded.push(event),
+      });
+      const idx = ctrl.getState().workflows.findIndex((r) => r.workflowId === workflowId);
+      while (ctrl.getState().listIndex !== idx) {
+        await ctrl.handleKey('down');
+      }
+      await ctrl.handleKey('enter');
+      await ctrl.handleKey('char:p');
+      await ctrl.handleKey('char:y');
+      ctrl.dispose();
+    }
+    assert.deepEqual(
+      recorded.map((e) => e.afterVersion),
+      [1, null, null],
+    );
+  } finally {
+    temp.cleanup();
+  }
+});

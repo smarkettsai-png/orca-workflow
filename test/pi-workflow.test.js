@@ -814,6 +814,168 @@ test('retry delivers version 2 once even when version 2 exists before submitCont
   }
 });
 
+test('screen resume takeover of an unknown workflow re-watches and delivers result version 2 once', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi();
+  const intervals = trackIntervals();
+  let capturedComponent = null;
+  const ctx = {
+    ...createFakeCtx({ sessionId: 'sess_resume_unknown', cwd: temp.home }),
+    ui: {
+      setStatus() {},
+      notify() {},
+      async custom(factory) {
+        return await new Promise((resolve) => {
+          capturedComponent = factory(
+            { terminal: { rows: 24 }, requestRender() {} },
+            { fg: (_color, text) => text },
+            null,
+            (value) => resolve(value),
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_resume_unknown', sessionFile: null },
+      },
+    });
+    store.appendEvent(workflowId, { type: 'run_bound', runId: 'run_ru', payload: {} });
+    store.writeResult(workflowId, {
+      status: 'unknown',
+      steps: {
+        task: { status: 'unknown', verdict: 'unknown', reasons: ['missing receipt'], summary: 'Unknown v1.', evidence: [] },
+      },
+      reasons: ['missing receipt'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_resume_unknown',
+      state: 'intent',
+      at: new Date().toISOString(),
+    });
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_resume_unknown',
+      state: 'delivered',
+      at: new Date().toISOString(),
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'unknown',
+      runId: 'run_ru',
+      coordinatorTerminal: 'term_ru',
+      paused: false,
+      lastSeq: 1,
+      steps: {
+        task: {
+          status: 'unknown',
+          attempt: 1,
+          dispatchId: 'ctx_u1',
+          taskId: 't_u1',
+          reason: 'missing receipt',
+        },
+      },
+    });
+
+    let takeoverCalls = 0;
+    createOrcaWorkflowExtension({
+      env: temp.env,
+      home: temp.home,
+      pollMs: 30,
+      takeoverFn: async () => {
+        takeoverCalls += 1;
+        return { previousPaused: false, status: 'unknown', runId: 'run_ru' };
+      },
+    })(pi);
+
+    pi.handlers.get('session_start')({ reason: 'reload' }, ctx);
+    await intervals.waitTicks(0, 2);
+    assert.equal(pi.messages.length, 0);
+
+    const screenPromise = pi.commands.get('orca-workflow').handler('', ctx);
+    await waitFor(() => capturedComponent !== null, 1000, 'screen mounted');
+    capturedComponent.handleInput('\r');
+    await waitFor(
+      () => capturedComponent.render(140, 24).some((line) => line.includes('p resume (takeover)')),
+      1000,
+      'resume takeover available',
+    );
+    capturedComponent.handleInput('p');
+    await waitFor(
+      () => capturedComponent.render(140, 24).some((line) => line.includes('Resume workflow via takeover')),
+      1000,
+      'resume takeover confirmation shown',
+    );
+    capturedComponent.handleInput('y');
+    await waitFor(() => takeoverCalls === 1, 2000, 'takeover started');
+
+    const ticksBeforeV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksBeforeV2 + 2);
+    assert.equal(pi.messages.length, 0);
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: {
+        task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Resumed v2.', evidence: ['b.js:1'] },
+      },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_ru',
+      coordinatorTerminal: 'term_ru_2',
+      paused: false,
+      lastSeq: 2,
+      steps: {
+        task: {
+          status: 'accepted',
+          attempt: 2,
+          dispatchId: 'ctx_u2',
+          taskId: 't_u2',
+          reason: null,
+        },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'version 2 delivered');
+    const ticksAfterV2 = intervals.currentCount(0);
+    await intervals.waitTicks(0, ticksAfterV2 + 2);
+    assert.equal(pi.messages.length, 1);
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
+    assert.match(pi.messages[0].message.content, /Resumed v2\./);
+
+    capturedComponent.dispose();
+    void screenPromise;
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
 test('package.json pi field lists extension and skill and SKILL.md exists', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.dependencies, undefined);

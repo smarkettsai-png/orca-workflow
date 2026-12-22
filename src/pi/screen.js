@@ -1708,7 +1708,11 @@ export function createWorkflowScreenController({
           }
         }
         const args = { store, workflowId: effect.workflowId, env, home };
-        const afterVersion = effect.action === 'retry' ? store.readLatestResult(effect.workflowId)?.version ?? 0 : null;
+        const resumeUnknown = effect.action === 'resume' &&
+          statusFromSnapshot(store.readSnapshot(effect.workflowId)) === 'unknown';
+        const afterVersion = effect.action === 'retry' || resumeUnknown
+          ? store.readLatestResult(effect.workflowId)?.version ?? 0
+          : null;
         const res = effect.action === 'resume'
           ? await executeResume({ ...args, expectedMode: effect.expectedMode ?? 'control', takeoverFn, submitControlFn })
           : await submitControlFn({
@@ -1948,6 +1952,7 @@ export async function openWorkflowScreen({
   env = process.env,
   home = undefined,
   submitControlFn = submitControl,
+  takeoverFn,
   onControlSubmitted = null,
   refreshMs = 500,
 }) {
@@ -1987,6 +1992,7 @@ export async function openWorkflowScreen({
       env,
       home,
       submitControlFn,
+      takeoverFn,
       onControlSubmitted,
       onChange() {
         tui?.requestRender?.();
