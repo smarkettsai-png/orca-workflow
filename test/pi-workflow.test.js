@@ -76,16 +76,37 @@ function trackIntervals() {
   };
 }
 
-function createFakePi() {
+function createFakePi({ mode = 'auto' } = {}) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
   const messages = [];
+  const pending = [];
+  let activeCtx = null;
+
+  function emitMessageEnd(message, ctx = activeCtx) {
+    const handler = handlers.get('message_end');
+    if (typeof handler === 'function') {
+      return handler({ message }, ctx);
+    }
+    return undefined;
+  }
+
   return {
     tools,
     commands,
     handlers,
     messages,
+    pending,
+    emitMessageEnd,
+    deliverNext(ctx = activeCtx) {
+      const next = pending.shift();
+      if (!next) {
+        return false;
+      }
+      emitMessageEnd({ role: 'custom', ...next.message }, ctx);
+      return true;
+    },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -93,18 +114,32 @@ function createFakePi() {
       commands.set(name, options);
     },
     on(event, handler) {
+      if (event === 'session_start') {
+        handlers.set(event, (evt, ctx) => {
+          activeCtx = ctx;
+          return handler(evt, ctx);
+        });
+        return;
+      }
       handlers.set(event, handler);
     },
     sendMessage(message, options) {
       messages.push({ message, options });
+      if (mode === 'queue') {
+        pending.push({ message, options });
+        return;
+      }
+      queueMicrotask(() => {
+        emitMessageEnd({ role: 'custom', ...message }, activeCtx);
+      });
     },
   };
 }
 
-function createFakeCtx({ sessionId, sessionFile = null, cwd }) {
+function createFakeCtx({ sessionId, sessionFile = null, cwd, isIdle, hasPendingMessages }) {
   const statuses = [];
   const notices = [];
-  return {
+  const ctx = {
     mode: 'tui',
     cwd,
     statuses,
@@ -126,6 +161,13 @@ function createFakeCtx({ sessionId, sessionFile = null, cwd }) {
       },
     },
   };
+  if (typeof isIdle === 'function') {
+    ctx.isIdle = isIdle;
+  }
+  if (typeof hasPendingMessages === 'function') {
+    ctx.hasPendingMessages = hasPendingMessages;
+  }
+  return ctx;
 }
 
 function buildTwoStepRules({ coordinatorHandle, runId }) {
@@ -966,6 +1008,213 @@ test('screen resume takeover of an unknown workflow re-watches and delivers resu
     assert.equal(pi.messages.length, 1);
     assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 2 });
     assert.match(pi.messages[0].message.content, /Resumed v2\./);
+
+    capturedComponent.dispose();
+    void screenPromise;
+  } finally {
+    pi.handlers.get('session_shutdown')?.({}, ctx);
+    intervals.restore();
+    temp.cleanup();
+  }
+});
+
+test('new version settling while older version awaits confirmation is delivered and older message_end does not stop watch', async () => {
+  const temp = makeTempHome();
+  const store = createStore(temp.home);
+  const pi = createFakePi({ mode: 'queue' });
+  const intervals = trackIntervals();
+  let capturedComponent = null;
+  const ctx = {
+    ...createFakeCtx({
+      sessionId: 'sess_new_while_waiting',
+      cwd: temp.home,
+      isIdle: () => false,
+      hasPendingMessages: () => pi.pending.length > 0,
+    }),
+    ui: {
+      setStatus() {},
+      notify() {},
+      async custom(factory) {
+        return await new Promise((resolve) => {
+          capturedComponent = factory(
+            { terminal: { rows: 24 }, requestRender() {} },
+            { fg: (_color, text) => text },
+            null,
+            (value) => resolve(value),
+          );
+        });
+      },
+    },
+  };
+
+  try {
+    const workflowId = newWorkflowId();
+    store.initWorkflow(workflowId, {
+      plan: {
+        version: 1,
+        maxParallel: 1,
+        order: ['task'],
+        steps: [
+          { id: 'task', agent: 'antigravity', task: 'Run check.', access: 'read', accept: 'report', dependsOn: [], paths: [], requiredChecks: [] },
+        ],
+      },
+      source: {
+        submittedAt: new Date().toISOString(),
+        workspaceRoot: temp.home,
+        submitterTerminal: null,
+        host: 'pi',
+        origin: { sessionId: 'sess_new_while_waiting', sessionFile: null },
+      },
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'running',
+      runId: 'run_nww',
+      coordinatorTerminal: 'term_nww',
+      lastSeq: 1,
+      steps: {
+        task: { status: 'running', attempt: 1, dispatchId: 'ctx_n1', taskId: 't_n1', reason: null },
+      },
+    });
+
+    createOrcaWorkflowExtension({
+      env: temp.env,
+      home: temp.home,
+      pollMs: 30,
+      orca: { workerShow: async () => ({ dispatchId: 'ctx_n1', taskId: 't_n1', runId: 'run_nww', liveness: 'exited', terminalState: 'released' }) },
+      submitControlFn: async (args) => {
+        const requestId = 'req_nww_1';
+        store.appendControlRequest(args.workflowId, {
+          requestId,
+          action: args.action,
+          stepId: args.stepId,
+          expectedAttempt: args.expectedAttempt,
+          snapshotSeq: 2,
+          params: args.params,
+        });
+        return { requestId, snapshotSeq: 2, expectedAttempt: args.expectedAttempt };
+      },
+    })(pi);
+
+    pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
+    await intervals.waitTicks(0, 2);
+
+    store.writeResult(workflowId, {
+      status: 'failed',
+      steps: { task: { status: 'failed', verdict: 'failed', reasons: ['err'], summary: 'First v1.', evidence: [] } },
+      reasons: ['err'],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'failed',
+      runId: 'run_nww',
+      coordinatorTerminal: 'term_nww',
+      lastSeq: 2,
+      steps: {
+        task: { status: 'failed', attempt: 1, dispatchId: 'ctx_n1', taskId: 't_n1', reason: 'err', window: 'released' },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 1, 2000, 'v1 queued');
+    assert.deepEqual(pi.messages[0].message.details, { workflowId, version: 1 });
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
+      [[1, 'intent']],
+    );
+
+    const screenPromise = pi.commands.get('orca-workflow').handler('', ctx);
+    await waitFor(() => capturedComponent !== null, 1000, 'screen mounted');
+    capturedComponent.handleInput('\r');
+    await waitFor(
+      () => capturedComponent.render(140, 24).some((line) => line.includes('r retry')),
+      1000,
+      'retry available',
+    );
+    capturedComponent.handleInput('r');
+    capturedComponent.handleInput('y');
+    await waitFor(() => store.readControlRequests(workflowId).requests.length === 1, 2000, 'retry recorded');
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+      ],
+    );
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: { task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Retry v2.', evidence: ['a.js:1'] } },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_nww',
+      coordinatorTerminal: 'term_nww_2',
+      lastSeq: 3,
+      steps: {
+        task: { status: 'accepted', attempt: 2, dispatchId: 'ctx_n2', taskId: 't_n2', reason: null },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 2, 2000, 'v2 queued after v1 confirmed');
+    assert.deepEqual(pi.messages[1].message.details, { workflowId, version: 2 });
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+      ],
+    );
+
+    store.writeResult(workflowId, {
+      status: 'succeeded',
+      steps: { task: { status: 'accepted', verdict: 'passed', reasons: [], summary: 'Retry v3.', evidence: ['b.js:2'] } },
+      reasons: [],
+      pendingCleanup: [],
+      deliveries: [],
+    });
+    store.writeSnapshot(workflowId, {
+      status: 'succeeded',
+      runId: 'run_nww',
+      coordinatorTerminal: 'term_nww_3',
+      lastSeq: 4,
+      steps: {
+        task: { status: 'accepted', attempt: 3, dispatchId: 'ctx_n3', taskId: 't_n3', reason: null },
+      },
+    });
+
+    await waitFor(() => pi.messages.length === 3, 2000, 'v3 queued while v2 still awaiting');
+    assert.deepEqual(pi.messages[2].message.details, { workflowId, version: 3 });
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+        [3, 'intent'],
+        [2, 'delivered'],
+      ],
+    );
+
+    pi.deliverNext(ctx);
+    assert.deepEqual(
+      store.readDeliveryReceipts(workflowId).receipts.map((r) => [r.version, r.state]),
+      [
+        [1, 'intent'],
+        [1, 'delivered'],
+        [2, 'intent'],
+        [3, 'intent'],
+        [2, 'delivered'],
+        [3, 'delivered'],
+      ],
+    );
 
     capturedComponent.dispose();
     void screenPromise;

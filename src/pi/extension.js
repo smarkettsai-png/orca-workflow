@@ -7,7 +7,13 @@ import { createOrcaClient } from '../orca/client.js';
 import { resolveHome } from '../state/home.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 import { createStore } from '../store/index.js';
-import { deliverResult, getDeliveryState } from './delivery.js';
+import {
+  RESULT_CUSTOM_TYPE,
+  confirmDelivery,
+  deliverResult,
+  getDeliveryState,
+  parseResultMessageDetails,
+} from './delivery.js';
 import { formatWorkflowStatusLine } from './format.js';
 import { buildAgentPlan } from './plan.js';
 import { openWorkflowScreen } from './screen.js';
@@ -67,6 +73,13 @@ function matchesSession(source, sessionId) {
   );
 }
 
+function isIdleAndEmpty(ctx) {
+  if (typeof ctx?.isIdle !== 'function' || typeof ctx?.hasPendingMessages !== 'function') {
+    return false;
+  }
+  return ctx.isIdle() === true && ctx.hasPendingMessages() === false;
+}
+
 function formatToolError(error) {
   if (error && typeof error.code === 'string' && error.code.length > 0) {
     return new Error(`${error.code}: ${error.message}`, { cause: error });
@@ -102,12 +115,58 @@ export function createOrcaWorkflowExtension({
     let activeCtx = null;
     let activeSessionId = null;
     let timer = null;
+    let tickSeq = 0;
     const watched = new Map();
 
     function stopTimer() {
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
+      }
+    }
+
+    function shouldDropWatch(workflowId, entry, version) {
+      if (entry.afterVersion !== null || entry.awaitingDelivery !== null) {
+        return false;
+      }
+      try {
+        const snapshot = store.readSnapshot(workflowId);
+        const latestResult = store.readLatestResult(workflowId);
+        if (
+          snapshot !== null &&
+          latestResult !== null &&
+          (!SETTLED_STATUSES.has(snapshot.status) || latestResult.version > version)
+        ) {
+          return false;
+        }
+      } catch {
+        return true;
+      }
+      return true;
+    }
+
+    function checkAwaitingDelivery(workflowId, entry, ctx) {
+      const awaiting = entry.awaitingDelivery;
+      if (awaiting === null) {
+        return;
+      }
+      if (getDeliveryState(store, workflowId, awaiting.version) === 'already') {
+        entry.awaitingDelivery = null;
+        if (shouldDropWatch(workflowId, entry, awaiting.version)) {
+          watched.delete(workflowId);
+        }
+        return;
+      }
+      if (!isIdleAndEmpty(ctx)) {
+        return;
+      }
+      if (!entry.notified) {
+        entry.notified = true;
+        ctx.ui.notify(settledNoticeFor(workflowId, awaiting.status), 'warning');
+      }
+      entry.awaitingDelivery = null;
+      if (shouldDropWatch(workflowId, entry, awaiting.version)) {
+        watched.delete(workflowId);
       }
     }
 
@@ -133,6 +192,7 @@ export function createOrcaWorkflowExtension({
         notified: false,
         afterVersion,
         pendingRequestId,
+        awaitingDelivery: null,
       });
     }
 
@@ -179,6 +239,7 @@ export function createOrcaWorkflowExtension({
       if (activeCtx === null || activeSessionId === null) {
         return;
       }
+      tickSeq += 1;
       const ctx = activeCtx;
       const sessionId = activeSessionId;
 
@@ -211,7 +272,11 @@ export function createOrcaWorkflowExtension({
                     requestId: entry.pendingRequestId,
                   });
                   if (outcome.state === 'rejected') {
-                    watched.delete(workflowId);
+                    entry.afterVersion = null;
+                    entry.pendingRequestId = null;
+                    if (entry.awaitingDelivery === null) {
+                      watched.delete(workflowId);
+                    }
                   }
                 } catch {
                   continue;
@@ -234,6 +299,22 @@ export function createOrcaWorkflowExtension({
           }
 
           if (entry.seenLive) {
+            if (
+              entry.awaitingDelivery !== null &&
+              entry.awaitingDelivery.version === latestResult.version
+            ) {
+              if (
+                getDeliveryState(store, workflowId, latestResult.version) === 'already' ||
+                entry.awaitingDelivery.sentOnTick < tickSeq
+              ) {
+                checkAwaitingDelivery(workflowId, entry, ctx);
+              }
+              continue;
+            }
+            if (entry.awaitingDelivery !== null) {
+              entry.awaitingDelivery = null;
+              entry.notified = false;
+            }
             if (entry.lastSeq !== snapshot.lastSeq) {
               entry.lastSeq = snapshot.lastSeq;
               ctx.ui.setStatus(
@@ -248,7 +329,7 @@ export function createOrcaWorkflowExtension({
               send: (content) =>
                 pi.sendMessage(
                   {
-                    customType: 'orca-workflow-result',
+                    customType: RESULT_CUSTOM_TYPE,
                     content,
                     display: true,
                     details: { workflowId, version: latestResult.version },
@@ -256,6 +337,20 @@ export function createOrcaWorkflowExtension({
                   { deliverAs: 'followUp', triggerTurn: true },
                 ),
             });
+            if (outcome === 'queued') {
+              entry.notified = false;
+              ctx.ui.setStatus(statusKeyFor(workflowId), undefined);
+              if (getDeliveryState(store, workflowId, latestResult.version) === 'already') {
+                watched.delete(workflowId);
+              } else {
+                entry.awaitingDelivery = {
+                  version: latestResult.version,
+                  status: snapshot.status,
+                  sentOnTick: tickSeq,
+                };
+              }
+              continue;
+            }
             if (outcome === 'unconfirmed' && !entry.notified) {
               entry.notified = true;
               ctx.ui.notify(settledNoticeFor(workflowId, snapshot.status), 'warning');
@@ -394,9 +489,73 @@ export function createOrcaWorkflowExtension({
       });
     }
 
+    pi.on('message_end', (event) => {
+      try {
+        if (activeSessionId === null) {
+          return;
+        }
+        const parsed = parseResultMessageDetails(event?.message);
+        if (parsed === null) {
+          return;
+        }
+        const source = store.readSource(parsed.workflowId);
+        if (!matchesSession(source, activeSessionId)) {
+          return;
+        }
+        const outcome = confirmDelivery({
+          store,
+          workflowId: parsed.workflowId,
+          version: parsed.version,
+          sessionId: activeSessionId,
+        });
+        if (outcome === 'unmatched') {
+          return;
+        }
+        const entry = watched.get(parsed.workflowId);
+        if (entry?.awaitingDelivery?.version === parsed.version) {
+          entry.awaitingDelivery = null;
+          if (shouldDropWatch(parsed.workflowId, entry, parsed.version)) {
+            watched.delete(parsed.workflowId);
+          }
+        }
+      } catch {
+        return;
+      }
+    });
+
+    pi.on('agent_settled', (_event, ctx) => {
+      try {
+        if (activeSessionId === null) {
+          return;
+        }
+        const settledCtx = ctx ?? activeCtx;
+        if (settledCtx === null) {
+          return;
+        }
+        for (const [workflowId, entry] of [...watched.entries()]) {
+          try {
+            if (entry.awaitingDelivery === null) {
+              continue;
+            }
+            const source = store.readSource(workflowId);
+            if (!matchesSession(source, activeSessionId)) {
+              watched.delete(workflowId);
+              continue;
+            }
+            checkAwaitingDelivery(workflowId, entry, settledCtx);
+          } catch {
+            continue;
+          }
+        }
+      } catch {
+        return;
+      }
+    });
+
     pi.on('session_start', (event, ctx) => {
       stopTimer();
       watched.clear();
+      tickSeq = 0;
       activeCtx = ctx;
       activeSessionId = ctx.sessionManager.getSessionId() ?? null;
 

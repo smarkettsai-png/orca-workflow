@@ -121,7 +121,7 @@ test('formatResultMessage includes summary, reasons, evidence, cleanup hints, an
   assert.equal(lines[lines.length - 1], 'Full result: ' + cli + ' result wf-abc --json');
 });
 
-test('deliverResult handles none, delivered, already, unconfirmed, and send failure', () => {
+test('deliverResult handles none, queued, unconfirmed, and send failure', () => {
   const temp = makeTempHome();
   try {
     const store = createStore(temp.home);
@@ -162,20 +162,30 @@ test('deliverResult handles none, delivered, already, unconfirmed, and send fail
 
     assert.equal(
       deliverResult({ store, workflowId, sessionId: 'sess_unit', send: (msg) => sent.push(msg) }),
-      'delivered',
+      'queued',
     );
     assert.equal(sent.length, 1);
     assert.match(sent[0], /succeeded/);
 
-    const receiptsAfterDeliver = store.readDeliveryReceipts(workflowId).receipts;
+    const receiptsAfterQueue = store.readDeliveryReceipts(workflowId).receipts;
     assert.deepEqual(
-      receiptsAfterDeliver.map((r) => [r.workflowId, r.version, r.sessionId, r.state]),
-      [
-        [workflowId, 1, 'sess_unit', 'intent'],
-        [workflowId, 1, 'sess_unit', 'delivered'],
-      ],
+      receiptsAfterQueue.map((r) => [r.workflowId, r.version, r.sessionId, r.state]),
+      [[workflowId, 1, 'sess_unit', 'intent']],
     );
 
+    assert.equal(
+      deliverResult({ store, workflowId, sessionId: 'sess_unit', send: (msg) => sent.push(msg) }),
+      'unconfirmed',
+    );
+    assert.equal(sent.length, 1);
+
+    store.appendDeliveryReceipt(workflowId, {
+      workflowId,
+      version: 1,
+      sessionId: 'sess_unit',
+      at: new Date().toISOString(),
+      state: 'delivered',
+    });
     assert.equal(
       deliverResult({ store, workflowId, sessionId: 'sess_unit', send: (msg) => sent.push(msg) }),
       'already',
@@ -261,4 +271,6 @@ test('extensions/orca-workflow.js default export registers OrcaAgent and OrcaWor
   assert.equal(registeredCommands[0].name, 'orca-workflow');
   assert.equal(typeof handlers.get('session_start'), 'function');
   assert.equal(typeof handlers.get('session_shutdown'), 'function');
+  assert.equal(typeof handlers.get('message_end'), 'function');
+  assert.equal(typeof handlers.get('agent_settled'), 'function');
 });
