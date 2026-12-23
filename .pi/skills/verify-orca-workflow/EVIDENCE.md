@@ -2,12 +2,19 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## gate 中停止改為釋放已結算的 worker ead8a6484cca31c6336ea59cd235db7de8a3e874
+
+- `npm test`：606 項，605 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。V06.5 突變目標改指向合併後的停止結果判斷。
+- 實機通過（隔離 home，workflow `20261223t054750282z-0000-64dd5a67a107`）：gate 執行中停止，流程與步驟為 `cancelled`，寫入鎖 1 → 0，gate 程序樹與 worker 分頁皆結束。
+- 模型未涵蓋：`worker-release` 作為停止證明（只有 `test/coordinator-gate.test.js` 與上述實機）。
+
 ## 被擋步驟顯示與回報格式重送 c2f5a4ac6289b648b5241d07694cbeccc72cb42a
 
 - `npm test`：603 項，602 通過，0 失敗，1 略過。
 - `verify.mjs --proof`：exit 0。`checkStaleMessageRetry` 原用無法解析的回報製造失敗，新行為會先要求重送，改用非空 `blockers`。
 - 實機通過：pi-subagents 清單優先取得 `↓`；agy 退出而 shell 仍開著時步驟約 13 秒內判定失敗；寫入鎖等滿 600 秒後逾時、不派工、可重試。
-- 實機失敗：在 AGY gated 步驟的 gate 執行中按停止，gate 程序樹已結束，但流程停在 `unknown`（`stop not proven`），寫入鎖未釋放。尚未修正。
+- 實機失敗（當時）：在 AGY gated 步驟的 gate 執行中按停止，流程停在 `unknown`（`stop not proven`），寫入鎖未釋放。已於下節 `ead8a64` 修正。
 - 模型未涵蓋：回報格式重送（只有 `test/coordinator-report-repair.test.js`）。
 
 ## 階段分組、單行摘要與雙欄彈窗 18ecb2c071f988fe3f5fb061fa4141aa918dd1b9

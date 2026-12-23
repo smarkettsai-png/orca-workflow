@@ -102,8 +102,8 @@ const MUTATIONS = [
     id: 'V06.5',
     file: 'coordinator/run.js',
     description: 'Allow skip on running step even when worker stop is not proven',
-    target: '            if (proof.ended || stopProven(stopResult, st.dispatchId)) {',
-    replacement: '            if (true || proof.ended || stopProven(stopResult, st.dispatchId)) {',
+    target: '            if (stopOutcome.stopped) {',
+    replacement: '            if (true || stopOutcome.stopped) {',
   },
 ];
 
@@ -326,7 +326,7 @@ function main() {
 
     const summary = {
       group: 'gate-control',
-      syncCommit: 'c2f5a4ac6289b648b5241d07694cbeccc72cb42a',
+      syncCommit: 'ead8a6484cca31c6336ea59cd235db7de8a3e874',
       mode: PROOF_MODE ? 'proof' : 'baseline',
       versions: {
         node: process.version,
@@ -355,7 +355,7 @@ try {
 } catch (error) {
   const failure = {
     group: 'gate-control',
-    syncCommit: 'c2f5a4ac6289b648b5241d07694cbeccc72cb42a',
+    syncCommit: 'ead8a6484cca31c6336ea59cd235db7de8a3e874',
     mode: PROOF_MODE ? 'proof' : 'baseline',
     properties: {},
     mutations: [],
