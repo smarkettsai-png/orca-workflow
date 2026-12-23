@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 釋放已關閉的 worker 718679354aafd0061e1112599ebe567482c7fc4a
+
+- `npm test`：617 項，616 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 回歸測試在 `test/cli-release-closed.test.js`；借用、非自有、使用者保留、仍存活的 worker 維持拒絕。
+- 未涵蓋：模型沒有 `inspect --release` 這條路徑。
+
 ## 接管時先等 Orca 回應 check 才派工 719caf6d4dcbd0ea9a6cd2466be4f8571598f1d0
 
 - `npm test`：608 項，607 通過，0 失敗，1 略過。
