@@ -30,7 +30,9 @@ const STOPPABLE_STEP_STATUSES = new Set([
   'awaiting_acceptance',
 ]);
 const UUID_PATTERN = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi;
+const WORKFLOW_ID_PATTERN = /\b\d{8}t\d{9}z-[0-9a-z]{4}-[0-9a-f]{12}\b/gi;
 const RUNTIME_ID_PATTERN = /\b(?:req|run|term|ctx|task|msg|wf|dispatch)_(?=[\w-]*\d)[\w-]+/gi;
+const CROSS_WORKFLOW_REF_ALL = /\b(settled\s+)?workflow\s+"[^"]+"/gi;
 const HIDDEN_ID = '…';
 
 function rowKey(workflowId, stepId = null) {
@@ -94,6 +96,7 @@ function createLabelFormatter({ snapshot, workflowId, requestId }) {
     const text = stripAnsi(value).replace(/\s+/g, ' ').trim();
     return (tokens ? text.replace(tokens, HIDDEN_ID) : text)
       .replace(UUID_PATTERN, HIDDEN_ID)
+      .replace(WORKFLOW_ID_PATTERN, HIDDEN_ID)
       .replace(RUNTIME_ID_PATTERN, HIDDEN_ID);
   };
 }
@@ -109,6 +112,19 @@ function hideIds(value, context) {
       : text.replaceAll(`"${id}"`, () => `"${label}"`);
   }
   return formatLabel(text);
+}
+
+function sanitizeStepReason(value, context) {
+  const raw = stripAnsi(value).replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(
+    CROSS_WORKFLOW_REF_ALL,
+    (_match, settled) => (settled ? 'another settled workflow' : 'another workflow'),
+  );
+  if (cleaned !== raw) {
+    return createLabelFormatter(context)(cleaned);
+  }
+  return hideIds(raw, context);
 }
 
 export function createInlineList({
@@ -233,10 +249,15 @@ export function createInlineList({
         phase: entry.def?.phase,
         dependsOn: entry.def?.dependsOn,
         agent: entry.agent,
+        rawStatus: entry.status,
+        reason: entry.status === 'pending' && typeof entry.snapshot?.reason === 'string'
+          ? sanitizeStepReason(entry.snapshot.reason, { plan, snapshot: workflow.snapshot, workflowId: workflow.id })
+          : null,
         startedAt: entry.snapshot?.startedAt,
         endedAt: entry.snapshot?.endedAt,
       }));
-      const phases = groupWorkflowSteps(plan, steps).map((phase) => ({ ...phase, name: formatLabel(phase.name) }));
+      const phases = groupWorkflowSteps(plan, steps, { settled: SETTLED_STATUSES.has(workflow.status) })
+        .map((phase) => ({ ...phase, name: formatLabel(phase.name) }));
       inspectors.set(workflow.id, {
         ...row,
         phases,
@@ -576,6 +597,7 @@ export function createInlineList({
   function createInspector(workflowId) {
     inspectedId = workflowId;
     confirm = null;
+    if (!inspectors.has(workflowId)) refresh();
     const initial = inspectors.get(workflowId);
     const selection = { pane: 'phases', phaseIndex: Math.max(0, initial.progress.current), stepIndex: 0 };
     const current = () => inspectors.get(workflowId) ?? initial;

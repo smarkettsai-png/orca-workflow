@@ -586,3 +586,156 @@ test('dispose silences a pending jump and a pending stop', async (t) => {
   assert.equal(jumping.refresh(), false);
   assert.equal(jumping.handleMouse({ type: 'click', y: 0, button: 'left' }), undefined);
 });
+
+test('pending steps blocked directly or transitively show blocked and the root blocker title', async (t) => {
+  const world = setup(t);
+  const plan = {
+    version: 1,
+    title: 'Blocked flow',
+    maxParallel: 2,
+    order: ['step_prep', 'step_impl', 'step_review', 'step_cancel', 'step_after_cancel'],
+    steps: [
+      step('step_prep', 'Prepare context'),
+      step('step_impl', 'Edit target file', ['step_prep']),
+      step('step_review', 'Review changes', ['step_impl']),
+      step('step_cancel', 'Check docs'),
+      step('step_after_cancel', 'Publish docs', ['step_cancel']),
+    ],
+  };
+  const id = world.seed({
+    plan,
+    steps: {
+      step_prep: { status: 'failed', attempt: 1, dispatchId: 'ctx_prep1', taskId: 'task_prep1', terminal: 'term_prep1', reason: WORKER_ENDED_REASON },
+      step_impl: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null, reason: 'Dependency "step_prep" failed.' },
+      step_review: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null, reason: 'Dependency "step_impl" is blocked (dependency "step_prep" failed).' },
+      step_cancel: { status: 'cancelled', attempt: 1, dispatchId: 'ctx_c1', taskId: 'task_c1', terminal: 'term_c1' },
+      step_after_cancel: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null },
+    },
+  });
+  const inspector = world.create().createInspector(id);
+  const stage2 = inspector.render(100, 24).join('\n');
+  assert.match(stage2, /2\/5 agents/);
+  assert.match(stage2, /✘ Stage 1\s+2\/2/);
+  assert.match(stage2, /– Stage 2\s+0\/2/);
+  assert.match(stage2, /– Stage 3\s+0\/1/);
+  assert.match(stage2, /– Edit target file · antigravity · blocked by Prepare context/);
+  assert.match(stage2, /– Publish docs · antigravity · blocked by Check docs/);
+  assert.doesNotMatch(stage2, /step_prep|step_cancel/);
+
+  await inspector.handleKey('down');
+  const stage3 = inspector.render(100, 24).join('\n');
+  assert.match(stage3, /– Review changes · antigravity · blocked by Prepare context/);
+  assert.doesNotMatch(stage3, /step_impl|step_prep/);
+});
+
+test('pending steps waiting on a write lock or other reason show waiting without workflow ids', async (t) => {
+  const world = setup(t);
+  const otherWorkflowId = '20261223t004232334z-0000-325867d7adb6';
+  const plan = {
+    version: 1,
+    title: 'Lock wait flow',
+    maxParallel: 3,
+    order: ['step_impl', 'step_cross', 'step_same', 'step_dep', 'step_custom'],
+    steps: [
+      step('step_impl', 'Edit target file'),
+      step('step_cross', 'Update schema'),
+      step('step_same', 'Patch config'),
+      step('step_dep', 'Review changes', ['step_impl']),
+      step('step_custom', 'Notify team'),
+    ],
+  };
+  const makeSteps = (customReason = null) => ({
+    step_impl: { status: 'running', attempt: 1, dispatchId: DISPATCH, taskId: 'task_impl1', terminal: 'term_impl1' },
+    step_cross: {
+      status: 'pending',
+      attempt: 0,
+      dispatchId: null,
+      taskId: null,
+      terminal: null,
+      reason: `Waiting for write lock held by workflow "${otherWorkflowId}" step "other_edit".`,
+    },
+    step_same: {
+      status: 'pending',
+      attempt: 0,
+      dispatchId: null,
+      taskId: null,
+      terminal: null,
+      reason: 'Waiting for write lock held by step "step_impl" (failed).',
+    },
+    step_dep: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null, reason: null },
+    step_custom: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null, reason: customReason },
+  });
+  const id = world.seed({ plan, steps: makeSteps(null) });
+  const list = world.create();
+  const inspector = list.createInspector(id);
+
+  await inspector.handleKey('up');
+  const stage1 = inspector.render(130, 24).join('\n');
+  assert.match(stage1, /◌ Update schema · antigravity · waiting: write lock held by another workflow step "other_edit"/);
+  assert.match(stage1, /◌ Patch config · antigravity · waiting: write lock held by step "Edit target file" \(failed\)/);
+  assert.match(stage1, /· Notify team · antigravity · pending/);
+  assert.equal(stage1.includes(otherWorkflowId), false);
+  assert.doesNotMatch(stage1, /step_impl/);
+
+  world.write(id, { steps: makeSteps('Paused by operator.') });
+  assert.equal(list.refresh(), true);
+  assert.match(inspector.render(130, 24).join('\n'), /◌ Notify team · antigravity · waiting: Paused by operator/);
+
+  await inspector.handleKey('down');
+  const stage2 = inspector.render(130, 24).join('\n');
+  assert.match(stage2, /· Review changes · antigravity · pending/);
+
+  for (let width = 1; width <= 100; width += 1) {
+    assert.ok(inspector.render(width, 16).every((line) => visibleWidth(line) <= width), `width ${width}`);
+  }
+  await inspector.handleKey('up');
+  for (let width = 1; width <= 100; width += 1) {
+    assert.ok(inspector.render(width, 16).every((line) => visibleWidth(line) <= width), `width ${width}`);
+  }
+});
+
+test('settled workflow does not look like it is still waiting while blocked steps still explain why', async (t) => {
+  const world = setup(t);
+  const otherWorkflowId = '20261223t004232334z-0000-325867d7adb6';
+  const plan = {
+    version: 1,
+    title: 'Settled flow',
+    maxParallel: 2,
+    order: ['step_prep', 'step_impl', 'step_stale', 'step_review'],
+    steps: [
+      step('step_prep', 'Prepare context'),
+      step('step_impl', 'Edit target file', ['step_prep']),
+      step('step_stale', 'Sync cache'),
+      step('step_review', 'Review changes', ['step_impl']),
+    ],
+  };
+  const id = world.seed({
+    status: 'failed',
+    plan,
+    steps: {
+      step_prep: { status: 'accepted', attempt: 1, dispatchId: 'ctx_prep1', taskId: 'task_prep1', terminal: 'term_prep1' },
+      step_impl: { status: 'failed', attempt: 1, dispatchId: DISPATCH, taskId: 'task_impl1', terminal: 'term_impl1' },
+      step_stale: {
+        status: 'pending',
+        attempt: 0,
+        dispatchId: null,
+        taskId: null,
+        terminal: null,
+        reason: `Waiting for write lock held by workflow "${otherWorkflowId}" step "other_edit".`,
+      },
+      step_review: { status: 'pending', attempt: 0, dispatchId: null, taskId: null, terminal: null, reason: 'Dependency "step_impl" failed.' },
+    },
+  });
+  const inspector = world.create().createInspector(id);
+  const stage1 = inspector.render(120, 24).join('\n');
+  assert.match(stage1, /2\/4 agents/);
+  assert.match(stage1, /· Sync cache · antigravity · pending/);
+  assert.doesNotMatch(stage1, /waiting|write lock|◌/);
+  assert.equal(stage1.includes(otherWorkflowId), false);
+
+  await inspector.handleKey('down');
+  await inspector.handleKey('down');
+  const stage3 = inspector.render(120, 24).join('\n');
+  assert.match(stage3, /– Stage 3\s+0\/1/);
+  assert.match(stage3, /– Review changes · antigravity · blocked by Edit target file/);
+});
