@@ -100,6 +100,10 @@ export function isStepSettledForWindow(status) {
   return SETTLED_STEP_STATUSES.has(status);
 }
 
+export function isSettledWorkerState(state) {
+  return typeof state === 'string' && SETTLED_WORKER_STATES.has(state.trim().toLowerCase());
+}
+
 export function isBorrowedOrUnownedWorker(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {
     return false;

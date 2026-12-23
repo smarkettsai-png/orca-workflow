@@ -16,6 +16,7 @@ import {
   buildRetainedWorkerProofOptions,
   deriveWindowState,
   isRetentionAllowed,
+  isSettledWorkerState,
   isWorkerProvenEnded,
   isWorkflowRetainedDispatch,
   proveWorkerEnded,
@@ -1879,6 +1880,109 @@ export async function runCoordinator({
         stopResult.processAction === CLOSED_TERMINAL_ACTION;
     }
 
+    async function stopActiveStepWorker(stepId, st, releaseReason) {
+      const allowAutoKeptOpen = canAllowAutoKeptOpenForStop(stepId, st);
+      const proofOptions = {
+        forStop: true,
+        allowAutoKeptOpen,
+        allowReleaseRetained: allowAutoKeptOpen,
+      };
+      const releaseIfOwned = async (candidate, { allowLiveSettled = false } = {}) => {
+        if (!allowAutoKeptOpen || store.isWindowKeptOpen(workflowId, st.terminal)) {
+          return null;
+        }
+        if (!candidate.releasableRetained && !(allowLiveSettled && candidate.authorizedToStop)) {
+          return null;
+        }
+        const releaseResult = await releaseRetainedWorker(st, runId);
+        if (!releaseResult.released) {
+          return { released: false };
+        }
+        store.appendEvent(workflowId, {
+          type: 'worker_released',
+          ...(runId !== null ? { runId } : {}),
+          stepId,
+          attempt: st.attempt,
+          ...(st.taskId !== null ? { taskId: st.taskId } : {}),
+          dispatchId: st.dispatchId,
+          payload: {
+            window: releaseResult.window,
+            releasedBy: workflowId,
+            reason: releaseReason,
+          },
+        });
+        return { released: true, window: releaseResult.window };
+      };
+
+      const proof = await proveWorkerEnded(orca, st, runId, proofOptions);
+      if (proof.ended) {
+        return { stopped: true, window: proof.window };
+      }
+
+      const errors = proof.error === undefined ? [] : [proof.error];
+      const canCallStop = proof.authorizedToStop &&
+        (!allowAutoKeptOpen || !store.isWindowKeptOpen(workflowId, st.terminal));
+      if (!canCallStop) {
+        const released = await releaseIfOwned(proof);
+        if (released?.released) {
+          return { stopped: true, window: released.window };
+        }
+        return { stopped: false, errors, stopAttempted: false };
+      }
+
+      let stopResult;
+      try {
+        stopResult = await orca.workerStop({ dispatch: st.dispatchId });
+      } catch (error) {
+        errors.push(error?.message);
+        const proof2 = await proveWorkerEnded(orca, st, runId, proofOptions);
+        if (proof2.ended) {
+          return { stopped: true, window: proof2.window };
+        }
+        if (proof2.error !== undefined) {
+          errors.push(proof2.error);
+        }
+        return { stopped: false, errors, stopAttempted: true };
+      }
+
+      if (stopProven(stopResult, st.dispatchId)) {
+        return { stopped: true, window: 'released' };
+      }
+
+      const proof2 = await proveWorkerEnded(orca, st, runId, proofOptions);
+      if (proof2.ended) {
+        return { stopped: true, window: proof2.window };
+      }
+      if (proof2.error !== undefined) {
+        errors.push(proof2.error);
+      }
+
+      const settledNoClose =
+        stopResult?.dispatchId === st.dispatchId &&
+        stopResult?.processAction === 'none' &&
+        isSettledWorkerState(stopResult?.state);
+      const released = await releaseIfOwned(proof2, { allowLiveSettled: settledNoClose });
+      if (released?.released) {
+        return { stopped: true, window: released.window };
+      }
+      if (released && !released.released) {
+        const proof3 = await proveWorkerEnded(orca, st, runId, proofOptions);
+        if (proof3.ended) {
+          return { stopped: true, window: proof3.window };
+        }
+        if (proof3.error !== undefined) {
+          errors.push(proof3.error);
+        }
+      }
+
+      return {
+        stopped: false,
+        errors,
+        stopAttempted: true,
+        processAction: stopResult?.processAction,
+      };
+    }
+
     function currentStopScopeActiveList() {
       const list = [];
       for (const [stepId, st] of stepStates) {
@@ -1974,49 +2078,15 @@ export async function runCoordinator({
       const pendingCleanup = [];
       const stopErrors = [];
       for (const [stepId, st] of active) {
-        const allowAutoKeptOpen = canAllowAutoKeptOpenForStop(stepId, st);
-        const proof = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
-        if (proof.ended) {
+        const stopOutcome = await stopActiveStepWorker(stepId, st, 'workflow_stopped');
+        if (stopOutcome.stopped) {
           cancelStep(st, stopReason);
-          st.window = proof.window;
+          st.window = stopOutcome.window;
           releaseStepWriteLock(stepId);
           continue;
         }
 
-        const stepErrors = proof.error === undefined ? [] : [proof.error];
-        let stopAttempted = false;
-        let stopProvenResult = false;
-        if (proof.authorizedToStop && (!allowAutoKeptOpen || !store.isWindowKeptOpen(workflowId, st.terminal))) {
-          stopAttempted = true;
-          try {
-            const stopResult = await orca.workerStop({ dispatch: st.dispatchId });
-            stopProvenResult = stopProven(stopResult, st.dispatchId);
-          } catch (error) {
-            stepErrors.push(error?.message);
-          }
-        }
-
-        if (stopProvenResult) {
-          cancelStep(st, stopReason);
-          st.window = 'released';
-          releaseStepWriteLock(stepId);
-          continue;
-        }
-
-        if (stopAttempted) {
-          const proof2 = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
-          if (proof2.ended) {
-            cancelStep(st, stopReason);
-            st.window = proof2.window;
-            releaseStepWriteLock(stepId);
-            continue;
-          }
-          if (proof2.error !== undefined) {
-            stepErrors.push(proof2.error);
-          }
-        }
-
-        const uniqueStepErrors = [...new Set(stepErrors.filter((error) => error !== undefined))];
+        const uniqueStepErrors = [...new Set(stopOutcome.errors.filter((error) => error !== undefined))];
         st.reason = 'stop not proven';
         st.reasons = [st.reason, ...uniqueStepErrors];
         stopErrors.push(...uniqueStepErrors);
@@ -2634,48 +2704,14 @@ export async function runCoordinator({
             continue;
           }
           if (ACTIVE_STEP_STATUSES.has(st.status)) {
-            const allowAutoKeptOpen = canAllowAutoKeptOpenForStop(req.stepId, st);
-            const proof = await proveWorkerEnded(orca, st, runId, { forStop: true, allowAutoKeptOpen });
-            const canCallStop = proof.authorizedToStop &&
-              (!allowAutoKeptOpen || !store.isWindowKeptOpen(workflowId, st.terminal));
-            if (!proof.ended && !canCallStop) {
-              store.appendEvent(workflowId, {
-                type: 'step_skip_rejected',
-                ...(runId !== null ? { runId } : {}),
-                stepId: req.stepId,
-                attempt: st.attempt,
-                requestId: req.requestId,
-                payload: { reason: 'stop not proven' },
-              });
-              writeReceipt(req, 'rejected', 'stop not proven');
-              continue;
-            }
-            let stopResult;
-            try {
-              if (canCallStop) {
-                stopResult = await orca.workerStop({ dispatch: st.dispatchId });
-              }
-            } catch (error) {
-              store.appendEvent(workflowId, {
-                type: 'step_skip_rejected',
-                ...(runId !== null ? { runId } : {}),
-                stepId: req.stepId,
-                attempt: st.attempt,
-                requestId: req.requestId,
-                taskId: st.taskId ?? undefined,
-                dispatchId: st.dispatchId,
-                payload: { reason: 'stop not proven', message: error.message },
-              });
-              writeReceipt(req, 'rejected', 'stop not proven');
-              continue;
-            }
-            if (proof.ended || stopProven(stopResult, st.dispatchId)) {
+            const stopOutcome = await stopActiveStepWorker(req.stepId, st, 'step_skipped');
+            if (stopOutcome.stopped) {
               const skipReason = 'Skipped by user request.';
               st.status = 'skipped';
               st.reason = skipReason;
               st.reasons = [skipReason];
               st.endedAt = new Date().toISOString();
-              st.window = proof.ended ? proof.window : 'released';
+              st.window = stopOutcome.window;
               st.question = null;
               st.stalled = false;
               releaseStepWriteLock(req.stepId);
@@ -2693,15 +2729,21 @@ export async function runCoordinator({
               changed = true;
               continue;
             }
+            const rejectPayload = { reason: 'stop not proven' };
+            if (stopOutcome.stopAttempted && stopOutcome.errors.length > 0 && stopOutcome.processAction === undefined) {
+              rejectPayload.message = stopOutcome.errors[0];
+            } else if (stopOutcome.processAction !== undefined) {
+              rejectPayload.processAction = stopOutcome.processAction;
+            }
             store.appendEvent(workflowId, {
               type: 'step_skip_rejected',
               ...(runId !== null ? { runId } : {}),
               stepId: req.stepId,
               attempt: st.attempt,
               requestId: req.requestId,
-              ...(st.taskId !== null ? { taskId: st.taskId } : {}),
-              dispatchId: st.dispatchId,
-              payload: { reason: 'stop not proven', processAction: stopResult?.processAction },
+              ...(stopOutcome.stopAttempted && st.taskId !== null ? { taskId: st.taskId } : {}),
+              ...(stopOutcome.stopAttempted ? { dispatchId: st.dispatchId } : {}),
+              payload: rejectPayload,
             });
             writeReceipt(req, 'rejected', 'stop not proven');
             continue;

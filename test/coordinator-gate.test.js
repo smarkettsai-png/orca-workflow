@@ -2533,6 +2533,275 @@ test('stop refuses user-kept or borrowed auto-kept gated AGY terminals', async (
   }
 });
 
+test('stop and active-step skip close owned auto-kept gated AGY write step via worker-release when worker-stop returns alreadySettled', async () => {
+  for (const mode of ['stop_during_gate', 'skip_after_gate_deferred', 'stop_active_settled', 'skip_active_settled', 'stop_already_released']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const writeLocks = createWriteLockManager(temp.home);
+    const runId = `run_already_settled_${mode}`;
+    const gateMarker = path.join(workspace, `gate-${mode}.started`);
+    const isGateStop = mode === 'stop_during_gate';
+    const isDeferredSkip = mode === 'skip_after_gate_deferred';
+    const gateCmd = isGateStop
+      ? nodeCommand(`require('node:fs').writeFileSync(${JSON.stringify(gateMarker)}, '1'); setTimeout(() => process.exit(0), 10000);`)
+      : isDeferredSkip
+        ? nodeCommand(`require('node:fs').writeFileSync(${JSON.stringify(gateMarker)}, '1'); process.exit(2);`)
+        : nodeCommand('process.exit(0)');
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [
+      {
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Gated AGY write step.',
+        access: 'write',
+        paths: ['src/edit.js'],
+        accept: 'report',
+        gate: { command: gateCmd },
+      },
+    ]);
+    const showResult = realSettledLiveRetainedShow({ dispatchId: 'ctx_1', taskId: 'task_1', runId, terminal: 'term_1' });
+    const done = doneMessage({ id: `m_${mode}`, dispatchId: 'ctx_1', taskId: 'task_1' });
+    const baseRules = [
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      workerStartKeptOpenRule(runId, 'ctx_1', 'task_1', 'term_1'),
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1', '--full'], stdout: { ok: true, result: showResult }, exitCode: 0 },
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'succeeded', alreadySettled: true, processAction: 'none' } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-release'], matchContains: ['ctx_1'], stdout: { ok: true, result: mode === 'stop_already_released'
+        ? { dispatchId: 'ctx_1', state: 'already_released', processAction: 'none', archive: 'none' }
+        : { dispatchId: 'ctx_1', state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } }, exitCode: 0 },
+    ];
+    const checkRule = (messages) => ({ match: ['orchestration', 'check'], stdout: { ok: true, result: { messages } }, exitCode: 0 });
+    const fake = makeFakeOrca([
+      ...baseRules,
+      isGateStop
+        ? { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [done] } }, exitCode: 0 }
+        : checkRule([]),
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_${mode}` } });
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+    let settled = false;
+    runPromise.finally(() => { settled = true; });
+    try {
+      const runningSnap = await waitForCondition(() => {
+        const snap = store.readSnapshot(workflowId);
+        return snap?.steps?.edit?.status === 'running' ? snap : null;
+      }, `${mode} running`);
+      assert.equal(runningSnap.steps.edit.window, 'retained', mode);
+      assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1, mode);
+
+      if (isGateStop) {
+        await waitForCondition(() => fs.existsSync(gateMarker), `${mode} gate started`);
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'cancelled', mode);
+        assert.equal(out.result.steps.edit.status, 'cancelled', mode);
+        assert.equal(out.result.steps.edit.window, 'released', mode);
+        assert.deepEqual(out.result.pendingCleanup, [], mode);
+      } else if (isDeferredSkip) {
+        await submitControl({ store, workflowId, action: 'pause' });
+        await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'paused'), `${mode} paused`);
+        writeScenario(fake.scenarioPath, [
+          ...baseRules,
+          { match: ['orchestration', 'check'], once: true, stdout: { ok: true, result: { messages: [done] } }, exitCode: 0 },
+          checkRule([]),
+        ]);
+        await waitForCondition(() => store.readEvents(workflowId).events.some((e) => e.type === 'gate_failed'), `${mode} gate failed`);
+        await submitControl({ store, workflowId, action: 'skip', stepId: 'edit', expectedAttempt: runningSnap.steps.edit.attempt });
+        const out = await runPromise;
+        assert.equal(out.status, 'failed', mode);
+        assert.equal(out.result.steps.edit.status, 'skipped', mode);
+        assert.equal(out.result.steps.edit.window, 'released', mode);
+      } else if (mode === 'skip_active_settled') {
+        await submitControl({ store, workflowId, action: 'skip', stepId: 'edit', expectedAttempt: runningSnap.steps.edit.attempt });
+        const out = await runPromise;
+        assert.equal(out.status, 'failed', mode);
+        assert.equal(out.result.steps.edit.status, 'skipped', mode);
+        assert.equal(out.result.steps.edit.window, 'released', mode);
+      } else {
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'cancelled', mode);
+        assert.equal(out.result.steps.edit.status, 'cancelled', mode);
+        assert.equal(out.result.steps.edit.window, 'released', mode);
+        assert.deepEqual(out.result.pendingCleanup, [], mode);
+      }
+
+      assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 0, mode);
+      const calls = fake.readCalls();
+      assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 1, mode);
+      assert.equal(calls.filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release').length, 1, mode);
+      assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'worker_released' && e.dispatchId === 'ctx_1').length, 1, mode);
+    } finally {
+      if (!settled) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('stop and active-step skip keep write lock when alreadySettled worker-release is refused or failed', async () => {
+  const cases = [
+    { name: 'release_retained', action: 'stop', release: { ok: true, result: { dispatchId: 'ctx_1', state: 'retained', reason: 'ownership_transferred', processAction: 'none', archive: 'none' } }, exitCode: 0 },
+    { name: 'release_error', action: 'stop', release: { ok: false, error: { code: 'busy', message: 'refused' } }, exitCode: 1 },
+    { name: 'release_wrong_dispatch', action: 'stop', release: { ok: true, result: { dispatchId: 'ctx_other', state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } }, exitCode: 0 },
+    { name: 'skip_release_retained', action: 'skip', release: { ok: true, result: { dispatchId: 'ctx_1', state: 'retained', reason: 'ownership_transferred', processAction: 'none', archive: 'none' } }, exitCode: 0 },
+  ];
+  for (const tc of cases) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const writeLocks = createWriteLockManager(temp.home);
+    const runId = `run_rel_fail_${tc.name}`;
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [
+      {
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Gated AGY write step.',
+        access: 'write',
+        paths: ['src/edit.js'],
+        accept: 'report',
+        gate: { command: nodeCommand('process.exit(0)') },
+      },
+    ]);
+    const showResult = realSettledLiveRetainedShow({ dispatchId: 'ctx_1', taskId: 'task_1', runId, terminal: 'term_1' });
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      workerStartKeptOpenRule(runId, 'ctx_1', 'task_1', 'term_1'),
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1', '--full'], stdout: { ok: true, result: showResult }, exitCode: 0 },
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'succeeded', alreadySettled: true, processAction: 'none' } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-release'], matchContains: ['ctx_1'], stdout: tc.release, exitCode: tc.exitCode },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_${tc.name}` } });
+    const runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+    let settled = false;
+    runPromise.finally(() => { settled = true; });
+    try {
+      const runningSnap = await waitForCondition(() => {
+        const snap = store.readSnapshot(workflowId);
+        return snap?.steps?.edit?.status === 'running' ? snap : null;
+      }, `${tc.name} running`);
+      if (tc.action === 'skip') {
+        const { requestId: reqId } = await submitControl({ store, workflowId, action: 'skip', stepId: 'edit', expectedAttempt: runningSnap.steps.edit.attempt });
+        await waitForCondition(() => store.readControlReceipts(workflowId).receipts.some((r) => r.requestId === reqId), `${tc.name} skip receipt`);
+        const receipt = store.readControlReceipts(workflowId).receipts.find((r) => r.requestId === reqId);
+        assert.equal(receipt.outcome, 'rejected', tc.name);
+        assert.equal(receipt.reason, 'stop not proven', tc.name);
+        assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1, tc.name);
+        assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'worker_released').length, 0, tc.name);
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'unknown', tc.name);
+        assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1, tc.name);
+      } else {
+        await submitControl({ store, workflowId, action: 'stop' });
+        const out = await runPromise;
+        assert.equal(out.status, 'unknown', tc.name);
+        assert.equal(out.result.steps.edit.status, 'running', tc.name);
+        assert.ok(out.result.steps.edit.reasons.includes('stop not proven'), tc.name);
+        assert.ok(out.result.reasons.includes('stop not proven'), tc.name);
+        assert.deepEqual(out.result.pendingCleanup.map((e) => e.dispatchId), ['ctx_1'], tc.name);
+        assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1, tc.name);
+        assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'worker_released').length, 0, tc.name);
+      }
+      assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release').length >= 1, true, tc.name);
+    } finally {
+      if (!settled) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
+test('stop never releases user-kept, borrowed, unowned, or inexact auto-kept write step and keeps write lock', async () => {
+  for (const mode of ['user_keep_store', 'user_keep_event', 'borrowed', 'unowned', 'inexact']) {
+    const temp = makeTempHome();
+    const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+    const writeLocks = createWriteLockManager(temp.home);
+    const runId = `run_protect_write_${mode}`;
+    const { store, workflowId } = initWorkflow(temp.home, workspace, [
+      {
+        id: 'edit',
+        agent: 'antigravity',
+        task: 'Gated AGY write step.',
+        access: 'write',
+        paths: ['src/edit.js'],
+        accept: 'report',
+        gate: { command: nodeCommand('process.exit(0)') },
+      },
+    ]);
+    const showResult = realSettledLiveRetainedShow({ dispatchId: 'ctx_1', taskId: 'task_1', runId, terminal: 'term_1' });
+    if (mode === 'borrowed') {
+      showResult.borrowed = true;
+    } else if (mode === 'unowned') {
+      showResult.terminalResource.ownershipState = 'borrowed';
+    } else if (mode === 'inexact') {
+      showResult.observation.exactWorker = false;
+    }
+    const fake = makeFakeOrca([
+      { match: ['orchestration', 'run-create'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+      workerStartKeptOpenRule(runId, 'ctx_1', 'task_1', 'term_1'),
+      { match: ['orchestration', 'worker-show'], matchContains: ['ctx_1', '--full'], stdout: { ok: true, result: showResult }, exitCode: 0 },
+      { match: ['orchestration', 'worker-stop'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'succeeded', alreadySettled: true, processAction: 'none' } }, exitCode: 0 },
+      { match: ['orchestration', 'worker-release'], matchContains: ['ctx_1'], stdout: { ok: true, result: { dispatchId: 'ctx_1', state: 'released', processAction: 'closed_agent_terminal', archive: 'none' } }, exitCode: 0 },
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: `term_coord_pw_${mode}` } });
+    let runPromise = null;
+    let settled = true;
+    try {
+      if (mode === 'user_keep_event') {
+        writeLocks.acquire({
+          workflowId, stepId: 'edit', attempt: 1, dispatchId: 'ctx_1',
+          workspaceRoot: workspace, paths: ['src/edit.js'], owner: 'prev-coordinator',
+        });
+        store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_prev' } });
+        store.appendEvent(workflowId, { type: 'dispatch_intent', runId, stepId: 'edit', attempt: 1, agent: 'antigravity', payload: { specFile: 'spec.md' } });
+        store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', agent: 'antigravity', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', workspace: 'ws::current', agent: 'antigravity', keptOpen: true } });
+        store.appendEvent(workflowId, { type: 'window_kept_open', runId, stepId: 'edit', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', payload: { window: 'retained' } });
+        store.writeSnapshot(workflowId, {
+          status: 'running',
+          runId,
+          coordinatorTerminal: 'term_prev',
+          steps: {
+            edit: { status: 'running', attempt: 1, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', window: 'retained', lockHeld: true, reason: null },
+          },
+        });
+        settled = false;
+        runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+        runPromise.finally(() => { settled = true; });
+        await waitForCondition(() => store.readSnapshot(workflowId)?.coordinatorTerminal === `term_coord_pw_${mode}`, `${mode} resumed`);
+      } else {
+        settled = false;
+        runPromise = runCoordinator({ workflowId, home: temp.home, env: fake.env, checkTimeoutMs: 60 });
+        runPromise.finally(() => { settled = true; });
+        await waitForCondition(() => store.readSnapshot(workflowId)?.steps?.edit?.status === 'running', `${mode} running`);
+        if (mode === 'user_keep_store') {
+          store.keepWindowOpen(workflowId, 'term_1');
+        }
+      }
+      await submitControl({ store, workflowId, action: 'stop' });
+      const out = await runPromise;
+      assert.equal(out.status, 'unknown', mode);
+      assert.equal(out.result.steps.edit.status, 'running', mode);
+      assert.equal(writeLocks.list({ workspaceRoot: workspace }).length, 1, mode);
+      assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-stop').length, 0, mode);
+      assert.equal(fake.readCalls().filter((c) => c.argv[0] === 'orchestration' && c.argv[1] === 'worker-release').length, 0, mode);
+    } finally {
+      if (!settled && runPromise) {
+        await submitControl({ store, workflowId, action: 'stop' }).catch(() => {});
+        await Promise.race([Promise.allSettled([runPromise]), sleep(3000)]);
+      }
+      fake.cleanup();
+      temp.cleanup();
+    }
+  }
+});
+
 test('stop releases retained accepted gated AGY step on cancelled settle and merges pendingCleanup without duplicates', async () => {
   for (const mode of ['cancelled_release', 'unknown_merge', 'no_active_report_failure']) {
     const temp = makeTempHome();
