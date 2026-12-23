@@ -9,11 +9,11 @@
     "test": "node --test \"test/**/*.test.js\""
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15"
   },
   "pi": {
     "extensions": [
-      "./extensions/orca-workflow.js"
+      "./extensions/orca-workflow.ts"
     ],
     "skills": [
       "./skills/orca-workflow"

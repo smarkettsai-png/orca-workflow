@@ -44,7 +44,7 @@
 
 ## 需求
 
-- Node.js 22 以上
+- Node.js 22.15 以上（執行測試需要 22.18 以上）
 - Orca，`orca` 指令可在 PATH 找到
 - 要使用的代理已安裝在 Orca，例如 `antigravity`
 
@@ -56,7 +56,7 @@
 pi install git:github.com/smarkettsai-png/orca-workflow
 ```
 
-裝好後在 Pi 執行 `/reload`。套件會被 clone 到 `~/.pi/agent/git/github.com/smarkettsai-png/orca-workflow`，Pi 載入其中的 `extensions/orca-workflow.js`，並提供 `OrcaAgent` 工具。之後可用 `pi update --extensions` 更新。
+裝好後在 Pi 執行 `/reload`。套件會被 clone 到 `~/.pi/agent/git/github.com/smarkettsai-png/orca-workflow`，Pi 載入其中的 `extensions/orca-workflow.ts`，並提供 `OrcaAgent` 工具。之後可用 `pi update --extensions` 更新，再執行 `/reload` 就會載入新版。從入口檔還是 `extensions/orca-workflow.js` 的舊版更新時，要重開 Pi 一次。
 
 ### 只用 CLI
 

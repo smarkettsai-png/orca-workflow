@@ -1273,7 +1273,7 @@ test('new version settling while older version awaits confirmation is delivered 
 test('package.json pi field lists extension and skill and SKILL.md exists', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.dependencies, undefined);
-  assert.deepEqual(pkg.pi.extensions, ['./extensions/orca-workflow.js']);
+  assert.deepEqual(pkg.pi.extensions, ['./extensions/orca-workflow.ts']);
   assert.deepEqual(pkg.pi.skills, ['./skills/orca-workflow']);
 
   const skillPath = path.join(REPO_ROOT, 'skills', 'orca-workflow', 'SKILL.md');

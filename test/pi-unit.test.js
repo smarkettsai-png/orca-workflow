@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import defaultExtension from '../extensions/orca-workflow.js';
+import defaultExtension from '../extensions/orca-workflow.ts';
 import { validatePlan } from '../src/plan/index.js';
 import {
   buildAgentPlan,
@@ -419,7 +419,7 @@ test('deliverResult handles none, queued, unconfirmed, and send failure', () => 
   }
 });
 
-test('extensions/orca-workflow.js default export registers OrcaAgent and OrcaWorkflow on a fake pi', () => {
+test('extensions/orca-workflow.ts default export registers OrcaAgent and OrcaWorkflow on a fake pi', () => {
   const registeredTools = [];
   const registeredCommands = [];
   const handlers = new Map();
@@ -590,7 +590,7 @@ test('result message renderer hides raw content, sanitizes ANSI, respects width,
   assert.equal(getStepTitle(null, 'legacy_step'), 'legacy_step');
 });
 
-test('extensions/orca-workflow.js registers message renderer when available and exposes tool renderers', () => {
+test('extensions/orca-workflow.ts registers message renderer when available and exposes tool renderers', () => {
   const registeredTools = [];
   const messageRenderers = new Map();
   const fakePi = {
