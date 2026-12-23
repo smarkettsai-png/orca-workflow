@@ -240,9 +240,12 @@ function verifyDispatchIdentity(show, snapshot, step) {
     step.terminal !== snapshot.coordinatorTerminal;
 }
 
-function windowProtected(show) {
+function windowProtected(show, { allowClosedRelease = false } = {}) {
+  const closedAndEnded = allowClosedRelease &&
+    deriveWindowState(show) === 'released' &&
+    isWorkerProvenEnded(show);
   return ['unknown', 'unverifiable'].includes(show.liveness?.toLowerCase()) ||
-    isBorrowedOrUnownedWorker({ ...show, retained: false, keptOpen: false });
+    (!closedAndEnded && isBorrowedOrUnownedWorker({ ...show, retained: false, keptOpen: false }));
 }
 
 async function handleWindowAction({ action, store, workflowId, stepId, snapshot, expectedAttempt, env }) {
@@ -271,7 +274,7 @@ async function handleWindowAction({ action, store, workflowId, stepId, snapshot,
         EXIT_STATE_CONFLICT, context);
     }
     const window = deriveWindowState(show);
-    if (windowProtected(show) || window === 'unknown') {
+    if (windowProtected(show, { allowClosedRelease: release }) || window === 'unknown') {
       return failWithError('WINDOW_PROTECTED', 'Refusing to change a protected or unverified terminal.',
         EXIT_STATE_CONFLICT, { ...context, window });
     }
