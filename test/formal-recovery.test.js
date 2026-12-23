@@ -248,6 +248,87 @@ test('repeated takeover of settled unchanged non-stop unknown does not publish d
   }
 });
 
+function seedUnreachableUnknown(t, steps) {
+  const temp = makeTempHome();
+  t.after(temp.cleanup);
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, { version: 1, maxParallel: 2, steps });
+  const runId = 'run_unreachable';
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_1' } });
+  const cause = store.appendEvent(workflowId, {
+    type: 'dispatched',
+    runId,
+    stepId: 's1',
+    attempt: 1,
+    taskId: 'task_s1',
+    dispatchId: 'ctx_s1',
+    payload: { terminal: 'term_ctx_s1' },
+  });
+  const active = { status: 'running', attempt: 1, dispatchId: 'ctx_s1', taskId: 'task_s1', terminal: 'term_ctx_s1', window: 'open' };
+  const of = (build) => Object.fromEntries(steps.map(({ id }) => [id, build(id === 's1' ? active : {})]));
+  const r1 = store.writeResult(workflowId, {
+    status: 'unknown',
+    steps: of(emptyResultStep),
+    reasons: ['inbox unavailable'],
+    pendingCleanup: [],
+    deliveries: [],
+    settlement: { runId, afterSeq: cause.seq, receipts: [] },
+  });
+  store.appendEvent(workflowId, {
+    type: 'settled',
+    runId,
+    payload: { status: 'unknown', version: r1.version, reasons: ['inbox unavailable'], pendingCleanup: [] },
+  });
+  store.writeSnapshot(workflowId, {
+    status: 'unknown',
+    startedAt: new Date().toISOString(),
+    runId,
+    coordinatorTerminal: 'term_1',
+    paused: false,
+    steps: of(emptyStep),
+  });
+  return { temp, store, workflowId, runId, r1 };
+}
+
+const readStep = (id) => ({ id, agent: 'antigravity', task: 'Read.', access: 'read', accept: 'report' });
+
+test('takeover that still cannot check Orca starts no worker and publishes no new result', async (t) => {
+  for (const ids of [['s1'], ['s1', 's2']]) {
+    const { temp, store, workflowId, runId, r1 } = seedUnreachableUnknown(t, ids.map(readStep));
+    const fake = makeFakeOrca(
+      takeoverRules(runId, 'term_2', [], [
+        { match: ['orchestration', 'check'], stderr: 'inbox unavailable', exitCode: 1 },
+      ]),
+      { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_2' } },
+    );
+    t.after(fake.cleanup);
+    for (let takeover = 0; takeover < 2; takeover += 1) {
+      const out = await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true, checkTimeoutMs: 60 });
+      assert.equal(out.status, 'unknown', ids.join());
+      assert.equal(out.result?.version, r1.version, ids.join());
+      assert.equal(store.readSnapshot(workflowId).status, 'unknown', ids.join());
+    }
+    assert.equal(fake.readCalls().filter((c) => c.argv[1] === 'worker-start').length, 0, ids.join());
+    assert.equal(store.readResult(workflowId, 2), null, ids.join());
+    assert.equal(store.readEvents(workflowId).events.filter((ev) => ev.type === 'settled').length, 1, ids.join());
+  }
+});
+
+test('takeover that can check Orca again starts the ready step', async (t) => {
+  const { temp, workflowId, runId, store } = seedUnreachableUnknown(t, ['s1', 's2'].map(readStep));
+  const fake = makeFakeOrca(
+    takeoverRules(runId, 'term_2', [], [
+      { match: ['orchestration', 'check'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    ]),
+    { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_2' } },
+  );
+  t.after(fake.cleanup);
+  await runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true, checkTimeoutMs: 60 });
+  const calls = fake.readCalls().map((c) => c.argv[1]);
+  assert.ok(calls.indexOf('check') >= 0 && calls.indexOf('check') < calls.indexOf('worker-start'), calls.join());
+  assert.ok(store.readEvents(workflowId).events.some((ev) => ev.stepId === 's2'));
+});
+
 test('repeated takeover with active step and unknown step publishes no duplicate when inbox is empty', async (t) => {
   const temp = makeTempHome();
   t.after(temp.cleanup);

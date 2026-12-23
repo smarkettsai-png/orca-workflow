@@ -4783,6 +4783,19 @@ export async function runCoordinator({
 
     let lastWrittenStatus = initialEval.status;
 
+    let unconfirmed = activeSteps().length > 0 ? preservedUnknown : null;
+    function keepUnconfirmedResult() {
+      if (unconfirmed === null) {
+        return null;
+      }
+      const { blockedMap } = evaluateWorkflow();
+      if (!sameResultSteps(unconfirmed.steps, buildResultSteps(blockedMap))) {
+        return null;
+      }
+      writeNonTerminalSnapshot('unknown', blockedMap);
+      return { workflowId, status: unconfirmed.status, runId, result: unconfirmed };
+    }
+
     while (true) {
       const stopReason =
         dispatchToStepId.size === 0
@@ -4832,8 +4845,12 @@ export async function runCoordinator({
         }
       }
 
+      if (activeSteps().length === 0) {
+        unconfirmed = null;
+      }
+
       let evaluation = evaluateWorkflow();
-      if (!paused && !orcaOutage && evaluation.settleStatus !== 'unknown') {
+      if (!paused && !orcaOutage && unconfirmed === null && evaluation.settleStatus !== 'unknown') {
         const dispatchResult = await dispatchReadySteps();
         if (dispatchResult.settled !== null) {
           return dispatchResult.settled;
@@ -4870,8 +4887,9 @@ export async function runCoordinator({
           run: runId,
           terminal: handle,
           wait: true,
-          timeoutMs: effectiveCheckTimeout,
+          timeoutMs: unconfirmed === null ? effectiveCheckTimeout : 50,
         });
+        unconfirmed = null;
         if (transientCheckOutageStartedAt !== null) {
           const active = activeSteps();
           const firstActive = active.length > 0 ? active[0] : null;
@@ -4939,6 +4957,10 @@ export async function runCoordinator({
           }
           const elapsedMs = Math.max(0, nowMs - transientCheckOutageStartedAt);
           if (elapsedMs >= orcaOutageTimeoutMs) {
+            const kept = keepUnconfirmedResult();
+            if (kept !== null) {
+              return kept;
+            }
             store.appendEvent(workflowId, attachFirstActive({
               type: 'check_error',
               runId,
@@ -4987,6 +5009,10 @@ export async function runCoordinator({
           },
         }));
         if (consecutiveCheckErrors >= MAX_CONSECUTIVE_CHECK_ERRORS) {
+          const kept = keepUnconfirmedResult();
+          if (kept !== null) {
+            return kept;
+          }
           for (const [, st] of active) {
             st.reason = error.message;
             st.reasons = [error.message];
