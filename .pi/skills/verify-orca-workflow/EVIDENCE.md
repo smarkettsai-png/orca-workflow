@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 接管時先等 Orca 回應 check 才派工 719caf6d4dcbd0ea9a6cd2466be4f8571598f1d0
+
+- `npm test`：608 項，607 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。V01.2 突變目標跟著新的派工條件更新。
+- 修正前以 `test/formal-recovery.test.js` 重現：Orca 仍連不上時接管，發布了第 2 版 `unknown` 結果。
+- 未涵蓋：模型沒有「接管後尚未成功 check」的狀態；未做實機測試。
+
 ## gate 中停止改為釋放已結算的 worker ead8a6484cca31c6336ea59cd235db7de8a3e874
 
 - `npm test`：606 項，605 通過，0 失敗，1 略過。

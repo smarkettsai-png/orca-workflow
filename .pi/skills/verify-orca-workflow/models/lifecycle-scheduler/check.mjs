@@ -12,7 +12,7 @@ const REPO_ROOT = process.cwd();
 const DEFAULT_SRC_ROOT = path.join(REPO_ROOT, 'src');
 const PROOF_MODE = process.argv.includes('--proof');
 const GROUP = 'lifecycle-scheduler';
-const SYNC_COMMIT = 'ead8a6484cca31c6336ea59cd235db7de8a3e874';
+const SYNC_COMMIT = '719caf6d4dcbd0ea9a6cd2466be4f8571598f1d0';
 const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
 class PropertyError extends Error {
@@ -1270,8 +1270,8 @@ const MUTATIONS = [
     file: 'coordinator/run.js',
     expectedCode: 'ASSERTION_V01_2',
     description: 'Dispatch as unpaused despite a persisted pause, bypassing both loop and batch guards',
-    target: "      if (!paused && !orcaOutage && evaluation.settleStatus !== 'unknown') {\n        const dispatchResult = await dispatchReadySteps();",
-    replacement: "      if (!orcaOutage && evaluation.settleStatus !== 'unknown') {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
+    target: "      if (!paused && !orcaOutage && unconfirmed === null && evaluation.settleStatus !== 'unknown') {\n        const dispatchResult = await dispatchReadySteps();",
+    replacement: "      if (!orcaOutage && unconfirmed === null && evaluation.settleStatus !== 'unknown') {\n        const savedPause = paused;\n        paused = false;\n        const dispatchResult = await dispatchReadySteps();\n        paused = savedPause;",
   },
   {
     propertyId: 'V01.3',
