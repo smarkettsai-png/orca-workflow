@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 新增 remove 指令 0d5126ddd950dc9f9608bdf5e1e4e19cf93dda07
+
+- `npm test`：624 項，623 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/cli-remove.test.js`；未結束、coordinator 存活、worker 未證明停止時都拒絕。
+- 未涵蓋：模型沒有 `remove` 這條路徑。
+
 ## 釋放已關閉的 worker 718679354aafd0061e1112599ebe567482c7fc4a
 
 - `npm test`：617 項，616 通過，0 失敗，1 略過。
