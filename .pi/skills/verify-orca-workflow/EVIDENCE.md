@@ -2,6 +2,14 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 被擋步驟顯示與回報格式重送 c2f5a4ac6289b648b5241d07694cbeccc72cb42a
+
+- `npm test`：603 項，602 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。`checkStaleMessageRetry` 原用無法解析的回報製造失敗，新行為會先要求重送，改用非空 `blockers`。
+- 實機通過：pi-subagents 清單優先取得 `↓`；agy 退出而 shell 仍開著時步驟約 13 秒內判定失敗；寫入鎖等滿 600 秒後逾時、不派工、可重試。
+- 實機失敗：在 AGY gated 步驟的 gate 執行中按停止，gate 程序樹已結束，但流程停在 `unknown`（`stop not proven`），寫入鎖未釋放。尚未修正。
+- 模型未涵蓋：回報格式重送（只有 `test/coordinator-report-repair.test.js`）。
+
 ## 階段分組、單行摘要與雙欄彈窗 18ecb2c071f988fe3f5fb061fa4141aa918dd1b9
 
 - `npm test`：584 項，583 通過，0 失敗，1 略過。首次完整執行有 1 項重試逾時測試失敗，單獨與完整重跑皆通過。

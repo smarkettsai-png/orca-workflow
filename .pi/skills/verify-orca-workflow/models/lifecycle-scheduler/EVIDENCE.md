@@ -1,6 +1,6 @@
 # lifecycle-scheduler 驗證證據與涵蓋報告（V01 / V02）
 
-- **同步基準 Commit**：`18ecb2c071f988fe3f5fb061fa4141aa918dd1b9`
+- **同步基準 Commit**：`c2f5a4ac6289b648b5241d07694cbeccc72cb42a`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 - **驗證範圍**：僅涵蓋 `V01`（V01.1–V01.5：協調器生命週期與控制）與 `V02`（V02.1–V02.5：DAG 排程與下游一致性）

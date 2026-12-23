@@ -937,12 +937,12 @@ async function checkStaleMessageRetry(mods, scratchRoot) {
       ctx_smr_1: { runId: 'run_smr', taskId: 'task_smr_1', ended: true, liveness: 'exited', terminalState: 'released' },
     },
     autoMessages: {
-      // Attempt 1 emits invalid report -> fails
+      // Attempt 1 reports a blocker -> fails
       1: [{
         id: 'm_smr_fail_1',
         type: 'worker_done',
         subject: 'Fail',
-        body: 'not valid json',
+        body: JSON.stringify({ summary: 'blocked', evidence: ['exit 1'], checks: [], blockers: ['build broken'] }),
         payload: { dispatchId: '__DISPATCH__', taskId: '__TASK__', outcome: 'succeeded', filesModified: [] },
       }],
       // Attempt 2 receives TWO stale messages from attempt 1 / old dispatch, then valid attempt 2 done
