@@ -18,6 +18,7 @@ import {
   truncateLine,
   visibleWidth,
 } from './screen.js';
+import { groupWorkflowSteps, renderWorkflowOverlay, renderWorkflowStrip, workflowProgress } from './workflow-inspector.js';
 
 const LINGER_MS = 10_000;
 const COORDINATOR_GRACE_MS = 10_000;
@@ -70,13 +71,15 @@ function stopTarget(snapshot, stepId) {
   return { attempt: step?.attempt ?? 0, dispatchId: step?.dispatchId ?? null };
 }
 
-function replaceToken(text, token, replacement) {
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`, 'g'), () => replacement);
+function escapePattern(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function hideIds(value, { plan, snapshot, workflowId, requestId }) {
-  let text = stripAnsi(value).replace(/\s+/g, ' ').trim();
+function replaceToken(text, token, replacement) {
+  return text.replace(new RegExp(`(?<![\\w-])${escapePattern(token)}(?![\\w-])`, 'g'), () => replacement);
+}
+
+function createLabelFormatter({ snapshot, workflowId, requestId }) {
   const steps = Object.values(snapshot?.steps ?? {});
   const runtimeIds = [
     workflowId,
@@ -84,19 +87,28 @@ function hideIds(value, { plan, snapshot, workflowId, requestId }) {
     snapshot?.runId,
     snapshot?.coordinatorTerminal,
     ...steps.flatMap((step) => [step?.dispatchId, step?.taskId, step?.terminal]),
-  ];
-  for (const id of runtimeIds) {
-    if (typeof id === 'string' && id.length > 0) {
-      text = replaceToken(text, id, HIDDEN_ID);
-    }
-  }
+  ].filter((id) => typeof id === 'string' && id.length > 0);
+  const ids = new Set(runtimeIds);
+  const tokens = ids.size > 0 ? new RegExp(`(?<![\\w-])(?:${[...ids].map(escapePattern).join('|')})(?![\\w-])`, 'g') : null;
+  return (value) => {
+    const text = stripAnsi(value).replace(/\s+/g, ' ').trim();
+    return (tokens ? text.replace(tokens, HIDDEN_ID) : text)
+      .replace(UUID_PATTERN, HIDDEN_ID)
+      .replace(RUNTIME_ID_PATTERN, HIDDEN_ID);
+  };
+}
+
+function hideIds(value, context) {
+  const { plan, snapshot } = context;
+  const formatLabel = createLabelFormatter(context);
+  let text = formatLabel(value);
   for (const { id } of orderSteps(plan, snapshot)) {
     const label = stepLabel(plan, id);
     text = /[^a-z]/i.test(id)
       ? replaceToken(text, id, label)
       : text.replaceAll(`"${id}"`, () => `"${label}"`);
   }
-  return text.replace(UUID_PATTERN, HIDDEN_ID).replace(RUNTIME_ID_PATTERN, HIDDEN_ID);
+  return formatLabel(text);
 }
 
 export function createInlineList({
@@ -109,6 +121,7 @@ export function createInlineList({
   onChange = () => {},
   notify = () => {},
   openWorkflow = () => {},
+  openInspector = () => {},
   now = () => Date.now(),
 } = {}) {
   const listCache = new Map();
@@ -117,7 +130,10 @@ export function createInlineList({
   const pending = new Map();
   let knownIds = null;
   let workflows = [];
-  let passiveRows = [];
+  let liveRows = [];
+  let inspectors = new Map();
+  let inspectedId = null;
+  let stripKey = null;
   let focusedRows = [];
   let signature = '';
   let selectedKey = null;
@@ -165,7 +181,7 @@ export function createInlineList({
     const appeared = knownIds !== null && !knownIds.has(id);
     const settledAt = watched.get(id);
     const lingerOver = typeof settledAt === 'number' && now() - settledAt >= LINGER_MS;
-    if (SETTLED_STATUSES.has(row.status) && (lingerOver || (settledAt === undefined && !appeared))) {
+    if (id !== inspectedId && SETTLED_STATUSES.has(row.status) && (lingerOver || (settledAt === undefined && !appeared))) {
       return workflow;
     }
     workflow.snapshot = readSnapshot(id);
@@ -199,27 +215,51 @@ export function createInlineList({
     const workflowRow = (workflow) =>
       toRow(workflow, null, workflow.title, workflow.status, !SETTLED_STATUSES.has(workflow.status));
 
-    passiveRows = workflows.filter((workflow) => workflow.live).flatMap((workflow) => {
+    inspectors = new Map();
+    const liveEntries = [];
+    for (const workflow of workflows) {
+      if (!workflow.live && workflow.id !== inspectedId) continue;
       const plan = readPlan(workflow.id);
-      return [
-        workflowRow(workflow),
-        ...orderSteps(plan, workflow.snapshot).map((entry) => toRow(
+      const formatLabel = createLabelFormatter({ snapshot: workflow.snapshot, workflowId: workflow.id });
+      const row = { ...workflowRow(workflow), title: formatLabel(workflow.title) };
+      const steps = orderSteps(plan, workflow.snapshot).map((entry) => ({
+        ...toRow(
           workflow,
           entry.id,
-          stepLabel(plan, entry.id),
+          formatLabel(stepLabel(plan, entry.id)),
           displayStepStatus(entry),
           canStop(workflow.snapshot, entry.id),
-        )),
-      ];
-    });
+        ),
+        phase: entry.def?.phase,
+        dependsOn: entry.def?.dependsOn,
+        agent: entry.agent,
+        startedAt: entry.snapshot?.startedAt,
+        endedAt: entry.snapshot?.endedAt,
+      }));
+      const phases = groupWorkflowSteps(plan, steps).map((phase) => ({ ...phase, name: formatLabel(phase.name) }));
+      inspectors.set(workflow.id, {
+        ...row,
+        phases,
+        progress: workflowProgress(phases),
+        startedAt: workflow.snapshot?.startedAt,
+        endedAt: workflow.snapshot?.endedAt,
+      });
+      if (workflow.live) liveEntries.push(row, ...steps);
+    }
+    liveRows = workflows.filter((workflow) => workflow.live).map((workflow) => inspectors.get(workflow.id));
+    if (!liveRows.some((row) => row.key === stripKey)) stripKey = null;
     const others = workflows.filter((workflow) => !workflow.live);
     focusedRows = [
-      ...passiveRows,
+      ...liveEntries,
       ...others.filter((workflow) => workflow.fromThisSession).map(workflowRow),
       ...others.filter((workflow) => !workflow.fromThisSession).map(workflowRow),
     ];
     if (selectedKey !== null) selectedRow();
-    const nextSignature = JSON.stringify([passiveRows.length, focusedRows, selectedKey]);
+    const inspectorRows = [...inspectors.values()];
+    const clock = inspectorRows.some((row) => row.startedAt && !row.endedAt)
+      ? Math.floor(now() / 1000)
+      : null;
+    const nextSignature = JSON.stringify([inspectorRows, focusedRows, clock, selectedKey]);
     const changed = nextSignature !== signature;
     signature = nextSignature;
     return changed;
@@ -404,6 +444,15 @@ export function createInlineList({
     onChange();
   }
 
+  async function handleConfirmation(key) {
+    if (key === 'char:y') {
+      await sendStop();
+    } else if (key === 'char:n' || key === 'escape') {
+      confirm = null;
+      onChange();
+    }
+  }
+
   function renderRow(row, width, prefix, fg, selected) {
     const lead = `${prefix}${row.stepId === null ? '' : '  '}`;
     const titleWidth = width - visibleWidth(lead) - visibleWidth(row.status) - 2;
@@ -414,39 +463,49 @@ export function createInlineList({
     return selected ? fg('accent', `${left}  ${row.status}`) : `${left}  ${fg('muted', row.status)}`;
   }
 
+  function confirmationLines(workflowLabel = '') {
+    const { laterSteps, stepId, title } = confirm;
+    const effect = stepId === null
+      ? ''
+      : ` · ${laterSteps} later ${laterSteps === 1 ? 'step' : 'steps'} will not run`;
+    return [`Stop ${stepId === null ? workflowLabel : ''}"${title}"?`, `y stop · n cancel${effect}`];
+  }
+
   function footerLines(row) {
-    if (confirm) {
-      const { laterSteps } = confirm;
-      const effect = confirm.stepId === null
-        ? ''
-        : ` · ${laterSteps} later ${laterSteps === 1 ? 'step' : 'steps'} will not run`;
-      return [`Stop "${confirm.title}"?`, `y stop · n cancel${effect}`];
-    }
+    if (confirm) return confirmationLines();
     return [[row ? 'Enter open' : null, row?.stoppable ? 'x stop' : null, 'Esc close'].filter(Boolean).join(' · ')];
   }
 
   function render(width, { focused = false, theme = null, maxRows = 8 } = {}) {
     renderedKeys = [];
     renderedFocused = focused;
-    const rows = focused ? focusedRows : passiveRows;
-    if (!(width >= 1) || (!focused && rows.length === 0)) return [];
-    const fg = typeof theme?.fg === 'function' ? (color, text) => theme.fg(color, text) : (_color, text) => text;
+    if (!(width >= 1)) return [];
     const limit = Math.max(1, Math.floor(maxRows));
-    const selected = focused ? selectedRow() : null;
-    let top = 0;
-    if (focused) {
-      top = Math.max(selectedIndex - limit + 1, Math.min(windowTop, selectedIndex));
-      top = Math.max(0, Math.min(top, rows.length - limit));
-      windowTop = top;
-    } else {
-      const firstActive = rows.findIndex((row) => row.active);
-      if (firstActive >= limit) top = Math.min(firstActive - 1, rows.length - limit);
+    if (!focused) {
+      const index = liveRows.findIndex((row) => row.key === stripKey);
+      const top = Math.max(0, index - limit + 1);
+      const shown = liveRows.slice(top, top + limit);
+      renderedKeys = shown.map((row) => row.key);
+      const nowMs = now();
+      return shown.map((row) => renderWorkflowStrip(row, width, {
+        focused: stripKey !== null,
+        selected: row.key === stripKey,
+        theme: typeof theme?.fg === 'function' ? theme : null,
+        now: nowMs,
+      }));
     }
+    const rows = focusedRows;
+    const fg = typeof theme?.fg === 'function' ? (color, text) => theme.fg(color, text) : (_color, text) => text;
+    const selected = selectedRow();
+    const top = Math.max(0, Math.min(
+      Math.max(selectedIndex - limit + 1, Math.min(windowTop, selectedIndex)),
+      rows.length - limit,
+    ));
+    windowTop = top;
     const shown = rows.slice(top, top + limit);
     const lines = shown.map((row) => {
       const isSelected = row === selected;
-      const prefix = focused ? (isSelected ? '> ' : '  ') : '';
-      return renderRow(row, width, prefix, fg, isSelected);
+      return renderRow(row, width, isSelected ? '> ' : '  ', fg, isSelected);
     });
     renderedKeys = shown.map((row) => row.key);
     const below = rows.length - top - shown.length;
@@ -455,23 +514,13 @@ export function createInlineList({
       ...(rows.length === 0 ? ['No workflows.'] : []),
       ...(hidden.length > 0 ? [hidden.join(' · ')] : []),
     ].map((text) => fg('dim', truncateLine(text, width)));
-    const footer = focused
-      ? footerLines(selected).map((text) => fg(confirm ? 'warning' : 'dim', truncateLine(text, width)))
-      : [];
+    const footer = footerLines(selected).map((text) => fg(confirm ? 'warning' : 'dim', truncateLine(text, width)));
     return [...lines, ...extra, ...footer];
   }
 
   async function handleKey(key) {
     if (disposed) return undefined;
-    if (confirm) {
-      if (key === 'char:y') {
-        await sendStop();
-      } else if (key === 'char:n' || key === 'escape') {
-        confirm = null;
-        onChange();
-      }
-      return undefined;
-    }
+    if (confirm) return handleConfirmation(key);
     if (key === 'escape') {
       selectedKey = null;
       selectedIndex = 0;
@@ -494,6 +543,80 @@ export function createInlineList({
     return undefined;
   }
 
+  function blurStrip() {
+    if (stripKey === null) return;
+    stripKey = null;
+    onChange();
+  }
+
+  function inspect(row) {
+    Promise.resolve(openInspector(row.workflowId)).catch(() => {
+      if (!disposed) notify(`Could not open "${row.title}".`);
+    });
+  }
+
+  function handleStripKey(key) {
+    if (disposed || liveRows.length === 0) return false;
+    const index = liveRows.findIndex((row) => row.key === stripKey);
+    if (index < 0) {
+      if (key !== 'down') return false;
+      stripKey = liveRows[0].key;
+    } else if (key === 'enter') {
+      inspect(liveRows[index]);
+    } else if (key === 'down' || key === 'up') {
+      stripKey = liveRows[index + (key === 'up' ? -1 : 1)]?.key ?? stripKey;
+    } else {
+      blurStrip();
+      return key === 'escape';
+    }
+    onChange();
+    return true;
+  }
+
+  function createInspector(workflowId) {
+    inspectedId = workflowId;
+    confirm = null;
+    const initial = inspectors.get(workflowId);
+    const selection = { pane: 'phases', phaseIndex: Math.max(0, initial.progress.current), stepIndex: 0 };
+    const current = () => inspectors.get(workflowId) ?? initial;
+    return {
+      render(width, height) {
+        return renderWorkflowOverlay(current(), selection, width, {
+          height,
+          now: now(),
+          confirmation: confirm ? confirmationLines('workflow ') : null,
+        });
+      },
+      async handleKey(key) {
+        if (disposed) return undefined;
+        if (confirm) return handleConfirmation(key);
+        const workflow = current();
+        const phase = workflow.phases[selection.phaseIndex];
+        const inAgents = selection.pane === 'agents';
+        const step = phase?.steps[selection.stepIndex];
+        if (key === 'escape') return 'close';
+        if (key === 'char:m') return 'manage';
+        if (key === 'char:x') askStop(inAgents ? step : workflow);
+        if (key === 'enter' && inAgents && step) await jumpToStep(step);
+        if (key === 'left' || key === 'right') selection.pane = key === 'left' ? 'phases' : 'agents';
+        if (key === 'up' || key === 'down') {
+          const delta = key === 'up' ? -1 : 1;
+          const field = inAgents ? 'stepIndex' : 'phaseIndex';
+          const max = Math.max(0, (inAgents ? phase?.steps.length ?? 0 : workflow.phases.length) - 1);
+          const next = Math.max(0, Math.min(selection[field] + delta, max));
+          if (!inAgents && next !== selection.phaseIndex) selection.stepIndex = 0;
+          selection[field] = next;
+        }
+        onChange();
+        return undefined;
+      },
+      dispose() {
+        inspectedId = null;
+        confirm = null;
+      },
+    };
+  }
+
   function handleMouse(event) {
     if (disposed || event?.button !== 'left' || (event.type !== 'press' && event.type !== 'click')) {
       return undefined;
@@ -504,13 +627,16 @@ export function createInlineList({
     if (key === undefined) return undefined;
     if (event.type === 'press') pressed = { y: event.y, key };
     confirm = null;
-    const row = focusedRows.find((entry) => entry.key === key);
+    const row = (renderedFocused ? focusedRows : liveRows).find((entry) => entry.key === key);
     if (row && renderedFocused) {
       selectedKey = key;
       selectedRow();
     }
     onChange();
-    if (row && event.type === 'click') void activate(row);
+    if (row && event.type === 'click') {
+      if (renderedFocused) void activate(row);
+      else inspect(row);
+    }
     return { handled: true };
   }
 
@@ -518,9 +644,12 @@ export function createInlineList({
 
   return {
     refresh,
-    hasLiveRows: () => passiveRows.length > 0,
+    hasLiveRows: () => liveRows.length > 0,
     render,
     handleKey,
+    handleStripKey,
+    blurStrip,
+    createInspector,
     handleMouse,
     dispose() {
       disposed = true;

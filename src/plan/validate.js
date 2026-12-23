@@ -2,6 +2,7 @@ const ROOT_FIELDS = new Set(['version', 'title', 'steps', 'maxParallel']);
 const STEP_FIELDS = new Set([
   'id',
   'title',
+  'phase',
   'agent',
   'task',
   'access',
@@ -447,6 +448,17 @@ export function validatePlan(input, options = {}) {
         }
       }
 
+      const phase = hasOwn(rawStep, 'phase') ? normalizeTitle(rawStep.phase) : null;
+      if (hasOwn(rawStep, 'phase') && phase === null) {
+        addDiagnostic(
+          diagnostics,
+          'INVALID_PHASE',
+          candidateId,
+          `${fieldPrefix}phase`,
+          `Field "phase" in step ${stepLabel} must be a single-line string of 1 to 60 characters without control characters.`,
+        );
+      }
+
       if (!hasOwn(rawStep, 'agent')) {
         addDiagnostic(
           diagnostics,
@@ -714,6 +726,7 @@ export function validatePlan(input, options = {}) {
         const normalized = {
           id: rawStep.id,
           title: stepTitle,
+          ...(phase !== null ? { phase } : {}),
           agent: rawStep.agent,
           task: rawStep.task,
           access: rawStep.access,

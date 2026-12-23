@@ -1458,12 +1458,18 @@ function setupInlineList(t, { sessionId = 'sess_list', seed = true, mode = 'tui'
   pi.registerCommand = (name, command) => commands.set(name, command);
   const world = {
     temp, store, pi, widgetCalls: [], widget: null, dialogs: [], switched: [], submitted: [], renders: 0,
-    tui: { terminal: { rows: 30 }, focusedComponent: null, requestRender() { world.renders += 1; } },
+    tui: { terminal: { rows: 30 }, inputListeners: new Set(), focusedComponent: null, requestRender() { world.renders += 1; } },
+    editorText: '',
   };
   const theme = { fg: (_color, text) => text };
   world.makeCtx = (id = sessionId) => {
     const ctx = createFakeCtx({ sessionId: id, sessionFile: null, cwd: temp.home });
     ctx.mode = mode;
+    ctx.ui.getEditorText = () => world.editorText;
+    ctx.ui.onTerminalInput = (listener) => {
+      world.tui.inputListeners.add(listener);
+      return () => world.tui.inputListeners.delete(listener);
+    };
     if (withWidget) {
       ctx.ui.setWidget = (key, factory, options) => {
         world.widgetCalls.push({ key, shown: factory !== undefined, options });
@@ -1511,6 +1517,14 @@ function setupInlineList(t, { sessionId = 'sess_list', seed = true, mode = 'tui'
   })(pi);
   world.start = (ctx = world.ctx) => pi.handlers.get('session_start')({ reason: 'startup' }, ctx);
   world.command = () => commands.get('orca-workflow').handler('', world.ctx);
+  world.key = (data) => {
+    for (const listener of world.tui.inputListeners) {
+      const result = listener(data);
+      if (result?.consume) return 'consumed';
+      data = result?.data ?? data;
+    }
+    return data;
+  };
   world.click = (y) => ['press', 'click'].map((type) => world.widget.handleMouse({ type, y, button: 'left' }));
   t.after(() => {
     pi.handlers.get('session_shutdown')({}, world.ctx);
@@ -1524,10 +1538,12 @@ test('live workflows show one widget below the editor instead of the footer stat
   const world = setupInlineList(t);
   world.start();
   assert.deepEqual(world.widgetCalls, [{ key: 'orca-workflow', shown: true, options: { placement: 'belowEditor' } }]);
-  assert.deepEqual(world.widget.render(80), ['Read docs  running', '  Read docs  running']);
+  const [row] = world.widget.render(80);
+  assert.deepEqual(world.widget.render(80), [row]);
+  assert.match(row, /^● Read docs ▱{20} 0\/1 agents · Stage 1 \(1\/1\)/);
   world.write(world.workflowId, 'running', 'waiting_human');
   await waitFor(() => world.renders > 0, 2000, 'widget redraw');
-  assert.deepEqual(world.widget.render(80), ['Read docs  running', '  Read docs  waiting_human']);
+  assert.match(world.widget.render(80)[0], /Stage 1 \(1\/1\) · reply/);
   assert.equal(world.widgetCalls.length, 1);
   assert.deepEqual(world.ctx.statuses, []);
 });
@@ -1539,7 +1555,7 @@ test('widget appears on the next tick for a new workflow and stays away with not
   assert.deepEqual(world.widgetCalls, []);
   world.seed('sess_list', 'Fresh work');
   await waitFor(() => world.widget !== null, 2000, 'widget shown');
-  assert.match(world.widget.render(80)[0], /^Fresh work/);
+  assert.match(world.widget.render(80)[0], /^● Fresh work/);
 });
 
 test('widget is cleared once settled rows expire', async (t) => {
@@ -1548,7 +1564,7 @@ test('widget is cleared once settled rows expire', async (t) => {
   t.after(() => { Date.now = realNow; });
   world.start();
   world.write(world.workflowId, 'cancelled', 'cancelled');
-  await waitFor(() => world.widget.render(80)[0].endsWith('cancelled'), 2000, 'settled row');
+  await waitFor(() => world.widget.render(80)[0].startsWith('–'), 2000, 'settled row');
   Date.now = () => realNow() + 11_000;
   for (let i = 0; i < 100 && world.widget !== null; i += 1) await sleep(20);
   assert.equal(world.widget, null);
@@ -1597,19 +1613,16 @@ test('a widget failure does not stop result delivery', async (t) => {
   await waitFor(() => world.pi.messages.length === 1, 2000, 'result delivered');
 });
 
-test('widget clicks jump to a step tab only while the editor has focus', async (t) => {
+test('widget clicks pass through while a dialog owns focus', (t) => {
   const world = setupInlineList(t);
   world.start();
   world.widget.render(80);
   world.tui.focusedComponent = { handleInput() {} };
-  assert.deepEqual(world.click(1), [undefined, undefined]);
-  assert.deepEqual(world.switched, []);
-  world.tui.focusedComponent = { getText() {}, setText() {} };
-  assert.deepEqual(world.click(1), [{ handled: true }, { handled: true }]);
-  assert.deepEqual(world.switched, [{ terminal: 'term_list1' }]);
+  assert.deepEqual(world.click(0), [undefined, undefined]);
+  assert.deepEqual(world.dialogs, []);
 });
 
-test('clicking a workflow row opens its management screen and ignores the widget meanwhile', async (t) => {
+test('clicking a workflow opens its inspector and ignores the widget meanwhile', async (t) => {
   const world = setupInlineList(t);
   world.seed('sess_other', 'Other work');
   world.start();
@@ -1617,15 +1630,87 @@ test('clicking a workflow row opens its management screen and ignores the widget
   widget.render(80);
   world.click(0);
   assert.equal(world.dialogs.length, 1);
-  const { component } = world.dialogs[0];
+  const { component, options } = world.dialogs[0];
+  assert.equal(options.overlay, true);
   const text = component.render(120).join('\n');
   assert.match(text, /Read docs/);
-  assert.doesNotMatch(text, /Other work/);
-  assert.equal(widget.handleMouse({ type: 'press', y: 1, button: 'left' }), undefined);
+  assert.match(text, /Phases.*Stage 1 · 1 agent/);
+  assert.doesNotMatch(text, /Other work|term_list1|ctx_list1/);
+  assert.equal(widget.handleMouse({ type: 'press', y: 0, button: 'left' }), undefined);
   assert.equal(world.widget, null);
   component.handleInput('\x1b');
-  component.handleInput('\x1b');
   await waitFor(() => world.widget !== null, 2000, 'widget restored');
+});
+
+test('Down gives FleetList first refusal, including when FleetList registers after Orca', async (t) => {
+  const world = setupInlineList(t);
+  const down = '\x1b[B';
+  let fleetVisible = true;
+  let fleetCalls = 0;
+  const fleet = (data) => {
+    fleetCalls += 1;
+    if (fleetVisible && data === down) return { consume: true };
+    return undefined;
+  };
+  const unsubscribe = world.ctx.ui.onTerminalInput(fleet);
+  world.start();
+  await waitFor(() => world.tui.inputListeners.size === 2, 2000, 'keyboard listener');
+  assert.equal(world.key(down), 'consumed');
+  assert.doesNotMatch(world.widget.render(80)[0], /^›/);
+  unsubscribe();
+  world.ctx.ui.onTerminalInput(fleet);
+  assert.equal(world.key(down), 'consumed');
+  assert.equal(fleetCalls, 2);
+  assert.doesNotMatch(world.widget.render(80)[0], /^›/);
+
+  fleetVisible = false;
+  world.editorText = 'draft';
+  assert.equal(world.key(down), down);
+  world.editorText = '';
+  world.tui.focusedComponent = { handleInput() {} };
+  assert.equal(world.key(down), down);
+  world.tui.focusedComponent = null;
+  assert.equal(world.key(down), 'consumed');
+  assert.match(world.widget.render(80)[0], /^›/);
+  assert.equal(world.key('\x1b'), 'consumed');
+  assert.doesNotMatch(world.widget.render(80)[0], /^›/);
+});
+
+test('no live rows let Down, Enter and Esc reach the editor', async (t) => {
+  const world = setupInlineList(t, { seed: false });
+  world.start();
+  await waitFor(() => world.tui.inputListeners.size === 1, 2000, 'keyboard listener');
+  for (const key of ['\x1b[B', '\r', '\x1b']) assert.equal(world.key(key), key);
+  assert.equal(world.dialogs.length, 0);
+});
+
+test('keyboard selects a workflow, opens its inspector and m opens management', async (t) => {
+  const world = setupInlineList(t);
+  world.seed('sess_list', 'Second workflow');
+  world.start();
+  await waitFor(() => world.tui.inputListeners.size === 1, 2000, 'keyboard listener');
+  assert.equal(world.key('\x1b[B'), 'consumed');
+  const first = world.widget.render(100).find((line) => line.startsWith('›'));
+  assert.equal(world.key('\x1b[B'), 'consumed');
+  const second = world.widget.render(100).find((line) => line.startsWith('›'));
+  assert.notEqual(first, second);
+  assert.equal(world.key('\x1b[A'), 'consumed');
+  assert.equal(world.widget.render(100).find((line) => line.startsWith('›')), first);
+  assert.equal(world.key('\r'), 'consumed');
+  const [inspector] = world.dialogs;
+  assert.equal(inspector.options.overlay, true);
+  const [title] = inspector.component.render(100);
+  assert.ok(first.includes(title));
+  inspector.component.handleInput('\x1b[C');
+  inspector.component.handleInput('\r');
+  assert.deepEqual(world.switched, [{ terminal: 'term_list1' }]);
+  inspector.component.handleInput('m');
+  await waitFor(() => world.dialogs.length === 2, 2000, 'management screen');
+  assert.equal(inspector.open, false);
+  const management = world.dialogs[1].component;
+  assert.match(management.render(100).join('\n'), /Up\/Down move/);
+  management.handleInput('\x1b');
+  management.handleInput('\x1b');
 });
 
 test('/orca-workflow focuses the list in the editor place and Escape restores the widget', async (t) => {

@@ -44,7 +44,11 @@ function setup(t, options = {}) {
   const store = createStore(temp.home);
   const world = { store, clock: 1_000_000, notes: [], opened: [], switched: [], changes: 0, submitted: [] };
   world.write = (id, { status = 'running', steps = sampleSteps() } = {}) =>
-    store.writeSnapshot(id, { status, runId: 'run_inline1', coordinatorTerminal: 'term_coord1', paused: false, steps });
+    store.writeSnapshot(id, {
+      status, runId: 'run_inline1', coordinatorTerminal: 'term_coord1', paused: false, steps,
+      startedAt: new Date(990_000).toISOString(),
+      ...(status === 'succeeded' ? { endedAt: new Date(1_000_000).toISOString() } : {}),
+    });
   world.seed = ({ sessionId = SESSION, plan = samplePlan(), ...snapshot } = {}) => {
     const id = newWorkflowId();
     store.initWorkflow(id, {
@@ -66,6 +70,7 @@ function setup(t, options = {}) {
     onChange: () => { world.changes += 1; },
     notify: (message) => world.notes.push(message),
     openWorkflow: (id) => { world.opened.push(id); },
+    openInspector: (id) => { world.opened.push(id); },
     now: () => world.clock,
     ...options,
     ...extra,
@@ -89,20 +94,22 @@ function receipt(world, id, outcome, reason = null) {
   world.store.appendControlReceipt(id, { requestId: requests.at(-1).requestId, outcome, reason });
 }
 
-test('passive rows show titles and statuses in step order without ids or other sessions', (t) => {
+test('the strip shows one row per live workflow with dependency phase, progress and aligned elapsed time', (t) => {
   const world = setup(t);
   world.seed();
   world.seed({ sessionId: 'sess_other', plan: samplePlan('Other work') });
   world.seed({ status: 'succeeded', plan: samplePlan('Old work') });
   const list = world.create();
   assert.equal(list.hasLiveRows(), true);
-  assert.deepEqual(list.render(80), [
-    'Ship feature  running',
-    '  Prepare context  accepted',
-    '  Edit target file  running',
-    '  Review changes  pending',
-  ]);
+  const rows = list.render(80);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0], /^● Ship feature ▰{7}▱{13} 1\/3 agents · Stage 2 \(2\/3\) +10s\+$/);
+  assert.equal(visibleWidth(rows[0]), 80);
+  assert.doesNotMatch(rows[0], /step_|term_|Prepare context/);
   assert.equal(list.refresh(), false);
+  world.clock += 1000;
+  assert.equal(list.refresh(), true);
+  assert.match(list.render(80)[0], /11s\+$/);
 });
 
 test('focused view lists other workflows once each, this session first', (t) => {
@@ -142,29 +149,27 @@ test('left click follows the latest render and ignores other mouse input', async
   const world = setup(t);
   const id = world.seed();
   const list = world.create();
-  const y = lineOf(list.render(80), 'Edit target file');
+  const y = lineOf(list.render(80), 'Ship feature');
   assert.equal(list.handleMouse({ type: 'move', y, button: 'none' }), undefined);
   assert.equal(list.handleMouse({ type: 'click', y, button: 'right' }), undefined);
   assert.equal(list.handleMouse({ type: 'click', y: 40, button: 'left' }), undefined);
   assert.deepEqual(list.handleMouse({ type: 'press', y, button: 'left' }), { handled: true });
-  assert.deepEqual(world.switched, []);
+  assert.deepEqual(world.opened, []);
   assert.deepEqual(list.handleMouse({ type: 'click', y, button: 'left' }), { handled: true });
-  assert.deepEqual(world.switched, [{ terminal: 'term_impl1' }]);
-  list.handleMouse({ type: 'click', y: 0, button: 'left' });
   assert.deepEqual(world.opened, [id]);
 });
 
 test('a click opens the row that was pressed even when rows move in between', (t) => {
   const world = setup(t);
-  world.seed();
+  const id = world.seed();
   const list = world.create();
-  const y = lineOf(list.render(80), 'Edit target file');
+  const y = lineOf(list.render(80), 'Ship feature');
   list.handleMouse({ type: 'press', y, button: 'left' });
   world.seed({ plan: { ...samplePlan('Newer'), order: ['only'], steps: [step('only', 'Only step')] }, steps: {} });
   list.refresh();
   list.render(80);
   list.handleMouse({ type: 'click', y, button: 'left' });
-  assert.deepEqual(world.switched, [{ terminal: 'term_impl1' }]);
+  assert.deepEqual(world.opened, [id]);
 });
 
 test('missing, recycled and failing tabs produce plain messages', async (t) => {
@@ -392,27 +397,89 @@ test('workflow stop survives an unrelated event after the confirmation opened', 
   assert.deepEqual(world.notes, []);
 });
 
-test('a worker that ended outside the workflow reads stopped', (t) => {
+test('a worker that ended outside the workflow reads stopped in the inspector', async (t) => {
   const world = setup(t);
-  world.seed({ steps: sampleSteps({ status: 'failed', reason: WORKER_ENDED_REASON }) });
-  assert.equal(world.create().render(80)[2], '  Edit target file  stopped');
+  const id = world.seed({ steps: sampleSteps({ status: 'failed', reason: WORKER_ENDED_REASON }) });
+  const inspector = world.create().createInspector(id);
+  await inspector.handleKey('up');
+  const text = inspector.render(100, 30).join('\n');
+  assert.match(text, /✘ Stage 2/);
+  assert.match(text, /Edit target file · antigravity · stopped/);
 });
 
-test('the passive view keeps the running step visible in a long workflow', (t) => {
+test('the inspector scrolls a long list of wide agent titles and opens the selected tab', async (t) => {
   const world = setup(t);
   const ids = Array.from({ length: 10 }, (_, index) => `s${index}`);
-  world.seed({
-    plan: { ...samplePlan('Long'), order: ids, steps: ids.map((id) => step(id, `Part ${id}`)) },
-    steps: Object.fromEntries(ids.map((id, index) => [id, {
-      status: index === 9 ? 'running' : 'accepted', attempt: 1, dispatchId: `ctx_${id}`, terminal: `term_${id}`,
+  const id = world.seed({
+    plan: { ...samplePlan('Long'), order: ids, steps: ids.map((key, index) => step(key, `審查範圍 ${index + 1}`)) },
+    steps: Object.fromEntries(ids.map((key, index) => [key, {
+      status: index === 9 ? 'running' : 'accepted', attempt: 1, dispatchId: `ctx_${key}`, terminal: `term_${key}`,
     }])),
   });
-  const list = world.create();
-  const y = list.render(80).findIndex((line) => line.includes('Part s9'));
-  assert.ok(y >= 0);
-  list.handleMouse({ type: 'press', button: 'left', y });
-  list.handleMouse({ type: 'click', button: 'left', y });
+  const inspector = world.create().createInspector(id);
+  await inspector.handleKey('right');
+  assert.doesNotMatch(inspector.render(100, 10).join('\n'), /審查範圍 10/);
+  for (let i = 0; i < 9; i += 1) await inspector.handleKey('down');
+  assert.match(inspector.render(100, 10).join('\n'), /› ● 審查範圍 10/);
+  assert.ok(inspector.render(100, 10).length <= 10);
+  const narrow = inspector.render(30, 12).join('\n');
+  assert.match(narrow, /› ● 審查範圍 10/);
+  assert.match(narrow, /antigravity · running/);
+  assert.match(narrow, /esc close/);
+  for (let width = 1; width <= 100; width += 1) {
+    assert.ok(inspector.render(width, 12).every((line) => visibleWidth(line) <= width), `width ${width}`);
+  }
+  await inspector.handleKey('enter');
   assert.deepEqual(world.switched, [{ terminal: 'term_s9' }]);
+});
+
+test('named phases follow plan order and unlabelled steps go under Other', async (t) => {
+  const world = setup(t);
+  const plan = samplePlan();
+  plan.steps[0].phase = 'Review';
+  plan.steps[1].phase = 'Build';
+  plan.steps[0].agent = 'copilot';
+  const id = world.seed({ plan });
+  const list = world.create();
+  assert.match(list.render(100)[0], /Other \(3\/3\)/);
+  const inspector = list.createInspector(id);
+  let lines = inspector.render(100, 24);
+  assert.ok(lineOf(lines, '1 Review') < lineOf(lines, '✔ Build'));
+  assert.ok(lineOf(lines, '✔ Build') < lineOf(lines, '3 Other'));
+  assert.match(lines.join('\n'), /Other · 1 agent[\s\S]*Edit target file · antigravity · running/);
+  await inspector.handleKey('up');
+  await inspector.handleKey('up');
+  lines = inspector.render(100, 24);
+  assert.match(lines.join('\n'), /Review · 1 agent[\s\S]*Review changes · copilot · pending/);
+});
+
+test('inspector stops the selected agent or the workflow only after confirmation', async (t) => {
+  const world = setup(t, { submitControlFn: async (args) => {
+    world.submitted.push(args);
+    return { requestId: `req_${world.submitted.length}`, coordinatorLive: true };
+  } });
+  const id = world.seed();
+  const inspector = world.create().createInspector(id);
+  await inspector.handleKey('right');
+  await inspector.handleKey('char:x');
+  assert.deepEqual(inspector.render(100, 24).slice(-2), [
+    'Stop "Edit target file"?', 'y stop · n cancel · 1 later step will not run',
+  ]);
+  assert.deepEqual(world.submitted, []);
+  await inspector.handleKey('char:y');
+  assert.equal(world.submitted[0].action, 'skip');
+  assert.equal(world.submitted[0].stepId, 'step_impl');
+  assert.match(inspector.render(100, 24).join('\n'), /Edit target file · antigravity · stopping/);
+  await inspector.handleKey('left');
+  await inspector.handleKey('char:x');
+  assert.match(inspector.render(100, 24).at(-2), /^Stop workflow "Ship feature"\?$/);
+  await inspector.handleKey('escape');
+  assert.equal(world.submitted.length, 1);
+  await inspector.handleKey('char:x');
+  await inspector.handleKey('char:y');
+  assert.equal(world.submitted[1].action, 'stop');
+  assert.equal(world.submitted[1].workflowId, id);
+  assert.equal(await inspector.handleKey('escape'), 'close');
 });
 
 test('rare wide characters count as two columns', () => {
@@ -428,10 +495,10 @@ test('stopped label covers dispatched skips and cancelled steps only', (t) => {
   steps.step_prep.status = 'cancelled';
   steps.step_review.status = 'skipped';
   world.seed({ steps });
-  assert.deepEqual(world.create().render(80).slice(1), [
-    '  Prepare context  stopped',
-    '  Edit target file  stopped',
-    '  Review changes  skipped',
+  assert.deepEqual(focusedLines(world.create()).slice(1, 4), [
+    '    Prepare context  stopped',
+    '    Edit target file  stopped',
+    '    Review changes  skipped',
   ]);
 });
 
@@ -443,7 +510,7 @@ test('a workflow that settles while watched stays for ten seconds', (t) => {
   assert.equal(list.refresh(), true);
   world.clock += 9_999;
   list.refresh();
-  assert.ok(list.render(80)[0].endsWith('succeeded'));
+  assert.match(list.render(80)[0], /^✔ Ship feature.*10s$/);
   world.clock += 1;
   assert.equal(list.refresh(), true);
   assert.equal(list.hasLiveRows(), false);
@@ -451,7 +518,7 @@ test('a workflow that settles while watched stays for ten seconds', (t) => {
 
   world.seed({ status: 'failed', plan: samplePlan('Quick failure') });
   list.refresh();
-  assert.ok(list.render(80)[0].startsWith('Quick failure'));
+  assert.match(list.render(80)[0], /^✘ Quick failure/);
 });
 
 test('selection follows its row when rows are added and falls back to the workflow', async (t) => {
@@ -485,8 +552,8 @@ test('lines fit any width with wide characters and themes, and the window counts
     }
   }
   await list.handleKey('char:n');
-  assert.ok(list.render(30)[2].endsWith('running'));
-  assert.equal(list.render(80, { maxRows: 3 }).at(-1), '1 more below');
+  assert.equal(list.render(30).length, 1);
+  assert.equal(focusedLines(list, { maxRows: 3 }).at(-2), '1 more below');
 
   await list.handleKey('down');
   await list.handleKey('down');

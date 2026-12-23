@@ -27,6 +27,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     {
       "id": "config",
       "title": "Trace config loading",
+      "phase": "Investigate",
       "agent": "antigravity",
       "task": "Read-only investigation of configuration loading order. Cite files and line numbers.",
       "access": "read",
@@ -35,6 +36,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     {
       "id": "tests",
       "title": "List config tests",
+      "phase": "Investigate",
       "agent": "antigravity",
       "task": "Read-only investigation of configuration tests. List test files and names.",
       "access": "read",
@@ -43,6 +45,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
     {
       "id": "summary",
       "title": "Summarize test gaps",
+      "phase": "Summarize",
       "agent": "antigravity",
       "dependsOn": ["config", "tests"],
       "task": "Combine both accepted reports and list missing test coverage with citations.",
@@ -61,6 +64,7 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 - `steps`: Non-empty array of step objects.
   - `id`: Unique non-empty string within the workflow, ignoring letter case. It must be a valid Windows file name: no path separators, control characters or `<>:"|?*`, no trailing dot or space, and no reserved device name such as `con`.
   - `title`: Required short single-line string (trimmed, 1 to 60 Unicode code points after trimming, no control characters).
+  - `phase`: Optional display label with the same rules as `title`. Set it on each step when planning named phases. Pi groups phases in first-appearance order and shows unlabelled steps under `Other`. If every step omits it, Pi shows `Stage 1`, `Stage 2`, and so on by dependency depth. `dependsOn` and `maxParallel` govern scheduling.
   - `agent`: `"antigravity"` or `"copilot"` (`copilot` is experimental until verified in an approved environment).
   - `task`: Non-empty self-contained instructions. Workers do not see the parent prompt or skills.
   - `dependsOn`: Optional array of prerequisite step IDs (defaults to `[]`). Self-dependencies, missing IDs, and cycles are rejected. Downstream inputs are assembled in `dependsOn` order only after every dependency is accepted.
@@ -77,9 +81,11 @@ Pass a JSON object matching SPEC 4.1. Unknown fields are rejected.
 
 ## Accepting, controlling, and recovering
 
-While a workflow of the current session is live, Pi shows an inline list below the editor with each workflow's and subagent's title and status. In Pi fullscreen mode, clicking a subagent jumps to its Orca tab and clicking a workflow opens the management screen.
+Pi shows one progress row per live workflow of the current session. With an empty editor, press `Down` to focus the list, `Up` or `Down` to select, and `Enter` to open the workflow inspector. In fullscreen mode, click a row to open it. FleetList handles its keyboard shortcuts first when available.
 
-`/orca-workflow` opens the same list with keyboard focus, plus all other local workflows: `Up`/`Down` move, `Enter` jumps to the subagent's tab or opens the workflow's management screen, `x` stops the selected subagent or workflow after `y` confirms, `Esc` closes the list without stopping anything.
+In the inspector, use `Left` and `Right` to switch panes and `Up` or `Down` to select. `Enter` on an agent opens its Orca tab. `x` asks to stop the selected agent in the agents pane or the whole workflow in the phases pane. `m` opens management for replies, acceptance, rejection and retries. `Esc` closes the inspector.
+
+`/orca-workflow` opens the local workflow browser, including completed workflows and workflows from other sessions. `Up` and `Down` move, `Enter` opens a workflow’s management screen or a live agent’s tab, and `x` prompts for confirmation before stopping the selected agent or workflow.
 
 - Stopping one subagent also prevents its later dependent steps from running; the confirmation shows how many.
 - The coordinator tab still exists in the background in Orca until the workflow settles. Do not close it by hand.

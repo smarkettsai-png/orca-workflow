@@ -2,6 +2,32 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { isAgyGatedStep, validatePlan } from '../src/plan/index.js';
 
+test('phase uses title validation, stays optional and leaves dependency order intact', () => {
+  const step = { title: 'Step', agent: 'antigravity', task: 'Inspect.', access: 'read', accept: 'report' };
+  const phase = '審'.repeat(60);
+  const plan = {
+    version: 1, title: 'Workflow', maxParallel: 2,
+    steps: [
+      { ...step, id: 'after', dependsOn: ['before'], phase: ` ${phase} ` },
+      { ...step, id: 'before' },
+    ],
+  };
+  const result = validatePlan(plan);
+  assert.equal(result.ok, true);
+  assert.equal(result.plan.steps[0].phase, phase);
+  assert.equal(Object.hasOwn(result.plan.steps[1], 'phase'), false);
+  assert.deepEqual(result.plan.order, ['before', 'after']);
+  assert.equal(result.plan.maxParallel, 2);
+
+  for (const invalid of [undefined, null, 1, '', '  ', 'two\nlines', 'control\x00', 'a\u2028b', `${phase}審`]) {
+    const checked = validatePlan({ ...plan, steps: [{ ...plan.steps[0], phase: invalid }, plan.steps[1]] });
+    assert.equal(checked.ok, false);
+    assert.deepEqual(checked.diagnostics.map(({ code, stepId, field }) => [code, stepId, field]), [
+      ['INVALID_PHASE', 'after', 'phase'],
+    ]);
+  }
+});
+
 function assertDeepFrozen(value, seen = new Set()) {
   if (value === null || typeof value !== 'object' || seen.has(value)) {
     return;

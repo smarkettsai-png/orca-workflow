@@ -1823,6 +1823,8 @@ export function parseTerminalKey(data, keybindings = null) {
   if (data === '\x1b[B' || data === '\x1bOB' || keybindings?.matches?.(data, 'tui.select.down')) {
     return 'down';
   }
+  if (data === '\x1b[D' || data === '\x1bOD') return 'left';
+  if (data === '\x1b[C' || data === '\x1bOC') return 'right';
   const isPrintable = data.charCodeAt(0) !== ESC_CODE && !/[\x00-\x1f\x7f]/.test(data);
   if (data === '\r' || data === '\n' || (!isPrintable && keybindings?.matches?.(data, 'tui.select.confirm'))) {
     return 'enter';

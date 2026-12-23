@@ -57,7 +57,7 @@ const ORCA_WORKFLOW_PARAMETERS = {
   properties: {
     plan: {
       type: 'object',
-      description: 'Multi-step workflow plan object (SPEC 4.1 shape: version 1, title, steps with a short title each, optional maxParallel).',
+      description: 'Multi-step workflow plan object (SPEC 4.1 shape: version 1, title, steps with a short title each, optional maxParallel). Set each step’s optional phase to a short single-line label (1 to 60 characters) to group related steps in Pi.',
     },
     workspace: {
       type: 'string',
@@ -297,6 +297,25 @@ export function createOrcaWorkflowExtension({
     let widgetShown = false;
     let openDialog = null;
     let closeFocusedList = null;
+    let unsubscribeListInput = null;
+
+    function bindListInput(ui) {
+      if (typeof ui.onTerminalInput !== 'function') return;
+      function handleInput(data) {
+        if (!widgetShown || openDialog !== null || !editorHasFocus(listTui) || ui.getEditorText?.() !== '') {
+          list?.blurStrip();
+          return undefined;
+        }
+        const listeners = listTui?.inputListeners;
+        if (listeners instanceof Set && listeners.has(handleInput) && [...listeners].at(-1) !== handleInput) {
+          unsubscribeListInput();
+          unsubscribeListInput = ui.onTerminalInput(handleInput);
+          return undefined;
+        }
+        return list.handleStripKey(parseTerminalKey(data)) ? { consume: true } : undefined;
+      }
+      unsubscribeListInput = ui.onTerminalInput(handleInput);
+    }
 
     function redrawList() {
       listTui?.requestRender?.();
@@ -312,6 +331,19 @@ export function createOrcaWorkflowExtension({
         submitControlFn,
         onChange: redrawList,
         notify: (message) => ctx.ui.notify(message, 'warning'),
+        openInspector(workflowId) {
+          if (!canOpenDialog(ctx)) return undefined;
+          return withDialog(async (isCurrent) => {
+            const inspector = list.createInspector(workflowId);
+            let action;
+            try {
+              action = await openListDialog(ctx, inspector, true);
+            } finally {
+              inspector.dispose();
+            }
+            if (action === 'manage' && isCurrent()) await openScreen(ctx, sessionId, workflowId);
+          });
+        },
         openWorkflow(workflowId) {
           if (closeFocusedList !== null) {
             closeFocusedList(workflowId);
@@ -370,6 +402,8 @@ export function createOrcaWorkflowExtension({
     }
 
     function closeList() {
+      unsubscribeListInput?.();
+      unsubscribeListInput = null;
       list?.dispose();
       list = null;
       openDialog = null;
@@ -402,26 +436,26 @@ export function createOrcaWorkflowExtension({
       }
     }
 
-    function openFocusedList(ctx, focusedList) {
+    function openListDialog(ctx, view, overlay = false) {
       return ctx.ui.custom((tui, theme, keybindings, done) => {
         let finished = false;
         listTui = tui;
 
-        function finish(workflowId) {
+        function finish(result) {
           if (finished) {
             return;
           }
           finished = true;
           closeFocusedList = null;
-          done(workflowId);
+          done(result);
         }
         closeFocusedList = finish;
 
         async function handleKey(key) {
           try {
-            if ((await focusedList.handleKey(key)) === 'close') {
-              finish();
-            }
+            const result = await view.handleKey(key);
+            if (result === 'close') finish();
+            if (result === 'manage') finish(result);
           } catch {
             ctx.ui.notify('That action failed. Try again.', 'warning');
           }
@@ -429,14 +463,16 @@ export function createOrcaWorkflowExtension({
 
         return {
           focused: true,
-          render: (width) => focusedList.render(width, { focused: true, theme }),
+          render: (width) => overlay
+            ? view.render(width, Math.max(1, Math.floor((tui?.terminal?.rows ?? 24) * 0.85)))
+            : view.render(width, { focused: true, theme }),
           handleInput(data) {
             const key = finished ? null : parseTerminalKey(data, keybindings);
             if (key !== null) {
               void handleKey(key);
             }
           },
-          handleMouse: (event) => (finished ? undefined : focusedList.handleMouse(event)),
+          handleMouse: (event) => (finished ? undefined : view.handleMouse?.(event)),
           invalidate() {},
           dispose() {
             if (closeFocusedList === finish) {
@@ -445,7 +481,7 @@ export function createOrcaWorkflowExtension({
             finished = true;
           },
         };
-      });
+      }, overlay ? { overlay: true, overlayOptions: { width: '90%', maxHeight: '85%' } } : undefined);
     }
 
     function openScreen(ctx, sessionId, initialWorkflowId = null) {
@@ -841,7 +877,7 @@ export function createOrcaWorkflowExtension({
       parameters: ORCA_AGENT_PARAMETERS,
       renderCall: createToolCallRenderer('OrcaAgent', (args) => args?.title),
       renderResult: createToolResultRenderer('OrcaAgent'),
-      async execute(toolCallId, params, signal, onUpdate, ctx) {
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const plan = buildAgentPlan({
             agent: params?.agent,
@@ -883,11 +919,11 @@ export function createOrcaWorkflowExtension({
       name: 'OrcaWorkflow',
       label: 'OrcaWorkflow',
       description:
-        'Submit a multi-step workflow plan (SPEC 4.1 shape) via orca-workflow. Write steps require non-empty paths and accept "review". The tool returns at once and the result arrives later as a follow-up message; never poll.',
+        'Submit a multi-step workflow plan (SPEC 4.1 shape) via orca-workflow. Set each step’s phase to group related steps in Pi. Write steps require non-empty paths and accept "review". The tool returns at once and the result arrives later as a follow-up message; never poll.',
       parameters: ORCA_WORKFLOW_PARAMETERS,
       renderCall: createToolCallRenderer('OrcaWorkflow', (args) => args?.plan?.title),
       renderResult: createToolResultRenderer('OrcaWorkflow'),
-      async execute(toolCallId, params, signal, onUpdate, ctx) {
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const { submitted, stepCount, title } = await submitAndWatch({
             plan: params?.plan,
@@ -934,7 +970,8 @@ export function createOrcaWorkflowExtension({
           await withDialog(async (isCurrent) => {
             list ??= createList(ctx, sessionId);
             list.refresh();
-            const workflowId = await openFocusedList(ctx, list);
+            list.blurStrip();
+            const workflowId = await openListDialog(ctx, list);
             if (workflowId !== undefined && isCurrent()) {
               await openScreen(ctx, sessionId, workflowId);
             }
@@ -1006,7 +1043,7 @@ export function createOrcaWorkflowExtension({
       }
     });
 
-    pi.on('session_start', (event, ctx) => {
+    pi.on('session_start', (_event, ctx) => {
       stopTimer();
       closeList();
       watched.clear();
@@ -1014,6 +1051,11 @@ export function createOrcaWorkflowExtension({
       activeCtx = ctx;
       activeSessionId = ctx.sessionManager.getSessionId() ?? null;
       refreshList();
+      if (canShowWidget(ctx) && canOpenDialog(ctx)) {
+        setImmediate(() => {
+          if (activeCtx === ctx && activeSessionId !== null && unsubscribeListInput === null) bindListInput(ctx.ui);
+        });
+      }
 
       if (activeSessionId !== null) {
         let workflows = [];
