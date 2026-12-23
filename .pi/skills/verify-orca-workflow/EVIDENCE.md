@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 階段分組、單行摘要與雙欄彈窗 18ecb2c071f988fe3f5fb061fa4141aa918dd1b9
+
+- `npm test`：584 項，583 通過，0 失敗，1 略過。首次完整執行有 1 項重試逾時測試失敗，單獨與完整重跑皆通過。
+- `verify.mjs --proof`：40/40 性質、40/40 突變、12/12 交錯。
+- 實機（拋棄式 Pi 同時載入 pi-subagents、真實 Orca、三步驟兩階段的 agy 流程）：單行摘要、`↓` 聚焦、`Enter` 開彈窗、左右欄切換、`↵` 跳到 agy 分頁、`x` 停止步驟皆如預期。
+- 未測試：pi-subagents 正在顯示自己的清單時的按鍵優先權（只有自動測試），以及實機上的第二階段執行畫面。
+
 ## Pi 內嵌列表與外部停止偵測 6d81514fa17942a10cf2ebc85db48329760e44ac
 
 Windows 本機執行 `npm test`：578 項，577 通過，0 失敗，1 項僅限 Unix 而略過。`node .pi/skills/verify-orca-workflow/verify.mjs --proof` exit 0，8 個模型、40/40 項性質、40/40 項性質的變異驗證與 12/12 組交錯通過，findings 0、errors 0。
