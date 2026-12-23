@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { validateReport } from '../accept/index.js';
+import { isReportFormatFailure } from '../accept/validate.js';
 import { formatCliCommand } from '../cli/args.js';
 import { OrcaError, createOrcaClient, isTransientOrcaError } from '../orca/client.js';
 import { resolveOrcaArgv } from '../orca/command.js';
@@ -216,6 +217,7 @@ function createEmptyStepState() {
     lockHeld: false,
     gate: null,
     gateFixes: 0,
+    reportRepairs: 0,
     retryOfDispatchId: null,
     retryOfTaskId: null,
     retryMode: null,
@@ -354,6 +356,7 @@ export async function runCoordinator({
     const recordedGatePasses = new Map();
     const recordedGateFailures = new Map();
     const deferredGateRepairs = new Map();
+    const deferredReportRepairs = new Map();
     const deferredGateMessages = new Map();
     const dispatchTerminals = new Map();
     const formerRecipients = new Set();
@@ -654,6 +657,202 @@ export async function runCoordinator({
       });
       await finishFailedGate(step.id, st, eventFields);
       return { settled: null, changed: true };
+    }
+
+    async function dispatchReportRepair(step, st, { reasons, messageId }) {
+      const previousDispatchId = st.dispatchId;
+      const previousTaskId = st.taskId;
+      const repairPath = path.join(
+        resolvedHome,
+        'specs',
+        workflowId,
+        `${step.id}-report-repair-${st.reportRepairs + 1}.md`,
+      );
+      const requiredChecks =
+        Array.isArray(step.requiredChecks) && step.requiredChecks.length > 0
+          ? `Required checks (each must have status "passed"): ${JSON.stringify(step.requiredChecks)}.`
+          : 'Checks: array of { name, status, evidence } (may be empty if no requiredChecks).';
+      const repairContent = [
+        `Your previous worker_done report for workflow ${workflowId}, step ${step.id} had a format problem.`,
+        'Do not redo the task or modify files. Resend only worker_done with outcome "succeeded" and a valid JSON report body matching the required format.',
+        '',
+        `Validation errors: ${reasons.join('; ')}`,
+        '',
+        'Required JSON object:',
+        JSON.stringify(
+          {
+            summary: '<non-empty string>',
+            evidence: ['<non-empty string>'],
+            checks: [{ name: '<check name>', status: 'passed', evidence: '<non-empty string>' }],
+            blockers: [],
+          },
+          null,
+          2,
+        ),
+        requiredChecks,
+        'Valid check statuses: "passed", "failed", or "skipped".',
+        'On Windows, write the JSON to a UTF-8 temp file outside the workspace and pass it with --body-file <path>.',
+      ].join('\n');
+      try {
+        ensureDir(path.dirname(repairPath));
+        writeFileAtomic(repairPath, repairContent);
+      } catch (error) {
+        return { error };
+      }
+
+      store.appendEvent(workflowId, {
+        type: 'report_repair_intent',
+        runId,
+        stepId: step.id,
+        attempt: st.attempt,
+        dispatchId: previousDispatchId,
+        taskId: previousTaskId,
+        messageId,
+        payload: {
+          mode: 'follow_up',
+          previousDispatchId,
+          previousTaskId,
+          specFile: repairPath,
+          reasons,
+        },
+      });
+
+      let started;
+      try {
+        started = await orca.send({
+          dispatch: previousDispatchId,
+          subject: `Resend report for ${step.id}`,
+          bodyFile: repairPath,
+        });
+      } catch (error) {
+        return { error };
+      }
+
+      const matchesFollowUp =
+        started.delivery === 'follow_up' && started.followUpOf === previousDispatchId;
+      if (
+        started.runId !== runId ||
+        !normalizeHandle(started.dispatchId) ||
+        !normalizeHandle(started.taskId) ||
+        dispatchToStepId.has(started.dispatchId) ||
+        !matchesFollowUp
+      ) {
+        return { error: new Error('Report resend follow-up returned an unconfirmed or conflicting receipt.') };
+      }
+
+      st.reportRepairs += 1;
+      st.attempts.push({
+        attempt: st.attempt,
+        dispatchId: previousDispatchId,
+        status: 'failed',
+        reason: `Report format invalid: ${reasons.join('; ')}`,
+      });
+      oldDispatchIds.add(previousDispatchId);
+      dispatchToStepId.set(previousDispatchId, step.id);
+      st.attempt += 1;
+      st.dispatchId = started.dispatchId;
+      st.taskId = started.taskId;
+      st.terminal = started.terminal ?? st.terminal;
+      if (st.terminal) {
+        dispatchTerminals.set(st.dispatchId, st.terminal);
+      }
+      st.status = 'running';
+      st.reason = null;
+      st.reasons = [];
+      st.verdict = null;
+      st.summary = null;
+      st.evidence = [];
+      st.checks = [];
+      st.attachments = undefined;
+      st.startedAt = new Date().toISOString();
+      st.endedAt = null;
+      st.lastActivityAt = st.startedAt;
+      st.window = started.keptOpen === true || st.window === 'retained' ? 'retained' : 'open';
+      dispatchToStepId.set(started.dispatchId, step.id);
+      updateStepLockDispatch(step.id, started.dispatchId, st.attempt);
+      store.appendEvent(workflowId, {
+        type: 'report_repair_dispatched',
+        runId,
+        stepId: step.id,
+        attempt: st.attempt,
+        taskId: st.taskId,
+        dispatchId: st.dispatchId,
+        messageId,
+        payload: {
+          mode: 'follow_up',
+          previousDispatchId,
+          previousTaskId,
+          terminal: st.terminal ?? null,
+          keptOpen: started.keptOpen === true,
+          reasons,
+        },
+      });
+      return true;
+    }
+
+    async function resolveReportRepair(step, st, { reasons, messageId }) {
+      const repair = await dispatchReportRepair(step, st, { reasons, messageId });
+      if (repair === true) {
+        return { settled: null, changed: true };
+      }
+      st.reportRepairs = Math.max(st.reportRepairs, 1);
+      const reason = `${reasons.join('; ')}; report resend was tried but failed: ${repair.error.message}`;
+      st.status = 'failed';
+      st.verdict = 'failed';
+      st.reason = reason;
+      st.reasons = [reason];
+      store.appendEvent(workflowId, {
+        type: 'report_repair_failed',
+        runId,
+        stepId: step.id,
+        attempt: st.attempt,
+        taskId: st.taskId ?? undefined,
+        dispatchId: st.dispatchId ?? undefined,
+        messageId,
+        payload: { message: repair.error.message, reasons },
+      });
+      await tryReleaseFailedStepWriteLock(step.id);
+      store.appendEvent(workflowId, {
+        type: 'step_failed',
+        runId,
+        stepId: step.id,
+        attempt: st.attempt,
+        taskId: st.taskId ?? undefined,
+        dispatchId: st.dispatchId ?? undefined,
+        messageId,
+        payload: { verdict: 'failed', reasons: st.reasons },
+      });
+      return { settled: null, changed: true };
+    }
+
+    async function drainDeferredReportRepairs() {
+      let changed = false;
+      for (const [stepId, deferred] of [...deferredReportRepairs.entries()]) {
+        if (paused) {
+          break;
+        }
+        const midControl = await applyPendingPauseOrStop();
+        if (midControl.changed) {
+          changed = true;
+        }
+        if (midControl.settled !== null) {
+          return { settled: midControl.settled, changed: true };
+        }
+        if (paused) {
+          break;
+        }
+        deferredReportRepairs.delete(stepId);
+        const step = stepById.get(stepId);
+        const st = stepStates.get(stepId);
+        const repairOutcome = await resolveReportRepair(step, st, deferred);
+        if (repairOutcome.settled !== null) {
+          return { settled: repairOutcome.settled, changed: true };
+        }
+        if (repairOutcome.changed) {
+          changed = true;
+        }
+      }
+      return { settled: null, changed };
     }
 
     async function drainDeferredGateRepairs() {
@@ -1902,6 +2101,7 @@ export async function runCoordinator({
       st.evidence = [];
       st.checks = [];
       st.gate = null;
+      st.reportRepairs = 0;
       st.attachments = undefined;
       st.startedAt = null;
       st.endedAt = null;
@@ -3072,7 +3272,8 @@ export async function runCoordinator({
           continue;
         }
 
-        if ((st.status !== 'running' && st.status !== 'waiting_human') || deferredGateRepairs.has(routedStepId)) {
+        if ((st.status !== 'running' && st.status !== 'waiting_human') ||
+            deferredGateRepairs.has(routedStepId) || deferredReportRepairs.has(routedStepId)) {
           store.appendEvent(workflowId, {
             type: 'message_ignored',
             runId,
@@ -3122,6 +3323,33 @@ export async function runCoordinator({
           st.endedAt = nowIso;
           st.question = null;
           st.stalled = false;
+
+          const formatFailure =
+            validation.verdict === 'failed' &&
+            isReportFormatFailure(step, receipt, report, { dispatchId: st.dispatchId });
+          if (formatFailure && st.reportRepairs < 1 && st.dispatchId) {
+            if (paused || hasPendingPauseOrStop()) {
+              st.status = 'running';
+              const midControl = await applyPendingPauseOrStop();
+              if (midControl.settled !== null) {
+                return { settled: midControl.settled, changed: true };
+              }
+              if (paused) {
+                deferredReportRepairs.set(step.id, { reasons: validation.reasons, messageId: message.id });
+                changed = true;
+                continue;
+              }
+            }
+            const repairOutcome = await resolveReportRepair(step, st, {
+              reasons: validation.reasons,
+              messageId: message.id,
+            });
+            if (repairOutcome.settled !== null) {
+              return { settled: repairOutcome.settled, changed: true };
+            }
+            changed = true;
+            continue;
+          }
 
           const gatePass = recordedGatePasses.get(message.id);
           const hasMatchingGatePass = gatePass && gatePass.runId === runId && gatePass.stepId === step.id &&
@@ -3272,8 +3500,13 @@ export async function runCoordinator({
               payload: { verdict: validation.verdict },
             });
           } else {
+            const reasons =
+              formatFailure && st.reportRepairs > 0
+                ? [...validation.reasons, 'Report resend was already tried.']
+                : validation.reasons;
             st.status = 'failed';
-            st.reason = validation.reasons.join('; ');
+            st.reason = reasons.join('; ');
+            st.reasons = reasons;
             await tryReleaseFailedStepWriteLock(step.id);
             store.appendEvent(workflowId, {
               type: 'step_failed',
@@ -3283,7 +3516,7 @@ export async function runCoordinator({
               taskId: st.taskId ?? undefined,
               dispatchId: st.dispatchId,
               messageId: message.id,
-              payload: { verdict: validation.verdict, reasons: validation.reasons },
+              payload: { verdict: validation.verdict, reasons },
             });
           }
           changed = true;
@@ -3328,7 +3561,7 @@ export async function runCoordinator({
       const nowIso = new Date(nowMs).toISOString();
 
       for (const [stepId, st] of activeSteps()) {
-        if (!st.dispatchId || deferredGateRepairs.has(stepId) || deferredGateMessages.has(stepId)) {
+        if (!st.dispatchId || deferredGateRepairs.has(stepId) || deferredReportRepairs.has(stepId) || deferredGateMessages.has(stepId)) {
           continue;
         }
         const lastActMs = Date.parse(st.lastActivityAt ?? st.startedAt ?? workflowStartedAt);
@@ -3516,6 +3749,41 @@ export async function runCoordinator({
         return;
       }
 
+      if (ev.type === 'report_repair_intent' || ev.type === 'report_repair_failed') {
+        st.reportRepairs = Math.max(st.reportRepairs, 1);
+        return;
+      }
+
+      if (ev.type === 'report_repair_dispatched') {
+        st.reportRepairs = Math.max(st.reportRepairs, 1);
+        st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
+        if (ev.payload?.previousDispatchId) {
+          oldDispatchIds.add(ev.payload.previousDispatchId);
+          dispatchToStepId.set(ev.payload.previousDispatchId, stepId);
+        }
+        st.dispatchId = ev.dispatchId ?? st.dispatchId;
+        st.taskId = ev.taskId ?? st.taskId;
+        st.terminal = ev.payload?.terminal ?? st.terminal;
+        if (st.dispatchId && ev.payload?.terminal) {
+          dispatchTerminals.set(st.dispatchId, ev.payload.terminal);
+        }
+        st.status = 'running';
+        st.reason = null;
+        st.reasons = [];
+        st.verdict = null;
+        st.summary = null;
+        st.evidence = [];
+        st.checks = [];
+        st.attachments = undefined;
+        st.endedAt = null;
+        st.lastActivityAt = ev.time ?? st.lastActivityAt;
+        st.window = ev.payload?.keptOpen === true || st.window === 'retained' ? 'retained' : 'open';
+        if (st.dispatchId) {
+          dispatchToStepId.set(st.dispatchId, stepId);
+        }
+        return;
+      }
+
       if (ev.type === 'gate_fix_dispatched') {
         st.gateFixes = Math.max(st.gateFixes, 1);
         st.attempt = Math.max(st.attempt, ev.attempt ?? st.attempt);
@@ -3690,6 +3958,7 @@ export async function runCoordinator({
         st.retryMode = freshTask ? 'fresh_task' : null;
         st.checks = [];
         st.gate = null;
+        st.reportRepairs = 0;
         st.agentWait = undefined;
         st.status = 'pending';
         st.dispatchId = null;
@@ -3954,12 +4223,73 @@ export async function runCoordinator({
       return null;
     }
 
-    function recoverSettlement(events, snapshot, pendingIntents, pendingGates) {
+    function trackPendingReportRepair(pending, key, ev) {
+      const current = pending.get(key) ?? {};
+      if (ev.type === 'report_repair_intent') {
+        pending.set(key, { ...current, intent: ev, latest: ev });
+      } else if (ev.type === 'report_repair_failed') {
+        pending.set(key, { ...current, repairFailure: ev, latest: ev });
+      } else if (['report_repair_dispatched', 'step_failed', 'step_retried', 'step_skipped', 'step_accepted', 'step_rejected'].includes(ev.type)) {
+        pending.delete(key);
+      }
+    }
+
+    async function reconcilePendingReportRepairs(pending) {
+      let changed = false;
+      for (const { intent, repairFailure, latest } of pending.values()) {
+        const { stepId } = latest;
+        const st = stepStates.get(stepId);
+        if (!st) {
+          continue;
+        }
+        const messageId = intent?.messageId ?? repairFailure?.messageId;
+        const message = recordedMessages.get(messageId);
+        if (message && matchesMessage(message, st, 'journal', stepId)) {
+          applyReport(st, parseReport(message.body));
+        }
+        st.reportRepairs = Math.max(st.reportRepairs, 1);
+        const origReasons = Array.isArray(intent?.payload?.reasons)
+          ? intent.payload.reasons
+          : Array.isArray(repairFailure?.payload?.reasons)
+            ? repairFailure.payload.reasons
+            : st.reasons;
+        const origText = origReasons.length > 0 ? origReasons.join('; ') : 'Report format invalid';
+        const reason = repairFailure
+          ? `${origText}; report resend was tried but failed: ${repairFailure.payload?.message ?? 'no details recorded'}`
+          : `${origText}; report resend (${intent.payload?.mode ?? 'follow_up'}) was tried but outcome could not be confirmed after takeover. See ${intent.payload?.specFile ?? 'repair spec'}.`;
+        st.status = 'failed';
+        st.verdict = 'failed';
+        st.reason = reason;
+        st.reasons = [reason];
+        st.endedAt = st.endedAt ?? new Date().toISOString();
+        st.question = null;
+        st.stalled = false;
+        await tryReleaseFailedStepWriteLock(stepId);
+        store.appendEvent(workflowId, {
+          type: 'step_failed',
+          runId,
+          stepId,
+          attempt: st.attempt,
+          taskId: st.taskId ?? undefined,
+          dispatchId: st.dispatchId ?? undefined,
+          ...(messageId ? { messageId } : {}),
+          payload: { verdict: 'failed', reasons: st.reasons },
+        });
+        changed = true;
+      }
+      return changed;
+    }
+
+    function recoverSettlement(events, snapshot, pendingIntents, pendingGates, pendingReportRepairs = new Map()) {
       const lastRetrySeq = events.findLast((ev) => ev.type === 'step_retried')?.seq ?? 0;
       const result = store.readLatestResult(workflowId);
       const journal = result?.settlement;
       const unfinishedGates = [...pendingGates.values()];
-      if (unfinishedGates.some(({ latest }) => latest.seq > (journal?.afterSeq ?? 0))) {
+      const unfinishedRepairs = [...pendingReportRepairs.values()];
+      if (
+        unfinishedGates.some(({ latest }) => latest.seq > (journal?.afterSeq ?? 0)) ||
+        unfinishedRepairs.some(({ latest }) => latest.seq > (journal?.afterSeq ?? 0))
+      ) {
         return null;
       }
       const gateOutcomeSettled = result?.status === 'unknown' && unfinishedGates.some(({ outcome }) => outcome);
@@ -4121,6 +4451,8 @@ export async function runCoordinator({
 
       const pendingIntents = new Map();
       const pendingGates = new Map();
+      const pendingReportRepairs = new Map();
+      const stepReportRepairs = new Map();
       for (const ev of events) {
         if (ev.type === 'submitted' && typeof ev.time === 'string') {
           workflowStartedAt = ev.time;
@@ -4138,18 +4470,21 @@ export async function runCoordinator({
         } else if (ev.messageId && ev.type !== 'gate_fix_intent') {
           appliedMessageIds.add(ev.messageId);
         }
-        if ((ev.type === 'dispatched' || ev.type === 'intent_adopted' || ev.type === 'gate_fix_dispatched') &&
+        if ((ev.type === 'dispatched' || ev.type === 'intent_adopted' || ev.type === 'gate_fix_dispatched' || ev.type === 'report_repair_dispatched') &&
             ev.payload?.terminal) {
           const evDispatch = ev.dispatchId ?? ev.payload?.dispatchId ?? null;
           if (evDispatch) {
             dispatchTerminals.set(evDispatch, ev.payload.terminal);
           }
         }
-        if (ev.type === 'step_retried' && ev.payload?.previousDispatchId) {
+        if ((ev.type === 'step_retried' || ev.type === 'report_repair_dispatched') && ev.payload?.previousDispatchId) {
           oldDispatchIds.add(ev.payload.previousDispatchId);
           if (typeof ev.stepId === 'string') {
             dispatchToStepId.set(ev.payload.previousDispatchId, ev.stepId);
           }
+        }
+        if (ev.type === 'report_repair_dispatched' && typeof ev.stepId === 'string' && ev.dispatchId) {
+          dispatchToStepId.set(ev.dispatchId, ev.stepId);
         }
         const stepId = typeof ev.stepId === 'string' ? ev.stepId : null;
         if (stepId && stepStates.has(stepId)) {
@@ -4157,6 +4492,13 @@ export async function runCoordinator({
           if (ev.runId === runId) {
             const gateKey = ev.type === 'gate_fix_dispatched' ? `${stepId}:${ev.attempt - 1}` : intentKey;
             trackPendingGateOutcome(pendingGates, gateKey, ev);
+            const repairKey = ev.type === 'report_repair_dispatched' ? `${stepId}:${ev.attempt - 1}` : intentKey;
+            trackPendingReportRepair(pendingReportRepairs, repairKey, ev);
+            if (ev.type === 'report_repair_intent' || ev.type === 'report_repair_dispatched' || ev.type === 'report_repair_failed') {
+              stepReportRepairs.set(stepId, Math.max(stepReportRepairs.get(stepId) ?? 0, 1));
+            } else if (ev.type === 'step_retried') {
+              stepReportRepairs.set(stepId, 0);
+            }
           }
           if (ev.type === 'dispatch_intent') {
             pendingIntents.set(intentKey, {
@@ -4220,6 +4562,10 @@ export async function runCoordinator({
         st.lockHeld = heldLocks.some((lock) => lock.stepId === id);
       }
 
+      for (const [id, count] of stepReportRepairs) {
+        stepStates.get(id).reportRepairs = count;
+      }
+
       for (const [key, { latest }] of pendingGates) {
         const st = stepStates.get(latest.stepId);
         if (latest.attempt !== st.attempt || (latest.dispatchId !== undefined && latest.dispatchId !== st.dispatchId) ||
@@ -4228,7 +4574,15 @@ export async function runCoordinator({
         }
       }
 
-      const recoveredSettlement = recoverSettlement(events, snapshot, pendingIntents, pendingGates);
+      for (const [key, { latest }] of pendingReportRepairs) {
+        const st = stepStates.get(latest.stepId);
+        if (latest.attempt !== st.attempt || (latest.dispatchId !== undefined && latest.dispatchId !== st.dispatchId) ||
+            (latest.taskId !== undefined && latest.taskId !== st.taskId)) {
+          pendingReportRepairs.delete(key);
+        }
+      }
+
+      const recoveredSettlement = recoverSettlement(events, snapshot, pendingIntents, pendingGates, pendingReportRepairs);
       if (recoveredSettlement) {
         return recoveredSettlement;
       }
@@ -4265,7 +4619,7 @@ export async function runCoordinator({
       }
 
       let inboxMessages;
-      if (pendingGates.size === 0) {
+      if (pendingGates.size === 0 && pendingReportRepairs.size === 0) {
         inboxMessages = await loadTakeoverInbox(pendingIntents);
         if (inboxMessages === null) {
           return { workflowId, status: 'unknown', runId, result: null };
@@ -4302,12 +4656,19 @@ export async function runCoordinator({
         awaitControlDeadline = Date.now() + Math.max(0, awaitControlTimeoutMs);
       }
 
-      if (pendingGates.size > 0) {
-        const gateSettlement = await reconcilePendingGateOutcomes(pendingGates);
-        if (gateSettlement !== null) {
-          return gateSettlement;
+      if (pendingGates.size > 0 || pendingReportRepairs.size > 0) {
+        if (pendingGates.size > 0) {
+          const gateSettlement = await reconcilePendingGateOutcomes(pendingGates);
+          if (gateSettlement !== null) {
+            return gateSettlement;
+          }
+          preservedUnknown = null;
         }
-        preservedUnknown = null;
+        if (pendingReportRepairs.size > 0) {
+          if (await reconcilePendingReportRepairs(pendingReportRepairs)) {
+            preservedUnknown = null;
+          }
+        }
         inboxMessages = await loadTakeoverInbox(pendingIntents);
         if (inboxMessages === null) {
           return { workflowId, status: 'unknown', runId, result: null };
@@ -4408,6 +4769,13 @@ export async function runCoordinator({
           return repairResult.settled;
         }
         if (repairResult.changed) {
+          stateChanged = true;
+        }
+        const reportRepairResult = await drainDeferredReportRepairs();
+        if (reportRepairResult.settled !== null) {
+          return reportRepairResult.settled;
+        }
+        if (reportRepairResult.changed) {
           stateChanged = true;
         }
         const deferredGateResult = await drainDeferredGateMessages();

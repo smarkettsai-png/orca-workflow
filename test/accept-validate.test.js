@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateReport } from '../src/accept/index.js';
+import { isReportFormatFailure } from '../src/accept/validate.js';
 
 function makeStep(overrides = {}) {
   return {
@@ -243,4 +244,72 @@ test('validateReport returns passed instead of needs_review only for AGY steps w
     { dispatchId: 'ctx_100' },
   );
   assert.deepEqual(copilotGatedReview, { verdict: 'needs_review', reasons: [] });
+});
+
+test('isReportFormatFailure matches only pure report format errors on succeeded matching receipts', () => {
+  const step = makeStep({ requiredChecks: ['config-paths'] });
+  assert.equal(isReportFormatFailure(step, makeReceipt(), null, { dispatchId: 'ctx_100' }), true);
+  assert.equal(isReportFormatFailure(step, makeReceipt(), 'text', { dispatchId: 'ctx_100' }), true);
+  assert.equal(isReportFormatFailure(step, makeReceipt(), {}, { dispatchId: 'ctx_100' }), true);
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt(), makeReport({ summary: '  ' }), { dispatchId: 'ctx_100' }),
+    true,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt(), makeReport({ evidence: [] }), { dispatchId: 'ctx_100' }),
+    true,
+  );
+  assert.equal(
+    isReportFormatFailure(
+      step,
+      makeReceipt(),
+      makeReport({ checks: [{ name: 'config-paths', status: 'ok', evidence: 'done' }] }),
+      { dispatchId: 'ctx_100' },
+    ),
+    true,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt(), makeReport({ blockers: undefined }), { dispatchId: 'ctx_100' }),
+    true,
+  );
+
+  assert.equal(isReportFormatFailure(step, makeReceipt(), makeReport(), { dispatchId: 'ctx_100' }), false);
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt(), makeReport({ blockers: ['waiting'] }), { dispatchId: 'ctx_100' }),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(
+      step,
+      makeReceipt(),
+      makeReport({ summary: '', blockers: ['waiting'] }),
+      { dispatchId: 'ctx_100' },
+    ),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(
+      step,
+      makeReceipt(),
+      makeReport({ checks: [{ name: 'config-paths', status: 'failed', evidence: 'boom' }] }),
+      { dispatchId: 'ctx_100' },
+    ),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt(), makeReport({ checks: [] }), { dispatchId: 'ctx_100' }),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt({ outcome: 'failed' }), null, { dispatchId: 'ctx_100' }),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt({ dispatchId: 'ctx_other' }), null, { dispatchId: 'ctx_100' }),
+    false,
+  );
+  assert.equal(
+    isReportFormatFailure(step, makeReceipt({ agent: 'copilot' }), null, { dispatchId: 'ctx_100' }),
+    false,
+  );
 });
