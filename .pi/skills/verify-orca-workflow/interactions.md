@@ -1,6 +1,6 @@
 # verify-orca-workflow 互動矩陣與跨群組交錯（28 對 + 12 項實測 + 高階競態）
 
-- **同步基準 commit**：`0d5126ddd950dc9f9608bdf5e1e4e19cf93dda07`
+- **同步基準 commit**：`883309e7ff6933bfc0cd0983595f16bd922d3c43`
 - **群組範圍**：`V01`–`V08`（共 `C(8,2) = 28` 對無序群組組合，全部映射至證據、非互動說明或明確缺口）
 - **可執行跨群組驗證器**：[interactions.mjs](interactions.mjs)（涵蓋全部 12 項指定交錯，直接對真實 `src/` 模組執行）
 

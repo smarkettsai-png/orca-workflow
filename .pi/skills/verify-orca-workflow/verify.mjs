@@ -7,7 +7,7 @@ import { CROSS_GROUP_IDS, runCrossGroupInteractions } from './interactions.mjs';
 
 const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SKILL_DIR, '..', '..', '..');
-const SYNC_COMMIT = '0d5126ddd950dc9f9608bdf5e1e4e19cf93dda07';
+const SYNC_COMMIT = '883309e7ff6933bfc0cd0983595f16bd922d3c43';
 
 const EXPECTED_GROUP_COUNTS = {
   V01: 5,

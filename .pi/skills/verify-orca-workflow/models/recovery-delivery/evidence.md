@@ -1,7 +1,7 @@
 # 驗證證據與涵蓋報告：recovery-delivery（V07 / V08）
 
 - 群組：`recovery-delivery`
-- 同步 commit：`0d5126ddd950dc9f9608bdf5e1e4e19cf93dda07`
+- 同步 commit：`883309e7ff6933bfc0cd0983595f16bd922d3c43`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 

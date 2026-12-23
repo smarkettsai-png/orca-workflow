@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 重載時載入新版 src 883309e7ff6933bfc0cd0983595f16bd922d3c43
+
+- `npm test`：625 項，624 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/pi-reload.test.js`；換回舊入口檔時會失敗。
+- 未涵蓋：模型沒有擴充套件重載這條路徑。
+
 ## 新增 remove 指令 0d5126ddd950dc9f9608bdf5e1e4e19cf93dda07
 
 - `npm test`：624 項，623 通過，0 失敗，1 略過。
