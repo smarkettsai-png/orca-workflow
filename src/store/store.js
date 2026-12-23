@@ -789,8 +789,21 @@ export function createStore(root) {
     return Boolean(terminal) && readJsonObjectOrNull(keepOpenPath(id, terminal), 'CORRUPT_WINDOW', 'keep-open') !== null;
   }
 
+  function archiveWorkflow(id) {
+    const dir = requireWorkflowDir(id);
+    const target = path.join(storeRoot, 'removed', id);
+    const specs = path.join(storeRoot, 'specs', id);
+    ensureDir(target);
+    if (fs.existsSync(specs)) {
+      fs.renameSync(specs, path.join(target, 'specs'));
+    }
+    fs.renameSync(dir, path.join(target, 'workflow'));
+    return target;
+  }
+
   return {
     root: storeRoot,
+    archiveWorkflow,
     keepWindowOpen,
     isWindowKeptOpen,
     initWorkflow,

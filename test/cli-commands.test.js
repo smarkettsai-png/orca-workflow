@@ -691,6 +691,7 @@ test('missing and unknown command messages work', async () => {
       'skip',
       'inspect',
       'stop',
+      'remove',
     ]) {
       assert.match(missingEnv.error.message, new RegExp(cmd));
     }

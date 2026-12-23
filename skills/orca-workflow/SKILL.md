@@ -128,6 +128,7 @@ Resolve `<bin>` to the installed `orca-workflow` binary path (either `orca-workf
 <bin> retry <workflowId> <stepId> --attempt <n> --yes --json
 <bin> skip <workflowId> <stepId> --attempt <n> --yes --json
 <bin> stop <workflowId> --yes --json
+<bin> remove <workflowId> --yes --json
 ```
 
 All CLI commands support `--json`, emit structured JSON on stdout, write diagnostics to stderr, and never auto-confirm interactive actions. Reading `result` never consumes or deletes it.

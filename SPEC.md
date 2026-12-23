@@ -273,6 +273,7 @@ Pi 重載後可依流程 ID 重新開啟進度與歷史結果。
 | `orca-workflow skip <id> <step>` | 核對目前嘗試並列出下游影響，確認後跳過 |
 | `orca-workflow inspect <id> <step>` | 檢視指定工作及可用操作，互動回覆、驗收或保留視窗 |
 | `orca-workflow stop <id>` | 提交取消要求並回報確認狀態，仍有工作者未確認停止時列出清單 |
+| `orca-workflow remove <id>` | 將已結束的流程移出清單並釋放其寫入鎖，紀錄保留在 `removed/`。無法證明工作者已停止時拒絕 |
 
 `inspect --json` 僅輸出狀態與操作說明，不等待輸入。非互動環境不得自動同意需要確認的操作。
 最小 Claude Code 用法涵蓋 `doctor`、`run`、`status`、`result`、`stop`。

@@ -115,6 +115,7 @@ Full result: node "<安裝目錄>/bin/orca-workflow.js" result <workflowId> --js
 | `result <workflowId> [--version <n>]` | 取得最終結果，預設為最新版本；取回不會刪除結果 |
 | `list` | 列出所有流程 |
 | `stop <workflowId> --yes` | 取消流程；沒加 `--yes` 只會提示確認指令 |
+| `remove <workflowId> --yes` | 把已結束（含 `unknown`）的流程移出清單並釋放它的寫入鎖。流程、coordinator 或 worker 仍在執行時會拒絕；紀錄移到資料目錄的 `removed/<workflowId>/`，不會刪除 |
 | `doctor [--agent <name>]` | 檢查 Orca 與代理是否可用 |
 | `--version` | 顯示版本 |
 

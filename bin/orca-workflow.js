@@ -13,6 +13,7 @@ import {
 import { inspectCommand } from '../src/cli/commands/inspect.js';
 import { listCommand } from '../src/cli/commands/list.js';
 import { pauseCommand } from '../src/cli/commands/pause.js';
+import { removeCommand } from '../src/cli/commands/remove.js';
 import { resultCommand } from '../src/cli/commands/result.js';
 import { resumeCommand } from '../src/cli/commands/resume.js';
 import { retryCommand } from '../src/cli/commands/retry.js';
@@ -36,6 +37,7 @@ const SUPPORTED_COMMANDS = [
   'skip',
   'inspect',
   'stop',
+  'remove',
 ];
 
 const USAGE_LINES = [
@@ -52,6 +54,7 @@ const USAGE_LINES = [
   'orca-workflow inspect <workflowId> <stepId> [--json]',
   'orca-workflow inspect <workflowId> <stepId> (--accept | --reject <reason> | --reply <text>) [--attempt <n>] --yes [--json]',
   'orca-workflow stop <workflowId> --yes [--json]',
+  'orca-workflow remove <workflowId> --yes [--json]',
 ];
 
 const DEFAULT_AGENT = 'antigravity';
@@ -333,6 +336,11 @@ async function main() {
 
   if (command === 'stop') {
     process.exitCode = await stopCommand(rest, process.env);
+    return;
+  }
+
+  if (command === 'remove') {
+    process.exitCode = await removeCommand(rest, process.env);
     return;
   }
 
