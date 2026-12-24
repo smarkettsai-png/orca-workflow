@@ -106,7 +106,8 @@ The management screen opens directly on the chosen workflow; `Esc` there goes ba
 - When a worker asks a question or escalates, Pi sends you a message with the text and the reply command. Handle it at once; the step fails after 10 minutes without a reply.
   - If you can decide or fix it, do so and reply.
   - If only the user can decide (authorization, deleting data, a wider scope), reply first: tell the worker to finish everything else without unauthorized actions and to put the open question in the report `summary`, with `blockers` empty. Finish your own work, then ask the user at the end.
-  - Workflows submitted with the CLI send no message. Check `status` for `waiting_human`.
+- When a step has no message and no new output for 15 minutes, it is marked `STALLED` and Pi sends you a message, repeated every 15 minutes while it stays silent. The worker is not stopped. Read its output with the command in the message, then decide: leave it if it is working, skip the step if it is stuck and finish the remaining work another way.
+- Workflows submitted with the CLI send neither message. Check `status` for `waiting_human` and `stalled`.
 - For a native prompt marked `WAITING`, press `o` and answer in the worker tab. `q` only replies to a workflow question. When copying an `inspect` reply command, keep its `--message-id` and `--attempt` unchanged.
 - Control status transitions from `request sent` to `applied` or `rejected: <reason>` once the coordinator writes a receipt.
 - If a Pi session reloads, switches, or a delivery receipt is unconfirmed, results are preserved in the store and are never silently re-injected into another conversation; notices point to `/orca-workflow`, and full JSON can be retrieved with the CLI.

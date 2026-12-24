@@ -1962,7 +1962,9 @@ test('first worker-read only records a baseline and healthy changing output neve
     workflowId,
     home: temp.home,
     env: fake.env,
-    stallAfterMs: 120,
+    stallAfterMs: 5000,
+    outputReadIntervalMs: 100,
+    checkTimeoutMs: 60,
   });
   try {
     const initialSnap = await waitForCondition(() => {
@@ -1976,6 +1978,8 @@ test('first worker-read only records a baseline and healthy changing output neve
       const snap = store.readSnapshot(workflowId);
       return readCount >= 2 && snap?.steps?.slow?.lastActivityAt !== initialLastActivityAt;
     }, 'second worker-read updated lastActivityAt');
+    const activeStep = store.readSnapshot(workflowId).steps.slow;
+    assert.ok(Date.parse(activeStep.lastActivityAt) - Date.parse(activeStep.startedAt) < 5000);
 
     const stallEvents = store.readEvents(workflowId).events.filter((ev) => ev.type === 'stall_suspected');
     assert.equal(stallEvents.length, 0);

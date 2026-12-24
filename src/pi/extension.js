@@ -3,6 +3,7 @@ import path from 'node:path';
 import { formatCliCommand, formatStatusCommand } from '../cli/args.js';
 import { controlOutcome, submitControl } from '../control/index.js';
 import { submitWorkflow } from '../coordinator/index.js';
+import { STALL_AFTER_MS } from '../coordinator/window.js';
 import { createOrcaClient } from '../orca/client.js';
 import { resolveHome } from '../state/home.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
@@ -16,6 +17,7 @@ import {
 } from './delivery.js';
 import {
   buildResultRenderDetails,
+  formatStalledMessage,
   formatWaitingMessage,
   formatWorkflowStatusLine,
   getStepTitles,
@@ -590,10 +592,13 @@ export function createOrcaWorkflowExtension({
     function sendWaitingNotices(workflowId, entry, snapshot) {
       const waiting = new Set();
       for (const [stepId, step] of Object.entries(snapshot.steps ?? {})) {
-        if (step?.status !== 'waiting_human') {
+        const stalled = step?.status === 'running' && step.stalled === true;
+        if (!stalled && step?.status !== 'waiting_human') {
           continue;
         }
-        const key = JSON.stringify([stepId, step.attempt, step.question?.messageId ?? null]);
+        const key = JSON.stringify(stalled
+          ? [stepId, step.attempt, step.lastActivityAt, Math.floor((Date.now() - Date.parse(step.lastActivityAt)) / STALL_AFTER_MS)]
+          : [stepId, step.attempt, step.question?.messageId ?? null]);
         waiting.add(key);
         if (entry.waitingNotices.has(key)) {
           continue;
@@ -601,7 +606,7 @@ export function createOrcaWorkflowExtension({
         pi.sendMessage(
           {
             customType: WAITING_CUSTOM_TYPE,
-            content: formatWaitingMessage(workflowId, stepId, step, {
+            content: (stalled ? formatStalledMessage : formatWaitingMessage)(workflowId, stepId, step, {
               title: entry.title,
               stepTitle: entry.stepTitles[stepId] ?? stepId,
             }),

@@ -65,6 +65,7 @@ export function deriveWindowState(workerInfo) {
 
 export const WORKER_ENDED_REASON = 'Worker ended without reporting a result.';
 export const HUMAN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+export const STALL_AFTER_MS = 15 * 60 * 1000;
 
 export function isWorkerProvenEnded(workerInfo) {
   if (!workerInfo || typeof workerInfo !== 'object') {

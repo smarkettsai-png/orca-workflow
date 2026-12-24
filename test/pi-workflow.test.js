@@ -568,7 +568,7 @@ test('progress status refreshes only when snapshot lastSeq changes and lists pen
   }
 });
 
-test('a waiting step wakes the main agent once per question and only in the submitting session', async () => {
+test('a waiting or stalled step wakes the main agent once per notice and only in the submitting session', async () => {
   const temp = makeTempHome();
   const store = createStore(temp.home);
   const pi = createFakePi();
@@ -593,6 +593,7 @@ test('a waiting step wakes the main agent once per question and only in the subm
     steps: { a: { attempt: 1, dispatchId: 'd1', taskId: 't1', reason: null, ...step } },
   });
   const settleTicks = async () => intervals.waitTicks(0, intervals.currentCount(0) + 3);
+  const realNow = Date.now;
 
   try {
     const workflowId = createWaiting('sess_ask');
@@ -624,7 +625,19 @@ test('a waiting step wakes the main agent once per question and only in the subm
     writeStep(workflowId, 4, { status: 'running', question: null });
     await settleTicks();
     assert.equal(pi.messages.length, 3);
+
+    const lastActivityAt = new Date(realNow() - 16 * 60000).toISOString();
+    writeStep(workflowId, 5, { status: 'running', question: null, stalled: true, lastActivityAt });
+    await settleTicks();
+    assert.equal(pi.messages.length, 4);
+    assert.match(pi.messages[3].message.content, /worker-read --environment local --dispatch d1 --json/);
+    assert.match(pi.messages[3].message.content, new RegExp(`skip ${workflowId} a --attempt 1 --yes --json`));
+
+    Date.now = () => realNow() + 15 * 60000;
+    await settleTicks();
+    assert.equal(pi.messages.length, 5);
   } finally {
+    Date.now = realNow;
     intervals.restore();
     pi.handlers.get('session_shutdown')?.({}, ctx);
     temp.cleanup();

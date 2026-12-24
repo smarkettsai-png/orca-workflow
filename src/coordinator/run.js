@@ -13,6 +13,7 @@ import { createStore, createWriteLockManager, isPidAlive } from '../store/index.
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 import {
   HUMAN_WAIT_TIMEOUT_MS,
+  STALL_AFTER_MS,
   analyzeStepRetention,
   buildRetainedWorkerProofOptions,
   deriveWindowState,
@@ -40,7 +41,7 @@ const RELEASE_SHORT_RETRY_DELAYS_MS = [500, 1500, 3000];
 const RELEASE_TURN_WAIT_POLL_MS = 2000;
 const RELEASE_TURN_WAIT_LIMIT_MS = 60000;
 const TERMINAL_RENAME_TIMEOUT_MS = 5000;
-const DEFAULT_STALL_AFTER_MS = 10 * 60 * 1000;
+const OUTPUT_READ_INTERVAL_MS = 60 * 1000;
 const TERMINAL_WORKFLOW_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const FENCED_JSON_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/gi;
 const CLOSED_TERMINAL_ACTION = 'closed_agent_terminal';
@@ -277,7 +278,8 @@ export async function runCoordinator({
   home,
   env = process.env,
   checkTimeoutMs = 5000,
-  stallAfterMs = DEFAULT_STALL_AFTER_MS,
+  stallAfterMs = STALL_AFTER_MS,
+  outputReadIntervalMs = OUTPUT_READ_INTERVAL_MS,
   humanWaitTimeoutMs = HUMAN_WAIT_TIMEOUT_MS,
   lockWaitTimeoutMs = DEFAULT_LOCK_WAIT_TIMEOUT_MS,
   orcaOutageTimeoutMs = DEFAULT_ORCA_OUTAGE_TIMEOUT_MS,
@@ -340,6 +342,7 @@ export async function runCoordinator({
     const lastLockProbeAt = new Map();
     const lastShowActivity = new Map();
     const lastReadText = new Map();
+    const lastReadAt = new Map();
     const lastProbeAt = new Map();
     const endedProbeDispatches = new Set();
     const nativeWaitSince = new Map();
@@ -3634,6 +3637,7 @@ export async function runCoordinator({
       let changed = false;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
+      const readIntervalMs = Math.min(stallAfterMs, outputReadIntervalMs);
 
       for (const [stepId, st] of activeSteps()) {
         if (!st.dispatchId || deferredGateRepairs.has(stepId) || deferredReportRepairs.has(stepId) || deferredGateMessages.has(stepId)) {
@@ -3651,7 +3655,7 @@ export async function runCoordinator({
         }
         const dueForStall = Number.isFinite(lastActMs) && nowMs - lastActMs >= stallAfterMs;
         const prevProbe = lastProbeAt.get(st.dispatchId) ?? lastActMs;
-        if (nowMs - prevProbe < Math.max(50, Math.min(stallAfterMs, 5000))) {
+        if (nowMs - prevProbe < Math.max(50, Math.min(readIntervalMs, 5000))) {
           continue;
         }
         lastProbeAt.set(st.dispatchId, nowMs);
@@ -3712,22 +3716,21 @@ export async function runCoordinator({
           st.stalled = false;
           continue;
         }
-        if (!dueForStall) {
-          continue;
-        }
-        try {
-          const readInfo = await orca.workerRead({ dispatchId: st.dispatchId, maxBytes: 4096 });
-          const prevText = lastReadText.get(st.dispatchId);
-          lastReadText.set(st.dispatchId, readInfo.text);
-          if (prevText === undefined) {
-            if (!sawActivity) {
-              continue;
+        let noNewOutput = false;
+        if (nowMs - (lastReadAt.get(st.dispatchId) ?? 0) >= readIntervalMs) {
+          lastReadAt.set(st.dispatchId, nowMs);
+          try {
+            const readInfo = await orca.workerRead({ dispatchId: st.dispatchId, maxBytes: 4096 });
+            const prevText = lastReadText.get(st.dispatchId);
+            lastReadText.set(st.dispatchId, readInfo.text);
+            noNewOutput = readInfo.text === prevText;
+            if (prevText !== undefined && !noNewOutput) {
+              sawActivity = true;
             }
-          } else if (readInfo.text !== prevText) {
-            sawActivity = true;
+          } catch {
+            lastReadText.delete(st.dispatchId);
+            noNewOutput = true;
           }
-        } catch {
-          lastReadText.delete(st.dispatchId);
         }
 
         if (sawActivity) {
@@ -3739,7 +3742,7 @@ export async function runCoordinator({
           continue;
         }
 
-        if (!st.stalled) {
+        if (dueForStall && noNewOutput && !st.stalled) {
           st.stalled = true;
           store.appendEvent(workflowId, {
             type: 'stall_suspected',
