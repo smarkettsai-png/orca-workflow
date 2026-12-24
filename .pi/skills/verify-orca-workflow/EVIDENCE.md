@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 工作者停止通知不取代原提問 f6447122e00f96416b4845fdadf98b5899f138d6
+
+- `node --test --test-concurrency=4`：632 項，631 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/coordinator-worker-ended.test.js`。
+- 未涵蓋：模型沒有提問期間的停止通知。
+
 ## 工作規格要求等待真正的回覆 1efc0afdacc50118eec294f79e16368027ab4d9c
 
 - `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
