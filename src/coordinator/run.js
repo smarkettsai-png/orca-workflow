@@ -3334,7 +3334,34 @@ export async function runCoordinator({
         st.lastActivityAt = nowIso;
         st.stalled = false;
 
-        if (message.type === 'question' || message.type === 'escalation') {
+        if (message.type === 'escalation') {
+          const reason = 'Worker escalated: ' + messageQuestionText(message);
+          const stop = await stopActiveStepWorker(step.id, st, 'step_failed');
+          st.status = 'failed';
+          st.reason = reason;
+          st.reasons = [reason];
+          st.endedAt = nowIso;
+          st.question = null;
+          st.agentWait = undefined;
+          if (stop.stopped) {
+            st.window = stop.window;
+            releaseStepWriteLock(step.id);
+          }
+          store.appendEvent(workflowId, {
+            type: 'step_failed',
+            runId,
+            stepId: step.id,
+            attempt: st.attempt,
+            taskId: st.taskId ?? undefined,
+            dispatchId: st.dispatchId,
+            messageId: message.id,
+            payload: { reasons: st.reasons },
+          });
+          changed = true;
+          continue;
+        }
+
+        if (message.type === 'question') {
           const text = messageQuestionText(message);
           st.status = 'waiting_human';
           st.question = { messageId: message.id, text };

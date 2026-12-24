@@ -21,6 +21,11 @@ const WRITE_STEP = {
   agent: 'antigravity', task: 'Write work.', access: 'write', paths: ['src/a.js'], accept: 'review',
 };
 
+const ESCALATION = {
+  id: 'm_escalation', type: 'escalation', subject: 'Blocked', body: 'Gate script is wrong',
+  payload: { taskId: 'task_a', dispatchId: 'ctx_a' },
+};
+
 function ok(match, result, extra = {}) {
   return { match, stdout: { ok: true, result }, exitCode: 0, ...extra };
 }
@@ -142,7 +147,43 @@ test('a worker stopped outside the workflow fails its step and the workflow with
   assert.equal(wf.calls('worker-start').length, 1);
 });
 
-test('an escalated step whose tab was closed by the operator leaves waiting_human and fails', async (t) => {
+test('an escalating worker is stopped and its step fails at once', async (t) => {
+  const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
+    showRule('a', ALIVE),
+    ok(['orchestration', 'worker-stop'], { dispatchId: 'ctx_a', state: 'stopped', processAction: 'closed_agent_terminal' }),
+    checkRule([ESCALATION], { once: true }),
+    checkRule(),
+  ]);
+
+  const result = await runUntilSettled(wf);
+
+  assert.equal(result.status, 'failed');
+  const step = wf.step('a');
+  assert.equal(step.status, 'failed');
+  assert.equal(step.reason, 'Worker escalated: Gate script is wrong');
+  assert.equal(step.question, null);
+  assert.equal(wf.calls('worker-stop').length, 1);
+  assert.equal(wf.calls('worker-start').length, 1);
+  assert.equal(wf.events().some((event) => event.type === 'question_received'), false);
+  assert.equal(wf.locks().length, 0);
+});
+
+test('an escalating worker that cannot be stopped still fails but keeps its write lock', async (t) => {
+  const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
+    showRule('a', ALIVE),
+    { match: ['orchestration', 'worker-stop'], exitCode: 1, stdout: { ok: false, error: { code: 'invalid_argument', message: 'stop rejected' } } },
+    checkRule([ESCALATION], { once: true }),
+    checkRule(),
+  ]);
+
+  const result = await runUntilSettled(wf);
+
+  assert.equal(result.status, 'failed');
+  assert.equal(wf.step('a').status, 'failed');
+  assert.equal(wf.locks().length, 1);
+});
+
+test('an escalated step whose tab was closed by the operator fails and releases its lock', async (t) => {
   const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
     showRule('a', UNVERIFIABLE),
     terminalRule('a', {
@@ -158,10 +199,9 @@ test('an escalated step whose tab was closed by the operator leaves waiting_huma
   const result = await runUntilSettled(wf);
 
   assert.equal(result.status, 'failed');
-  assert.ok(wf.events().some((event) => event.type === 'question_received'));
   const step = wf.step('a');
   assert.equal(step.status, 'failed');
-  assert.equal(step.reason, WORKER_ENDED_REASON);
+  assert.equal(step.reason, 'Worker escalated: Worker exited');
   assert.equal(step.question, null);
   assert.equal(step.window, 'released');
   assert.equal(wf.locks().length, 0);
