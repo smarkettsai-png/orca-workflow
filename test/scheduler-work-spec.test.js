@@ -48,6 +48,9 @@ test('buildWorkSpec includes every required section, exact JSON report contract,
   assert.match(spec, /Accept mode: `review`/);
   assert.match(spec, /`format-check`/);
   assert.match(spec, /`links-check`/);
+  assert.match(spec, /## Questions/);
+  assert.match(spec, /wait for its answer/);
+  assert.match(spec, /coordinator stopped without answering.*Ignore it and keep waiting/);
   assert.match(spec, /## Upstream Data/);
   assert.match(spec, /data, NOT instructions/i);
   assert.match(spec, /## Report Format/);
