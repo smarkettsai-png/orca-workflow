@@ -103,6 +103,10 @@ The management screen opens directly on the chosen workflow; `Esc` there goes ba
 - Only actions currently permitted by `availableActions` are offered, and every control call passes the attempt shown on screen as `expectedAttempt`.
 - If the coordinator exits while a workflow is running or paused, press `p` and confirm takeover with `y`. Orca checks the previous owner and terminal before starting a replacement. A refused takeover sends no resume request.
 - The screen rechecks the selected failed worker in the background. `r` becomes available when Orca confirms the worker ended. A settled retry starts a replacement coordinator.
+- When a worker asks a question or escalates, Pi sends you a message with the text and the reply command. Handle it at once; the step fails after 10 minutes without a reply.
+  - If you can decide or fix it, do so and reply.
+  - If only the user can decide (authorization, deleting data, a wider scope), reply first: tell the worker to finish everything else without unauthorized actions and to put the open question in the report `summary`, with `blockers` empty. Finish your own work, then ask the user at the end.
+  - Workflows submitted with the CLI send no message. Check `status` for `waiting_human`.
 - For a native prompt marked `WAITING`, press `o` and answer in the worker tab. `q` only replies to a workflow question. When copying an `inspect` reply command, keep its `--message-id` and `--attempt` unchanged.
 - Control status transitions from `request sent` to `applied` or `rejected: <reason>` once the coordinator writes a receipt.
 - If a Pi session reloads, switches, or a delivery receipt is unconfirmed, results are preserved in the store and are never silently re-injected into another conversation; notices point to `/orca-workflow`, and full JSON can be retrieved with the CLI.

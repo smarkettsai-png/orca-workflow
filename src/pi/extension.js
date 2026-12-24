@@ -16,6 +16,7 @@ import {
 } from './delivery.js';
 import {
   buildResultRenderDetails,
+  formatWaitingMessage,
   formatWorkflowStatusLine,
   getStepTitles,
   getWorkflowTitle,
@@ -27,6 +28,7 @@ import { openWorkflowScreen, parseTerminalKey, stripAnsi, truncateLine, wrapLine
 const SETTLED_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 const DORMANT_CHECK_TICKS = 5;
 const LIST_WIDGET_KEY = 'orca-workflow';
+const WAITING_CUSTOM_TYPE = 'orca-workflow-waiting';
 
 const ORCA_AGENT_PARAMETERS = {
   type: 'object',
@@ -585,6 +587,33 @@ export function createOrcaWorkflowExtension({
       }
     }
 
+    function sendWaitingNotices(workflowId, entry, snapshot) {
+      const waiting = new Set();
+      for (const [stepId, step] of Object.entries(snapshot.steps ?? {})) {
+        if (step?.status !== 'waiting_human') {
+          continue;
+        }
+        const key = JSON.stringify([stepId, step.attempt, step.question?.messageId ?? null]);
+        waiting.add(key);
+        if (entry.waitingNotices.has(key)) {
+          continue;
+        }
+        pi.sendMessage(
+          {
+            customType: WAITING_CUSTOM_TYPE,
+            content: formatWaitingMessage(workflowId, stepId, step, {
+              title: entry.title,
+              stepTitle: entry.stepTitles[stepId] ?? stepId,
+            }),
+            display: true,
+            details: { workflowId, stepId },
+          },
+          { deliverAs: 'steer', triggerTurn: true },
+        );
+      }
+      entry.waitingNotices = waiting;
+    }
+
     function readPlanTitles(workflowId) {
       try {
         const plan = store.readPlan(workflowId);
@@ -636,6 +665,7 @@ export function createOrcaWorkflowExtension({
         afterVersion,
         pendingRequestId,
         awaitingDelivery: null,
+        waitingNotices: new Set(),
         dormant: false,
         dormantVersion: null,
         nextDormantCheckTick: 0,
@@ -785,6 +815,7 @@ export function createOrcaWorkflowExtension({
           if (!settled) {
             entry.seenLive = true;
             updateFooterStatus(ctx, workflowId, entry, snapshot);
+            sendWaitingNotices(workflowId, entry, snapshot);
             continue;
           }
 

@@ -12,6 +12,7 @@ import { resolveHome } from '../state/home.js';
 import { createStore, createWriteLockManager, isPidAlive } from '../store/index.js';
 import { ensureDir, writeFileAtomic } from '../store/files.js';
 import {
+  HUMAN_WAIT_TIMEOUT_MS,
   analyzeStepRetention,
   buildRetainedWorkerProofOptions,
   deriveWindowState,
@@ -235,6 +236,7 @@ function cloneQuestion(question) {
   return {
     messageId: question.messageId,
     text: typeof question.text === 'string' ? question.text : '',
+    ...(typeof question.receivedAt === 'string' ? { receivedAt: question.receivedAt } : {}),
   };
 }
 
@@ -276,6 +278,7 @@ export async function runCoordinator({
   env = process.env,
   checkTimeoutMs = 5000,
   stallAfterMs = DEFAULT_STALL_AFTER_MS,
+  humanWaitTimeoutMs = HUMAN_WAIT_TIMEOUT_MS,
   lockWaitTimeoutMs = DEFAULT_LOCK_WAIT_TIMEOUT_MS,
   orcaOutageTimeoutMs = DEFAULT_ORCA_OUTAGE_TIMEOUT_MS,
   orcaOutageInitialDelayMs = ORCA_OUTAGE_INITIAL_DELAY_MS,
@@ -339,6 +342,7 @@ export async function runCoordinator({
     const lastReadText = new Map();
     const lastProbeAt = new Map();
     const endedProbeDispatches = new Set();
+    const nativeWaitSince = new Map();
 
     for (const step of plan.steps) {
       stepById.set(step.id, step);
@@ -3334,37 +3338,10 @@ export async function runCoordinator({
         st.lastActivityAt = nowIso;
         st.stalled = false;
 
-        if (message.type === 'escalation') {
-          const reason = 'Worker escalated: ' + messageQuestionText(message);
-          const stop = await stopActiveStepWorker(step.id, st, 'step_failed');
-          st.status = 'failed';
-          st.reason = reason;
-          st.reasons = [reason];
-          st.endedAt = nowIso;
-          st.question = null;
-          st.agentWait = undefined;
-          if (stop.stopped) {
-            st.window = stop.window;
-            releaseStepWriteLock(step.id);
-          }
-          store.appendEvent(workflowId, {
-            type: 'step_failed',
-            runId,
-            stepId: step.id,
-            attempt: st.attempt,
-            taskId: st.taskId ?? undefined,
-            dispatchId: st.dispatchId,
-            messageId: message.id,
-            payload: { reasons: st.reasons },
-          });
-          changed = true;
-          continue;
-        }
-
-        if (message.type === 'question') {
+        if (message.type === 'question' || message.type === 'escalation') {
           const text = messageQuestionText(message);
           st.status = 'waiting_human';
-          st.question = { messageId: message.id, text };
+          st.question = { messageId: message.id, text, receivedAt: nowIso };
           store.appendEvent(workflowId, {
             type: 'question_received',
             runId,
@@ -3621,6 +3598,35 @@ export async function runCoordinator({
       return true;
     }
 
+    async function failUnansweredStep(stepId, st, endedAt) {
+      const limit = `${humanWaitTimeoutMs / 60000} minutes`;
+      const reason = st.question
+        ? `No reply within ${limit}: ${st.question.text}`
+        : `Native prompt not answered within ${limit}.`;
+      const stop = await stopActiveStepWorker(stepId, st, 'step_failed');
+      st.status = 'failed';
+      st.reason = reason;
+      st.reasons = [reason];
+      st.endedAt = endedAt;
+      st.question = null;
+      st.stalled = false;
+      st.agentWait = undefined;
+      nativeWaitSince.delete(st.dispatchId);
+      if (stop.stopped) {
+        st.window = stop.window;
+        releaseStepWriteLock(stepId);
+      }
+      store.appendEvent(workflowId, {
+        type: 'step_failed',
+        runId,
+        stepId,
+        attempt: st.attempt,
+        taskId: st.taskId ?? undefined,
+        dispatchId: st.dispatchId,
+        payload: { reasons: st.reasons },
+      });
+    }
+
     async function probeActiveSteps() {
       if (orca === null) {
         return false;
@@ -3634,6 +3640,15 @@ export async function runCoordinator({
           continue;
         }
         const lastActMs = Date.parse(st.lastActivityAt ?? st.startedAt ?? workflowStartedAt);
+        const waitingSinceMs = st.question
+          ? Date.parse(st.question.receivedAt) || lastActMs
+          : nativeWaitSince.get(st.dispatchId);
+        if (st.status === 'waiting_human' && nowMs - waitingSinceMs >= humanWaitTimeoutMs &&
+            readUnhandledRequests().length === 0) {
+          await failUnansweredStep(stepId, st, nowIso);
+          changed = true;
+          continue;
+        }
         const dueForStall = Number.isFinite(lastActMs) && nowMs - lastActMs >= stallAfterMs;
         const prevProbe = lastProbeAt.get(st.dispatchId) ?? lastActMs;
         if (nowMs - prevProbe < Math.max(50, Math.min(stallAfterMs, 5000))) {
@@ -3687,6 +3702,11 @@ export async function runCoordinator({
         } else if (st.status === 'waiting_human' && !st.question && previousWait === null && st.agentWait === null) {
           st.status = 'running';
           changed = true;
+        }
+        if (st.status !== 'waiting_human' || st.question) {
+          nativeWaitSince.delete(st.dispatchId);
+        } else if (!nativeWaitSince.has(st.dispatchId)) {
+          nativeWaitSince.set(st.dispatchId, nowMs);
         }
         if (st.status === 'waiting_human') {
           st.stalled = false;
@@ -3911,6 +3931,7 @@ export async function runCoordinator({
         st.question = {
           messageId: ev.messageId ?? ev.payload?.messageId ?? '',
           text: ev.payload?.text ?? '',
+          receivedAt: ev.time,
         };
         st.lastActivityAt = ev.time ?? st.lastActivityAt;
         st.stalled = false;

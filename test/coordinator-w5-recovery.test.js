@@ -931,7 +931,9 @@ test('question -> reply -> running -> done and stale question reply is rejected'
       return snap?.steps?.ask?.status === 'waiting_human' ? snap : null;
     }, 'waiting_human with question');
 
-    assert.deepEqual(qSnap.steps.ask.question, {
+    const { receivedAt, ...question } = qSnap.steps.ask.question;
+    assert.ok(Number.isFinite(Date.parse(receivedAt)));
+    assert.deepEqual(question, {
       messageId: 'msg_q_1',
       text: 'Please choose main or dev.',
     });

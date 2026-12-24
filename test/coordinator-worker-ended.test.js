@@ -98,7 +98,7 @@ function setup(t, steps, rules) {
     events: () => store.readEvents(workflowId).events,
     step: (id) => store.readSnapshot(workflowId)?.steps?.[id],
     locks: () => createWriteLockManager(temp.home).list({ workspaceRoot: workspace }),
-    run: () => runCoordinator({ workflowId, home: temp.home, env: fake.env, stallAfterMs: 120 }),
+    run: (options) => runCoordinator({ workflowId, home: temp.home, env: fake.env, stallAfterMs: 120, ...options }),
     stop: () => submitControl({ store, workflowId, action: 'stop' }),
   };
 }
@@ -114,8 +114,8 @@ async function waitFor(predicate, description, timeoutMs = 12000) {
   throw new Error(`Timed out waiting for: ${description}`);
 }
 
-async function runUntilSettled(wf) {
-  const running = wf.run();
+async function runUntilSettled(wf, options) {
+  const running = wf.run(options);
   let settled = false;
   running.then(() => { settled = true; }, () => { settled = true; });
   try {
@@ -147,7 +147,46 @@ test('a worker stopped outside the workflow fails its step and the workflow with
   assert.equal(wf.calls('worker-start').length, 1);
 });
 
-test('an escalating worker is stopped and its step fails at once', async (t) => {
+test('a replied escalation lets the same worker finish even after the reply limit', async (t) => {
+  const wf = setup(t, [{ id: 'a', ...READ_STEP }], [
+    showRule('a', ALIVE),
+    ok(['orchestration', 'reply'], { message: { id: 'm_reply' } }),
+    checkRule([ESCALATION], { once: true }),
+    checkRule([], { once: true, delayMs: 3000 }),
+    checkRule([doneMessage('a')], { once: true }),
+    checkRule(),
+  ]);
+
+  const running = runUntilSettled(wf, { humanWaitTimeoutMs: 2500 });
+  await waitFor(() => wf.step('a')?.question, 'escalation recorded');
+  assert.equal(wf.step('a').status, 'waiting_human');
+  assert.ok(wf.step('a').question.receivedAt);
+  await submitControl({
+    store: wf.store, workflowId: wf.workflowId, action: 'reply', stepId: 'a', expectedAttempt: 1,
+    params: { messageId: 'm_escalation', text: 'Fixed, continue.' },
+  });
+  const result = await running;
+
+  assert.equal(result.status, 'succeeded');
+  assert.equal(wf.calls('reply').length, 1);
+  assert.equal(wf.calls('worker-start').length, 1);
+});
+
+test('an unanswered native prompt fails the step after the reply limit', async (t) => {
+  const wf = setup(t, [{ id: 'a', ...READ_STEP }], [
+    showRule('a', { ...ALIVE, observation: { exactWorker: true, agentWait: { kind: 'permission' } } }),
+    ok(['orchestration', 'worker-stop'], { dispatchId: 'ctx_a', state: 'stopped', processAction: 'closed_agent_terminal' }),
+    checkRule(),
+  ]);
+
+  const result = await runUntilSettled(wf, { humanWaitTimeoutMs: 300 });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(wf.step('a').reason, 'Native prompt not answered within 0.005 minutes.');
+  assert.equal(wf.calls('worker-stop').length, 1);
+});
+
+test('an unanswered escalation stops the worker and fails the step after the reply limit', async (t) => {
   const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
     showRule('a', ALIVE),
     ok(['orchestration', 'worker-stop'], { dispatchId: 'ctx_a', state: 'stopped', processAction: 'closed_agent_terminal' }),
@@ -155,20 +194,20 @@ test('an escalating worker is stopped and its step fails at once', async (t) => 
     checkRule(),
   ]);
 
-  const result = await runUntilSettled(wf);
+  const result = await runUntilSettled(wf, { humanWaitTimeoutMs: 300 });
 
   assert.equal(result.status, 'failed');
   const step = wf.step('a');
   assert.equal(step.status, 'failed');
-  assert.equal(step.reason, 'Worker escalated: Gate script is wrong');
+  assert.equal(step.reason, 'No reply within 0.005 minutes: Gate script is wrong');
   assert.equal(step.question, null);
   assert.equal(wf.calls('worker-stop').length, 1);
   assert.equal(wf.calls('worker-start').length, 1);
-  assert.equal(wf.events().some((event) => event.type === 'question_received'), false);
+  assert.equal(wf.events().filter((event) => event.type === 'step_failed').length, 1);
   assert.equal(wf.locks().length, 0);
 });
 
-test('an escalating worker that cannot be stopped still fails but keeps its write lock', async (t) => {
+test('an unanswered worker that cannot be stopped still fails but keeps its write lock', async (t) => {
   const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
     showRule('a', ALIVE),
     { match: ['orchestration', 'worker-stop'], exitCode: 1, stdout: { ok: false, error: { code: 'invalid_argument', message: 'stop rejected' } } },
@@ -176,7 +215,7 @@ test('an escalating worker that cannot be stopped still fails but keeps its writ
     checkRule(),
   ]);
 
-  const result = await runUntilSettled(wf);
+  const result = await runUntilSettled(wf, { humanWaitTimeoutMs: 300 });
 
   assert.equal(result.status, 'failed');
   assert.equal(wf.step('a').status, 'failed');
@@ -201,7 +240,7 @@ test('an escalated step whose tab was closed by the operator fails and releases 
   assert.equal(result.status, 'failed');
   const step = wf.step('a');
   assert.equal(step.status, 'failed');
-  assert.equal(step.reason, 'Worker escalated: Worker exited');
+  assert.equal(step.reason, WORKER_ENDED_REASON);
   assert.equal(step.question, null);
   assert.equal(step.window, 'released');
   assert.equal(wf.locks().length, 0);

@@ -432,6 +432,47 @@ test('FINDING-03: replay restoreControlReceipts uses first-wins for duplicate re
   }
 });
 
+test('takeover fails an overdue question whose snapshot predates receivedAt', async () => {
+  const temp = makeTempHome();
+  const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
+  const { store, workflowId } = initWorkflow(temp.home, workspace, {
+    version: 1,
+    steps: [{ id: 'ask', agent: 'antigravity', task: 'ask step', access: 'read', accept: 'report' }],
+  });
+  const runId = 'run_overdue';
+  const ids = { runId, stepId: 'ask', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1' };
+  store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
+  store.appendEvent(workflowId, { type: 'dispatched', ...ids, payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1' } });
+  store.appendEvent(workflowId, { type: 'question_received', ...ids, messageId: 'q1', payload: { kind: 'question', messageId: 'q1', text: 'Old question?' } });
+  store.writeSnapshot(workflowId, {
+    status: 'waiting', runId, coordinatorTerminal: 'term_old', paused: false,
+    steps: {
+      ask: {
+        status: 'waiting_human', attempt: 1, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', window: 'open',
+        lastActivityAt: new Date(Date.now() - 11 * 60000).toISOString(), question: { messageId: 'q1', text: 'Old question?' },
+      },
+    },
+  });
+  const fake = makeFakeOrca([
+    { match: ['orchestration', 'run-use'], stdout: { ok: true, result: { runId, coordinatorHandle: 'term_new' } }, exitCode: 0 },
+    { match: ['orchestration', 'run-current'], stdout: { ok: true, result: { runId } }, exitCode: 0 },
+    { match: ['orchestration', 'inbox'], stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+    { match: ['orchestration', 'check'], delayMs: 40, stdout: { ok: true, result: { messages: [] } }, exitCode: 0 },
+  ], { env: { ...temp.env, ORCA_TERMINAL_HANDLE: 'term_new' } });
+  const running = runCoordinator({ workflowId, home: temp.home, env: fake.env, takeover: true, checkTimeoutMs: 60 });
+  try {
+    await waitFor(() => store.readSnapshot(workflowId).steps.ask.status === 'failed', 'overdue question failed');
+    assert.equal(store.readSnapshot(workflowId).steps.ask.reason, 'No reply within 10 minutes: Old question?');
+  } finally {
+    if (store.readSnapshot(workflowId).steps.ask.status !== 'failed') {
+      await submitControl({ store, workflowId, action: 'stop', env: fake.env, home: temp.home });
+    }
+    await running;
+    fake.cleanup();
+    temp.cleanup();
+  }
+});
+
 test('FINDING-05: raw replies missing or invalid messageId cannot reply to a newer question and valid reply succeeds', async () => {
   const temp = makeTempHome();
   const workspace = fs.mkdtempSync(path.join(temp.home, 'ws-'));
@@ -443,13 +484,14 @@ test('FINDING-05: raw replies missing or invalid messageId cannot reply to a new
   store.appendEvent(workflowId, { type: 'run_bound', runId, payload: { runId, coordinatorTerminal: 'term_old' } });
   store.appendEvent(workflowId, { type: 'dispatched', runId, stepId: 'ask', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', payload: { dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1' } });
   store.appendEvent(workflowId, { type: 'question_received', runId, stepId: 'ask', attempt: 1, taskId: 'task_1', dispatchId: 'ctx_1', messageId: 'q2', payload: { kind: 'question', messageId: 'q2', text: 'Newer question?' } });
+  const receivedAt = new Date(Date.now() - 60000).toISOString();
   const snapSeq = store.writeSnapshot(workflowId, {
     status: 'waiting',
     runId,
     coordinatorTerminal: 'term_old',
     paused: false,
     steps: {
-      ask: { status: 'waiting_human', attempt: 1, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', window: 'open', question: { messageId: 'q2', text: 'Newer question?' } },
+      ask: { status: 'waiting_human', attempt: 1, dispatchId: 'ctx_1', taskId: 'task_1', terminal: 'term_1', window: 'open', question: { messageId: 'q2', text: 'Newer question?', receivedAt } },
     },
   }).lastSeq;
 
@@ -504,6 +546,7 @@ test('FINDING-05: raw replies missing or invalid messageId cannot reply to a new
     assert.equal(store.readEvents(workflowId).events.filter((e) => e.type === 'question_replied').length, 0);
     assert.equal(store.readSnapshot(workflowId).steps.ask.status, 'waiting_human');
     assert.equal(store.readSnapshot(workflowId).steps.ask.question.messageId, 'q2');
+    assert.equal(store.readSnapshot(workflowId).steps.ask.question.receivedAt, receivedAt);
 
     const validReply = await submitControl({
       store,
