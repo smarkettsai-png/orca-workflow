@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 工作規格要求等待真正的回覆 1efc0afdacc50118eec294f79e16368027ab4d9c
+
+- `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/scheduler-work-spec.test.js`。
+- 未涵蓋：模型不檢查規格文字；工作者是否遵守要靠真實 agy 實測。
+
 ## 停滯改為 15 分鐘並通知主代理 41de21d107bac64e972ab35dc6448bc019bf0080
 
 - `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
