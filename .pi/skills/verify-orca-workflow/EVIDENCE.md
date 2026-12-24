@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 停滯改為 15 分鐘並通知主代理 41de21d107bac64e972ab35dc6448bc019bf0080
+
+- `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/coordinator-w5-recovery.test.js`、`test/pi-workflow.test.js`。
+- 未涵蓋：模型沒有停滯判斷與停滯通知；尚未以真實 agy 與 Pi 實測。
+
 ## 提問通知主代理、逾時判失敗 2ff85bcc0deb9eea36e2c9e1086a97abd0b38eb1
 
 - `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
