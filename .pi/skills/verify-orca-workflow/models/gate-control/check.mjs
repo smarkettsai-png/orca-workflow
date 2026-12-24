@@ -326,7 +326,7 @@ function main() {
 
     const summary = {
       group: 'gate-control',
-      syncCommit: '883309e7ff6933bfc0cd0983595f16bd922d3c43',
+      syncCommit: '37bad8ff66d53c0f7c2f2efc43735cac14726875',
       mode: PROOF_MODE ? 'proof' : 'baseline',
       versions: {
         node: process.version,
@@ -355,7 +355,7 @@ try {
 } catch (error) {
   const failure = {
     group: 'gate-control',
-    syncCommit: '883309e7ff6933bfc0cd0983595f16bd922d3c43',
+    syncCommit: '37bad8ff66d53c0f7c2f2efc43735cac14726875',
     mode: PROOF_MODE ? 'proof' : 'baseline',
     properties: {},
     mutations: [],

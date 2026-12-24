@@ -1,7 +1,7 @@
 # V03 / V04 驗證證據與覆蓋報告（`lock-worker`）
 
 - **群組**：`lock-worker`（僅涵蓋 `V03.1`–`V03.6`、`V04.1`–`V04.6`）
-- **同步 commit**：`883309e7ff6933bfc0cd0983595f16bd922d3c43`
+- **同步 commit**：`37bad8ff66d53c0f7c2f2efc43735cac14726875`
 
 本次同步後的結果見根目錄 EVIDENCE.md。下方舊版數據與反例保留供比較。
 

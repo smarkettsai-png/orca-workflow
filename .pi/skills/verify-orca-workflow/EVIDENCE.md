@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## escalation 立即判失敗 37bad8ff66d53c0f7c2f2efc43735cac14726875
+
+- `node --test --test-concurrency=4`：627 項，626 通過，0 失敗，1 略過。預設並行數在機器忙碌時有 3 項行程／逾時測試失敗，單獨重跑通過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/coordinator-worker-ended.test.js`。
+- 未涵蓋：模型沒有 escalation 這條路徑。
+
 ## 重載時載入新版 src 883309e7ff6933bfc0cd0983595f16bd922d3c43
 
 - `npm test`：625 項，624 通過，0 失敗，1 略過。
