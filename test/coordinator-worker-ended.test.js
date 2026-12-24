@@ -207,6 +207,27 @@ test('an unanswered escalation stops the worker and fails the step after the rep
   assert.equal(wf.locks().length, 0);
 });
 
+test('an idle notice does not replace the question the worker is waiting on', async (t) => {
+  const payload = { taskId: 'task_a', dispatchId: 'ctx_a' };
+  const wf = setup(t, [{ id: 'a', ...READ_STEP }], [
+    showRule('a', ALIVE),
+    ok(['orchestration', 'worker-stop'], { dispatchId: 'ctx_a', state: 'stopped', processAction: 'closed_agent_terminal' }),
+    checkRule([{ id: 'm_question', type: 'question', subject: 'Question', body: 'Which file?', payload }], { once: true }),
+    checkRule([{
+      id: 'm_idle', type: 'escalation', subject: 'Worker stopped without reporting', body: 'Worker ended its turn',
+      payload: { ...payload, stopReason: 'finished' },
+    }], { once: true }),
+    checkRule(),
+  ]);
+
+  await runUntilSettled(wf, { humanWaitTimeoutMs: 1500 });
+
+  assert.match(wf.step('a').reason, /^No reply within .*: Which file\?$/);
+  const messageIds = (type) => wf.events().filter((event) => event.type === type).map((event) => event.messageId);
+  assert.deepEqual(messageIds('question_received'), ['m_question']);
+  assert.deepEqual(messageIds('message_ignored'), ['m_idle']);
+});
+
 test('an unanswered worker that cannot be stopped still fails but keeps its write lock', async (t) => {
   const wf = setup(t, [{ id: 'a', ...WRITE_STEP }], [
     showRule('a', ALIVE),

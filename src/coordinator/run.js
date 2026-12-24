@@ -3338,6 +3338,14 @@ export async function runCoordinator({
           continue;
         }
 
+        if (st.question?.messageId && message.type === 'escalation' && message.payload?.stopReason === 'finished') {
+          store.appendEvent(workflowId, {
+            type: 'message_ignored', runId, messageId: message.id, dispatchId: msgDispatchId,
+            stepId: routedStepId, payload: { reason: 'worker is waiting for a reply' },
+          });
+          continue;
+        }
+
         st.lastActivityAt = nowIso;
         st.stalled = false;
 
