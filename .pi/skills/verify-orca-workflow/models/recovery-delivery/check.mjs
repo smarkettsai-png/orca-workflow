@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MODEL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = process.cwd();
-const SYNC_COMMIT = '37bad8ff66d53c0f7c2f2efc43735cac14726875';
+const SYNC_COMMIT = '2ff85bcc0deb9eea36e2c9e1086a97abd0b38eb1';
 const GROUP = 'recovery-delivery';
 const PROOF_MODE = process.argv.includes('--proof');
 const EXPECTED_PROPERTIES = [

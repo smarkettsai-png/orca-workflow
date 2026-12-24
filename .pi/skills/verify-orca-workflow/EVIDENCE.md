@@ -2,6 +2,13 @@
 
 - **Skill**：`verify-orca-workflow`（`.pi/skills/verify-orca-workflow/`）
 
+## 提問通知主代理、逾時判失敗 2ff85bcc0deb9eea36e2c9e1086a97abd0b38eb1
+
+- `node --test --test-concurrency=4`：631 項，630 通過，0 失敗，1 略過。
+- `verify.mjs --proof`：exit 0。
+- 測試在 `test/coordinator-worker-ended.test.js`、`test/formal-controls.test.js`、`test/pi-workflow.test.js`。
+- 未涵蓋：模型沒有提問逾時與通知主代理這兩條路徑；尚未以真實 agy 與 Pi 實測。
+
 ## escalation 立即判失敗 37bad8ff66d53c0f7c2f2efc43735cac14726875
 
 - `node --test --test-concurrency=4`：627 項，626 通過，0 失敗，1 略過。預設並行數在機器忙碌時有 3 項行程／逾時測試失敗，單獨重跑通過。

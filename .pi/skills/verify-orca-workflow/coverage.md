@@ -1,6 +1,6 @@
 # verify-orca-workflow 涵蓋報告（V01–V08）
 
-- **同步基準 commit**：`37bad8ff66d53c0f7c2f2efc43735cac14726875`
+- **同步基準 commit**：`2ff85bcc0deb9eea36e2c9e1086a97abd0b38eb1`
 - **性質總數**：**40 項相異性質**（`V01: 5`, `V02: 5`, `V03: 6`, `V04: 6`, `V05: 6`, `V06: 5`, `V07: 4`, `V08: 3`）
 - **TLA+ 模型總數** 8 個，Recovery 使用完整設定。
 - **子驗證目錄**：
